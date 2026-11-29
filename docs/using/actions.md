@@ -14,6 +14,7 @@ for a device shows you that exact command ([below](#a-command-of-the-owls-own)).
 | Restart a service | `systemctl restart <unit>` | `manage: [restart]`, only a unit in its `restart.units` |
 | Update the system | `apt-get upgrade --with-new-pkgs`, non-interactive, config files kept | `manage: [upgrade]`, Linux |
 | Update RouterOS | Download the package, then reboot to install it | `manage: [upgrade]`, MikroTik |
+| Update a container | Keep the old image, `docker compose pull`, `docker compose up -d`, wait for it to run, put the old image back by itself if it does not ([how](security.md#updating-a-container)) | `manage: [upgrade]`, Linux; a Docker Compose container whose app has a newer version |
 | Reboot the Shelly | Its own reboot endpoint. The relays never switch. | `kind: shelly` |
 | Scan the open ports | `nmap -sT` (no raw sockets) | Any site's devices whose `scan` is on; without a choice, outside the denied groups |
 | Identify the services | `nmap -sV` on 1 to 10 ports | Any site's devices whose `scan` is on; without a choice, outside the denied groups |

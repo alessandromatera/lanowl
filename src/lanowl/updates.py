@@ -5,21 +5,27 @@ Does anything need an update, a restart, or carry a known vulnerability?
   - which machines: those listed in `updates.hosts` — Linux servers (apt), an ESXi host,
     MikroTiks (installed against MikroTik's latest, and whether the versions in between were
     security releases), OpenWrt and UniFi gear (read only), and Home Assistant — whose own
-    update list also covers its add-ons and the camera and Shelly firmware it knows;
+    update list also covers its add-ons and the camera and Shelly firmware it knows; and on
+    each Linux machine that runs Docker, its containers (containers.py: the app's version, a
+    newer pinned tag, an advisory — a rebuild with the same version only in the weekly review);
   - how often: every day in the early morning (`updates.at`), plus a line in the weekly review;
   - what pages (one message per run, only for findings not announced before — never the same
     thing every day): a reboot pending more than 3 days, a security update still not installed
     after 2 days, a security release or a high/critical CVE for something installed, a newly
-    opened insecure service (telnet, ftp). Everything else is on the dashboard only;
+    opened insecure service (telnet, ftp); and what is worth a word about a container — a new
+    app version, a newer pinned tag, an advisory (a critical one in a message of its own).
+    Everything else is on the dashboard only;
   - once a month, a vulnerability scan: nmap -sV with the `vulners` script over every site's
     devices (a remote site's through its tunnel, the VPS at its own address), CVSS 7 and up —
     each device as its `scan` says (chosen at setup), else by its group (model.scan_state).
 
 How it gets in: the host-log watcher's key where it has one, everything else with the owner's
 logins (access.py). It only reads: `apt list --upgradable`, the reboot flag,
-`vmware -vl`, `/system package update print`, Home Assistant's `update.*` entities, and a
-TCP connect to 21 and 23. Applying an update or a reboot is an action with a button
-(actions.py), never done from here.
+`vmware -vl`, `/system package update print`, Home Assistant's `update.*` entities, `docker
+inspect` (one fixed command), and a TCP connect to 21 and 23. Applying an update or a reboot
+is an action with a button (actions.py), never done from the check itself. The same for a
+container: lanowl tells you, and with your approval (`container_update`) it pulls, recreates,
+health-checks it and rolls it back by itself if it does not come back (container_run below).
 """
 from __future__ import annotations
 
@@ -28,15 +34,16 @@ import calendar
 import logging
 import re
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Optional
 
-from . import kinds, probes
+from . import containers as ct, kinds, probes
 from .checks import _exec
 from .gone import drop_rows, managed, say
 from .model import on_own_network, scan_deny, scan_state
 from .reboot import fmt_s, proc_uptime, routeros_field
-from .report import _html, label, plural
+from .report import _html, blabel, label, plural
 
 log = logging.getLogger("lanowl.updates")
 
@@ -60,9 +67,9 @@ SECURITY_PAGE_S = 2 * 86400        # ...and a security update not installed afte
 LISTS_STALE_S = 7 * 86400          # apt's lists older than this: "no updates" means nothing
 CVSS_PAGE = 7.0
 SECURITY_WORDS = re.compile(r"security|CVE-\d|vulnerab", re.I)
-# a finding's key names its machine: err:<ip>, port:<ip>:<port>, ros:<ip>:<version>, ... (a Home
-# Assistant update's, ha:<entity>, names none)
-KEY_IP = re.compile(r"^(?:err|reboot|secupd|lists|upd|ros|fw|port|cve):([^:]+)")
+# a finding's key names its machine: err:<ip>, port:<ip>:<port>, ros:<ip>:<version>,
+# ctr:<ip>:<container>:<kind>:<what>, ... (a Home Assistant update's, ha:<entity>, names none)
+KEY_IP = re.compile(r"^(?:err|reboot|secupd|lists|upd|ros|fw|port|cve|ctr):([^:]+)")
 ROS_FW_SETTLE_S = 10               # /system routerboard upgrade writes it now; the reboot runs it
 APT_WATCH_S = 30                   # a running apt upgrade's latest line, read this often (the page)
 # vulners matches the version a service announces. Two ways that is known to be wrong,
@@ -347,11 +354,15 @@ class Updates:
         log.info("updates: checking %d host(s) (%s)", len(self.hosts), reason)
         results = await asyncio.gather(*(self._host(h) for h in self.hosts),
                                        return_exceptions=True)
+        docker = {}
+        before = {ip: (h.get("containers") or []) for ip, h in self.rec["hosts"].items()}
         for h, r in zip(self.hosts, results):
             if isinstance(r, Exception):
                 r = {"error": f"{type(r).__name__}: {r}"[:200]}
+            docker[h["ip"]] = r.pop("docker_raw", None)         # judged below, not kept as read
             r.update(ts=time.time(), via=h["via"], name=self._name(h["ip"]))
             self.rec["hosts"][h["ip"]] = r
+        await self._containers(docker, before)
         self._track_first_seen()
         self.rec["ports"] = await self._insecure_ports()
         self.drop_gone()
@@ -385,7 +396,7 @@ class Updates:
                 rc, out, err = await self.a.access.ssh(ip, LINUX, timeout_s=60)
             if rc is None or "OS=" not in (out or ""):
                 return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
-            return {"kind": "linux", **parse_linux(out)}
+            return {"kind": "linux", **parse_linux(out), "docker_raw": await self._docker(ip, via)}
         if via == "esxi":
             rc, out, err = await self.a.access.ssh(
                 ip, "vmware -vl; esxcli system stats uptime get", timeout_s=40)
@@ -453,6 +464,86 @@ class Updates:
             return {"kind": prof.kind if prof else "profile", "profile": True, **out,
                     "updates": kinds.update_items(v)}
         return {"error": f"unknown way to read it: {via}"}
+
+    async def _shell(self, ip: str, cmd: str, timeout_s: float, via: str = "") -> tuple:
+        """(rc, out, err) of one command on a Linux machine of this check, by the login that reads
+        it: lanowl's key, else the password of secrets.yaml. rc None: no answer."""
+        via = via or next((h["via"] for h in self.hosts if h["ip"] == ip), "") \
+            or self.upgradable().get(ip, {}).get("via", "")
+        if via == "key":
+            return await self.a.actions._ssh_run(ip, cmd, timeout_s)
+        return await self.a.access.ssh(ip, cmd, timeout_s=timeout_s)
+
+    async def _docker(self, ip: str, via: str = "") -> dict:
+        """The machine's running containers, as one fixed read-only command prints them
+        (containers.DOCKER). A machine without Docker, or whose login may not use it, is a short
+        reason in the record — never an error, never a page."""
+        try:
+            rc, out, err = await self._shell(ip, ct.DOCKER, 40, via)
+        except Exception as e:
+            log.info("updates: docker on %s: %s", ip, e)
+            rc, out = None, ""
+        if rc is None:
+            return {"state": "error", "reason": "no answer", "containers": []}
+        return ct.parse_docker(out)
+
+    async def _containers(self, raws: dict, before: Optional[dict] = None):
+        """Judge every machine's containers against their registries and OSV, one lookup per
+        image for the whole run, and put the result on the machine's row. Never raises: what
+        cannot be asked is a quiet "could not check" on its container."""
+        raws = {ip: d for ip, d in raws.items() if d}
+        if not raws:
+            return
+        C = ct.Containers(self._http)
+        done = await asyncio.gather(*(C.check_host(d, (before or {}).get(ip)) for ip, d in raws.items()),
+                                    return_exceptions=True)
+        for (ip, d), r in zip(raws.items(), done):
+            h = self.rec["hosts"].get(ip)
+            if h is None:
+                continue
+            if isinstance(r, Exception):
+                log.warning("updates: containers of %s not judged: %s", ip, r)
+                r = {"state": "error", "reason": "its containers could not be checked", "containers": []}
+            h["docker"] = {"state": r["state"], "reason": r["reason"]}
+            h["containers"] = r["containers"]
+
+    async def _http(self, method: str, url: str, headers: Optional[dict] = None, body=None,
+                    cap: int = ct.CAP) -> tuple:
+        """(status, headers, body) of a registry or OSV request — (None, {}, b"") when nothing
+        usable came back. The answer is read to `cap` bytes at most (more is refused); a redirect
+        is followed by hand, up to 3, only to a public https name, and without the Authorization
+        header once the host changes (a blob's store is not the registry)."""
+        if aiohttp is None:
+            return None, {}, b""
+        hdrs = {"User-Agent": "lanowl", **(headers or {})}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+                for _ in range(4):
+                    async with s.request(method, url, headers=hdrs, data=body,
+                                         allow_redirects=False) as r:
+                        loc = r.headers.get("Location")
+                        if r.status in (301, 302, 303, 307, 308) and loc:
+                            nxt = urllib.parse.urljoin(url, loc)
+                            if not ct.safe_url(nxt):
+                                return None, {}, b""
+                            if urllib.parse.urlsplit(nxt).netloc != urllib.parse.urlsplit(url).netloc:
+                                hdrs = {k: v for k, v in hdrs.items() if k.lower() != "authorization"}
+                            if r.status == 303:
+                                method, body = "GET", None
+                            url = nxt
+                            continue
+                        if r.content_length is not None and r.content_length > cap:
+                            return None, {}, b""
+                        data = b""
+                        if method != "HEAD":
+                            async for chunk in r.content.iter_chunked(65536):
+                                data += chunk
+                                if len(data) > cap:
+                                    return None, {}, b""
+                        return r.status, {k.lower(): v for k, v in r.headers.items()}, data
+        except Exception as e:
+            log.info("updates: %s %s: %s", method, url.split("?")[0], type(e).__name__)
+        return None, {}, b""
 
     async def _fetch(self, url: str) -> Optional[str]:
         if aiohttp is None:
@@ -567,6 +658,8 @@ class Updates:
                                 "text": f"{who}: {plural(len(held), 'update')} held back by Ubuntu's "
                                         f"phased rollout — {_by_itself(len(held), 'installs', 'install')} "
                                         "in a few days"})
+                for c in h.get("containers") or []:
+                    out += ct.container_findings(ip, who, c)
             elif h.get("kind") == "routeros":
                 inst, lat = h.get("installed", ""), h.get("latest", "")
                 if lat and vkey(lat) > vkey(inst):
@@ -621,7 +714,7 @@ class Updates:
         for f in out:
             d = dis.get(f["key"])
             if d is not None and not set(f.get("fp") or []) - set(d.get("fp") or []):
-                f["page"] = False
+                f["page"] = f["say"] = False
                 f["dismissed"] = {"ts": d["ts"], "note": d.get("note") or ""}
         return out
 
@@ -767,12 +860,18 @@ class Updates:
         """One message for the daily findings that page and were not announced before. One
         that goes away is forgotten, so it pages again if it ever comes back. The scan's own
         findings are the scan's to announce (scan), once a month."""
-        pages = [f for f in findings if f["page"] and not f["key"].startswith("cve:")]
+        # `say`: told once too, though not red on the dashboard (a container's new version)
+        pages = [f for f in findings if (f["page"] or f.get("say")) and not f["key"].startswith("cve:")]
         known = set(self.rec.get("announced") or [])
         new = [f for f in pages if f["key"] not in known]
         # a dismissed one counts as announced: undoing it later does not page it again
         self.rec["announced"] = sorted({f["key"] for f in pages}
                                        | {f["key"] for f in findings if f.get("dismissed")})
+        # a critical advisory about a container is a message of its own, one per container
+        crit = [f for f in new if f.get("critical")]
+        new = [f for f in new if not f.get("critical")]
+        for group in _by_container(crit):
+            self.a._emit_telegram("critical", self._critical_text(group), event={"category": "security"})
         if not new:
             return
         self.a._emit_telegram("digest", (
@@ -780,6 +879,22 @@ class Updates:
             + tg_items(new[:12])
             + (f"\n…and {len(new) - 12} more" if len(new) > 12 else "")
             + "\n\n<i>Everything else is on the dashboard, under Security.</i>"), event={"category": "maintenance"})
+
+    def _critical_text(self, group: list) -> str:
+        """One container's new critical advisories, as the message of its own."""
+        f0 = group[0]
+        head = (f"{blabel(self._name(f0['ip']), f0['ip'])}: container {_html(f0['container'])} runs "
+                f"{_html(f0['running'])} ({_html(f0['image'])})")
+        lines = []
+        for f in group:
+            a = f["advisory"]
+            lines.append(f"• {_html(a['id'])}" + (f" (CVSS {a['score']:g})" if a.get("score") else "")
+                         + (f" — {_html(a['summary'])}" if a.get("summary") else ""))
+        hint = next((f["hint"] for f in group if f.get("hint")), "")
+        return (f"🔴 <b>Critical advisory</b>\n\n{head}\n" + "\n".join(lines)
+                + (f"\n<code>{_html(hint)}</code>" if hint else "")
+                + "\n\n<i>From OSV.dev, for the version it runs. lanowl updates a container only "
+                  "with your approval.</i>")
 
     # --- the monthly scan -----------------------------------------------------------------
     async def scan(self, reason: str = "scheduled") -> dict:
@@ -974,6 +1089,112 @@ class Updates:
             else:
                 self.a.actions.progress(error="no answer from it right now")
 
+    # --- a container: the container_update action (actions.py) ---------------------------------
+    # With the owner's approval only. Offered for a container whose app has a newer version
+    # (a moving tag), run by compose from a public registry, on a machine the owner let lanowl
+    # update (`upgrade` in its `manage`, as for apt); containers.run_update does the work.
+    def container_updatable(self) -> dict:
+        """{ip: {container: plan}} — the containers an Update may be asked for."""
+        a = getattr(self.a, "actions", None)
+        if a is None or not a.enabled or not a._cfg("container_update").get("enabled", True):
+            return {}
+        out: dict = {}
+        for ip in self.upgradable():
+            h = self.rec["hosts"].get(ip) or {}
+            if h.get("error") or h.get("kind") != "linux":
+                continue
+            for c in h.get("containers") or []:
+                plan, _ = ct.update_offer(c)
+                if plan is not None:
+                    out.setdefault(ip, {})[c["name"]] = plan
+        return out
+
+    def container_listing(self) -> str:
+        """"192.168.10.5 (broker, tv-server)": what the model may propose an Update for, or "none"."""
+        return "; ".join(f"{ip} ({', '.join(sorted(cs))})" for ip, cs in self.container_updatable().items()) or "none"
+
+    async def container_check(self, p: dict) -> dict:
+        """The read-only check before an Update, at the proposal and again at the approval: the
+        container is still there, still on the image proposed, and the registry — asked now — still
+        has a newer app version. Fills the card's command. {"ok", "note", "risk", "plan"}."""
+        ip, args = p["ip"], p.get("args") or {}
+        name, who = str(args.get("container") or ""), p.get("name") or p["ip"]
+        if name not in self.container_updatable().get(ip, {}):
+            return {"ok": False, "note": f"{name or 'that container'} cannot be updated from here now"}
+        d = await self._docker(ip)
+        if d["state"] != "ok":
+            return {"ok": False, "note": f"Docker on {who} could not be read: {d['reason'] or 'no answer'}"}
+        c = next((x for x in d["containers"] if x["name"] == name), None)
+        if c is None:
+            return {"ok": False, "note": f"{name} is not running on {who} any more"}
+        if c["image_id"] != args.get("image_id"):
+            return {"ok": False, "note": f"{name} runs another image than the one proposed (updated by hand?)"}
+        row = await self._judge_one(ip, c)
+        if row.get("carried") or row["status"] == "unchecked":
+            return {"ok": False, "note": f"the registry could not be asked just now ({row.get('reason') or 'no answer'}) "
+                                         "— not updating on yesterday's word"}
+        plan, why = ct.update_offer(row)
+        if plan is None:
+            return {"ok": False, "note": f"{name}: {why}"}
+        cmd = "\n".join(ct.update_commands(plan))
+        if p.get("status") == "running" and p.get("command") and p["command"] != cmd:
+            # approved: what runs is what the owner read on the card, or nothing
+            return {"ok": False, "note": f"{name}'s compose setup changed since the card was shown "
+                                         "— nothing was run; ask for the Update again"}
+        p["command"] = cmd
+        return {"ok": True, "plan": plan, "risk": ct.update_risks(plan),
+                "note": f"{name} runs {plan['old']}; {plan['new']} is out (the registry was asked just now)"}
+
+    async def _judge_one(self, ip: str, c: dict) -> dict:
+        """One container, read now and judged against its registry; its row in the record is
+        replaced by the result, so the dashboard and its finding follow at once."""
+        h = self.rec["hosts"].get(ip)
+        prev = (h or {}).get("containers") or []
+        row = (await ct.Containers(self._http).check_host({"state": "ok", "reason": "", "containers": [c]},
+                                                          prev))["containers"][0]
+        if h is not None:
+            rows = [x for x in prev if x.get("name") != c["name"]]
+            rows.insert(next((i for i, x in enumerate(prev) if x.get("name") == c["name"]), len(rows)), row)
+            h["containers"] = rows
+            self._save()
+        return row
+
+    async def container_refresh(self, ip: str, name: str) -> Optional[dict]:
+        """Read the machine's containers again and judge `name`; None if it could not be read."""
+        d = await self._docker(ip)
+        h = self.rec["hosts"].get(ip)
+        if h is not None:
+            h["docker"] = {"state": d["state"], "reason": d["reason"]}
+        c = next((x for x in d["containers"] if x["name"] == name), None) if d["state"] == "ok" else None
+        return await self._judge_one(ip, c) if c is not None else None
+
+    async def container_run(self, p: dict, chk: dict) -> dict:
+        """The Update the owner approved: containers.run_update, then the machine's row re-read."""
+        plan, ip = chk["plan"], p["ip"]
+
+        async def sh(cmd, timeout_s):
+            return await self._shell(ip, cmd, timeout_s)
+        from .devcmd import mask_secrets
+        lg = self.a.access.login(ip) if getattr(self.a, "access", None) is not None else None
+        pw = (lg.password,) if lg is not None and getattr(lg, "password", None) else ()
+
+        def scrub(text):              # env-style secrets too (DB_PASSWORD=, SECRET_KEY …, user:pw@)
+            return mask_secrets(text, also=pw)
+        res = await ct.run_update(plan, sh, step=self.a.actions.step, scrub=scrub)
+        try:
+            row = await self.container_refresh(ip, plan["container"])
+        except Exception:
+            log.warning("updates: %s not read again after its update", plan["container"], exc_info=True)
+            row = None
+        if not res["ok"]:
+            return {"ok": False, "ran": res.get("ran", True), "error": res["error"],
+                    **({"rolled_back": res["rolled_back"]} if "rolled_back" in res else {})}
+        now = (row or {}).get("running") or plan["new"]
+        return {"ok": True, "ran": True,
+                "result": f"{plan['container']} {plan['old']} → {now}, running"
+                          + (" (healthy)" if res.get("healthy") else "")
+                          + f"\nThe old image is kept as {plan['base']}:{ct.ROLLBACK_TAG}"}
+
     # --- RouterOS: the routeros_upgrade action ---------------------------------------------
     # Download first, reboot after: a download that fails (small APs have ~3 MB of flash
     # free) changes nothing, and the
@@ -1142,6 +1363,7 @@ class Updates:
     # --- what others read ---------------------------------------------------------------
     def view(self) -> dict:
         fs = self.findings() if self.rec.get("hosts") else []
+        offer = self.container_updatable()
         hosts = []
         for ip, h in self.rec["hosts"].items():
             ros_behind = bool(h.get("latest")) and vkey(h["latest"]) > vkey(h.get("installed", ""))
@@ -1168,6 +1390,13 @@ class Updates:
                                  for u in h.get("ha_updates") or []],
                           "security_releases": h.get("security_releases") or [],
                           "lists_age": (time.time() - h["lists_ts"]) if h.get("lists_ts") else None,
+                          # the machine's containers (containers.py): the list, why there is none,
+                          # and how many have something to update (not an apt update: no button)
+                          "docker": h.get("docker") or None,
+                          "containers": [{**ct.view_row(c), "can_update": c.get("name") in offer.get(ip, {})}
+                                         for c in h.get("containers") or []],
+                          "ctr_waiting": sum(1 for c in h.get("containers") or []
+                                             if c.get("status") in ("app", "tag")),
                           "ts": h.get("ts")})
         s = self.rec["scan"]
         return {"enabled": self.enabled, "last": self.rec.get("last_done"), "at": self.at,
@@ -1204,7 +1433,8 @@ class Updates:
         if not self.enabled or not self.rec.get("hosts"):
             return []
         fs = self.findings()
-        n = sum(1 for f in fs if f["key"].startswith(("upd:", "secupd:", "ros:", "ha:")))
+        n = sum(1 for f in fs if f["key"].startswith(("upd:", "secupd:", "ros:", "ha:"))
+                or (f["key"].startswith("ctr:") and (":app:" in f["key"] or ":tag:" in f["key"])))
         pages = [f for f in fs if f["page"]]
         lines = [f"🛡 Updates: {plural(n, 'thing')} waiting to be updated"]
         if pages:
@@ -1217,6 +1447,13 @@ class Updates:
             lines += [f"• {f['text']}" + (f" (owner: {f['dismissed']['note']})"
                                           if f["dismissed"]["note"] else "")
                       for f in dism[:4]]
+        # what is only ever said here: images rebuilt with the same app version, and local builds
+        # whose base image moved (containers.py)
+        q = ct.weekly_counts(self.rec["hosts"])
+        if q["rebuilt"]:
+            lines.append(f"🐳 {plural(q['rebuilt'], 'container image')} rebuilt with the same app version")
+        for ip, image, base in q["bases"][:4]:
+            lines.append(f"• {label(self._name(ip), ip)}: rebuild {image} — its base {base} has a newer build")
         return lines
 
 
@@ -1227,6 +1464,14 @@ def _sq(text: str) -> str:
 def _lines(steps: list) -> list:
     """What a run did, each fact as a line of its own, each starting with a capital."""
     return [s[:1].upper() + s[1:] for s in steps]
+
+
+def _by_container(fs: list) -> list:
+    """Findings grouped by machine and container, in the order they come."""
+    groups: dict = {}
+    for f in fs:
+        groups.setdefault((f["ip"], f.get("container")), []).append(f)
+    return list(groups.values())
 
 
 def _by_itself(n: int, one: str, many: str) -> str:
@@ -1259,9 +1504,11 @@ def tg_item(f: dict) -> str:
         name, sep = f"<b>{_html(head)}</b>", ": "
     else:
         name, sep, fact = "", "", text
+    # the command to run, as a hint under the fact (a container's update, containers.py)
+    hint = f"\n<code>{_html(f['hint'])}</code>" if f.get("hint") else ""
     if why:
-        return (f"{name}\n" if name else "") + f"{_html(fact)}\n<blockquote>{_html(why)}</blockquote>"
-    return f"{name}{sep}{_html(fact)}"
+        return (f"{name}\n" if name else "") + f"{_html(fact)}\n<blockquote>{_html(why)}</blockquote>" + hint
+    return f"{name}{sep}{_html(fact)}" + hint
 
 
 def tg_items(fs: list) -> str:

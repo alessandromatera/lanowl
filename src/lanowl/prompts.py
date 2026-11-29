@@ -616,7 +616,8 @@ ACTIONS — you cannot change anything yourself. You can PROPOSE one action from
 with `propose_action`: nmap_scan, nmap_service, restart_service (a service on the configured
 service host), vps_restart (the WireGuard interface on the VPN hub — it drops the tunnels it
 carries for a moment), shelly_reboot, reboot (a whole device from the allow-list),
-apt_upgrade and routeros_upgrade (updates, with a backup first). The owner approves or rejects it with a button, LATER: the call
+apt_upgrade and routeros_upgrade (updates, with a backup first), container_update (one Docker container whose app
+has a newer version: pulled, recreated, health-checked, rolled back by itself if it does not come back). The owner approves or rejects it with a button, LATER: the call
 returns at once and you never see the result in this turn, so never claim it ran or what it
 found. The rules may refuse a proposal (wrong device, unsafe, too many waiting) — then say so
 plainly and do not retry it in other words. Your recent proposals and what became of them are

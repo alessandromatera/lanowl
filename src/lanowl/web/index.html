@@ -565,7 +565,7 @@ div.row[data-ip]>.chev{margin-left:6px}
 .prop .ph b{font-size:16px;font-weight:600}
 .prop .pid{margin-left:auto;font-size:12.5px;color:var(--ink2);font-variant-numeric:tabular-nums}
 .prop .pdev{margin-top:3px;font-size:15px;overflow-wrap:anywhere}
-.pcmd{display:block;margin-top:8px;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12.5px;background:var(--fill2);border-radius:8px;padding:7px 9px;overflow-wrap:anywhere}
+.pcmd{display:block;white-space:pre-wrap;margin-top:8px;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12.5px;background:var(--fill2);border-radius:8px;padding:7px 9px;overflow-wrap:anywhere}
 .prisk{display:flex;gap:8px;margin-top:8px;font-size:14px;color:var(--orange-t)}
 .prisk .ic{width:17px;height:17px;flex:none;margin-top:1px}
 .pmeta{margin-top:8px;font-size:13px;color:var(--ink2);overflow-wrap:anywhere}
@@ -729,6 +729,7 @@ div.row[data-ip]>.chev{margin-left:6px}
 .pkl li{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;overflow-wrap:anywhere;line-height:1.3}
 .pkl li .v{color:var(--ink2);font-size:12.5px}
 .pkl .tagx{font-size:10px;padding:1px 5px}
+.pkl li code,.rs code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12px;background:var(--fill);border-radius:5px;padding:1px 5px;overflow-wrap:anywhere}
 .how{width:100%}
 .how summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:3px;min-height:36px;padding:0 4px;color:var(--ink2)}
 .how summary::-webkit-details-marker{display:none}
@@ -2802,7 +2803,7 @@ async function endSess(id) {
 }
 // Every approval is confirmed in the sheet: the page is behind its login, and the tap on the
 // sheet's button is the owner's explicit yes to what it names. CHANGES change something.
-const CHANGES = ["reboot", "shelly_reboot", "apt_upgrade", "routeros_upgrade", "restart_service", "vps_restart", "device_command"];
+const CHANGES = ["reboot", "shelly_reboot", "apt_upgrade", "routeros_upgrade", "container_update", "restart_service", "vps_restart", "device_command"];
 try { localStorage.removeItem("lanowl.pin"); } catch (e) {}     // the PIN of earlier versions
 function approveProp(id, prop) { openPin(id, "", prop || propById(id)); }
 function openPin(id, err, prop) {
@@ -2820,7 +2821,7 @@ function openPin(id, err, prop) {
     ? esc(`Investigation session${p.label ? " — " + p.label : ""}. Approving lets the model run up to ${p.max} read-only checks for ${p.minutes} min.`)
     : esc(`${p.title} — ${p.label}. ${p.mode === "live" ? "Approving runs it." : "Dry run: nothing is executed."}`)
       // the owl's own command: the owner approves exactly what they read
-      + (p.action === "device_command" && p.command ? `<code class="pcmd">${esc(p.command)}</code>` : "")
+      + (["device_command", "container_update"].includes(p.action) && p.command ? `<code class="pcmd">${esc(p.command)}</code>` : "")
       + (p.check ? `<br><span class="fine">${esc(p.check)}</span>` : "")
       + (p.risk || []).map(r => `<br><b style="color:var(--orange-t)">⚠️ ${esc(r)}</b>`).join("");
   $("pinerr").textContent = err || "";
@@ -3110,6 +3111,7 @@ async function logout(everywhere) {
 const backWhen = k => k.startsWith("port:") ? "until you undo it" : k.startsWith("cve:") ? "back if a scan finds something new on it"
   : k.startsWith("reboot:") ? "back if a new reboot becomes pending" : k.startsWith("secupd:") ? "back if a new security update appears"
   : k.startsWith("ros:") ? "back when a newer RouterOS is out"
+  : k.startsWith("ctr:") ? "back if a newer version or another advisory shows up"
   : k.startsWith("exp:") || isLook(k) ? "until you undo it, or the problem is gone" : "back if something new shows up";
 const disWords = f => `Accepted ${clock(f.dismissed.ts)}${f.dismissed.note ? " · " + f.dismissed.note : ""} — ${backWhen(f.key)}`;
 function openDis(key) {
@@ -3217,7 +3219,7 @@ function secItems(d, all) {
   const U = d.updates || {}, X = d.exposure || {}, out = [], here = ip => all || !ip || inSite(d, ip);
   for (const f of U.findings || []) if (here(f.ip))
     out.push({key: f.key, ip: f.ip, sev: f.page ? "high" : "info", top: !!f.page, text: f.text,
-              from: "the update check", sub: f.dismissed ? disWords(f) : "", dis: !!f.dismissed, can: true});
+              from: "the update check", sub: f.dismissed ? disWords(f) : f.hint ? "to update: " + f.hint : "", dis: !!f.dismissed, can: true});
   for (const f of X.findings || []) if (here(f.ip))
     out.push({key: f.key, ip: f.ip, sev: f.severity, top: ["critical", "high"].includes(f.severity),
               text: `${f.name}: ${f.title}`, from: "the owl's review", fx: true,
@@ -3262,7 +3264,8 @@ function updWord(x) {
   const stale = x.lists_age && x.lists_age > 7 * 86400;
   let w = x.kind === "routeros" ? (x.ros_behind ? ["orange", `${x.latest} out`] : ["green", "up to date"])
     : ({esxi: 1, openwrt: 1, unifi: 1})[x.kind] ? ["gray", "not checked"] : stale ? ["orange", "lists old"]
-    : x.updates ? ["orange", `${x.updates} waiting${x.security ? `, ${x.security} security` : ""}`] : ["green", "up to date"];
+    : x.updates ? ["orange", `${x.updates} waiting${x.security ? `, ${x.security} security` : ""}`]
+    : x.ctr_waiting ? ["orange", `${x.ctr_waiting} container${x.ctr_waiting > 1 ? "s" : ""} to update`] : ["green", "up to date"];
   if (x.reboot_since) w = ["orange", w[1] + " · reboot pending"];
   return w;
 }
@@ -3395,6 +3398,8 @@ function machineState(d, x) {
         : stale ? `package lists ${dur(x.lists_age)} old — updates unknown`
         : x.updates ? `${x.updates} update${x.updates > 1 ? "s" : ""}${x.security ? ` (${x.security} security)` : ""}` : "up to date",
     x.phased ? `${x.phased} held back by Ubuntu — they come by themselves` : "",
+    x.ctr_waiting ? `${x.ctr_waiting} container${x.ctr_waiting > 1 ? "s" : ""} with a newer version (updated by hand — see below)` : "",
+    x.docker && x.docker.state === "error" ? `containers not checked: ${x.docker.reason}` : "",
     x.clients != null ? `${x.clients} Wi-Fi client${x.clients === 1 ? "" : "s"}` : "",
     x.reboot_since ? "reboot pending " + dur(NOW - x.reboot_since) : ""].filter(Boolean);
   const inst = (U.upgradable || []).includes(x.ip) && (x.updates || stale) && !x.error;
@@ -3458,6 +3463,34 @@ function rebootState(d, ip, x) {
   return {can, pend, busy: !!cur || !!S.rebootBusy[ip], sub, cls, btn, res};
 }
 
+// A machine's Docker containers (containers.py), closed until tapped: what each one runs, and what
+// the morning check made of it. lanowl tells you; an Update is yours to approve — it pulls, recreates,
+// checks the container answers, and puts the old image back by itself if it does not (`container_update`).
+const CTR_TAG = {red: "c-red", orange: "c-orange", gray: "c-gray", green: "c-green"};
+function ctrHtml(d, x) {
+  const cs = x.containers || [];
+  if (!cs.length) return "";
+  const id = "ct:" + x.ip, w = x.ctr_waiting, A = d.actions || {};
+  const props = [...(A.pending || []), ...(A.recent || [])].filter(q => q.action === "container_update" && q.ip === x.ip);
+  const rank = {red: 0, orange: 1, gray: 2, green: 3};
+  const items = [...cs].sort((a, b) => (rank[a.dot] - rank[b.dot]) || a.name.localeCompare(b.name)).map(c => {
+    // the last Update asked for this container: its button, and for an hour what it did
+    const p = props.filter(q => q.container === c.name).sort((a, b) => b.id - a.id)[0], o = (p || {}).outcome || {};
+    const recent = p && p.done_ts && NOW - p.done_ts < 3600;
+    const btn = p && p.status === "running" ? `<button class="rowbtn" disabled><span class="spin"></span>${p.queued ? "Queued" : "Updating…"}</button>`
+      : p && p.status === "pending" ? `<button class="rowbtn" type="button" data-act="approve" data-pid="${p.id}">Approve</button>`
+      : c.can_update ? `<button class="rowbtn" type="button" data-act="ctrupdate" data-uip="${esc(x.ip)}" data-ctr="${esc(c.name)}">Update</button>` : "";
+    const res = p && p.status === "running" ? `<span class="v" style="flex-basis:100%;color:var(--indigo)">${esc(stepLine(p))}</span>`
+      : recent && p.status === "done" ? `<span class="v c-green" style="flex-basis:100%;white-space:pre-line;color:var(--ct)">✓ ${esc(o.result || "done")}</span>`
+      : recent && ["failed", "skipped"].includes(p.status) ? `<span class="v c-red" style="flex-basis:100%;white-space:pre-line;color:var(--ct)">✗ ${esc(o.error || o.check || "it did not work")}</span>` : "";
+    return `<li><b>${esc(c.name)}</b><span class="v">${esc(c.image)}${c.service ? " · compose service: " + esc(c.service) : ""}</span>`
+      + `<span class="v ${CTR_TAG[c.dot] || "c-gray"}" style="color:var(--ct)">${esc(c.words)}</span>`
+      + (c.health && c.health !== "healthy" ? `<span class="tagx c-orange">${esc(c.health)}</span>` : "")
+      + (c.advisories || []).map(a => `<span class="tagx ${a.level === "critical" ? "c-red" : "c-orange"}" title="${esc(a.summary || "")}">${esc(a.id)}</span>`).join("")
+      + btn + (c.hint && !btn ? `<code class="v">${esc(c.hint)}</code>` : "") + res + `</li>`;
+  });
+  return `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>Show the ${cs.length} container${cs.length > 1 ? "s" : ""}${w ? ` (${w} with something to update)` : ""}${ic("chev")}</summary><ul>${items.join("")}</ul></details>`;
+}
 // What an Update would install, and what asked for the pending reboot:
 // the list itself, closed until tapped, security first. Kept open across the 5-s refresh like
 // an answer's checks (CH.how).
@@ -3497,7 +3530,7 @@ function manageHtml(d, ip, lead = "") {
   if (x) {
     const m = machineState(d, x);
     h += `<div class="row"><span class="sd c-${m.dot}"></span><span class="rt"><span class="rn">Updates</span><span class="rs wrap">${esc(m.bits.join(" · "))}</span>${m.res}</span>${m.btn}</div>`;
-    const pk = pkgHtml(x);
+    const pk = pkgHtml(x) + ctrHtml(d, x);
     if (pk) h += `<div class="pkrow">${pk}</div>`;
   }
   if (canReboot) {
@@ -3529,7 +3562,7 @@ function secHtml(d, ip) {
   if (xf.length) h += `<div class="list">` + xf.map(f => `<div class="row"><span class="sd c-${f.dismissed ? "gray" : SEV[f.severity] || "gray"}"></span>
     <span class="rt"><span class="rn wrap" style="font-weight:${!f.dismissed && ["critical", "high"].includes(f.severity) ? 600 : 400}">${esc(cap(f.title))}</span><span class="rs wrap">${esc(f.dismissed ? disWords(f) : `the owl's review · ${f.evidence}${f.fix ? " → " + f.fix : ""}`)}</span></span></div>`).join("") + `</div>`;
   if (fs.length) h += `<div class="list">` + fs.map(f => `<div class="row"><span class="sd c-${f.page ? "red" : "gray"}"></span>
-    <span class="rt"><span class="rn wrap" style="font-weight:${f.page ? 600 : 400}">${esc(cap(bare(f.text)))}</span>${f.dismissed ? `<span class="rs wrap">${esc(disWords(f))}</span>` : ""}</span></div>`).join("") + `</div>`;
+    <span class="rt"><span class="rn wrap" style="font-weight:${f.page ? 600 : 400}">${esc(cap(bare(f.text)))}</span>${f.dismissed ? `<span class="rs wrap">${esc(disWords(f))}</span>` : f.hint ? `<span class="rs wrap">to update: <code>${esc(f.hint)}</code></span>` : ""}</span></div>`).join("") + `</div>`;
   const cf = (U.findings || []).find(f => f.key === "cve:" + ip && f.dismissed);
   if (v) {
     h += `<div class="card" style="margin-top:${fs.length ? 10 : 0}px"><div class="mh"><b>Vulnerability scan</b><span class="fine" style="margin-left:auto">${(U.scan || {}).ts ? esc(clock(U.scan.ts)) : ""}</span></div>
@@ -4346,6 +4379,13 @@ document.addEventListener("click", async e => {
     delete S.upgBusy[ip];
     await refresh();
     if (!r.ok) { toast(r.error || "Could not ask for it."); renderSec(S.d); return; }
+    approveProp(r.id, r.proposal);
+  } else if (act === "ctrupdate") {
+    // one container's Update: only PROPOSED here (the rules and a fresh check), then the confirm sheet
+    t.disabled = true;
+    const r = await post("/api/upgrade", {ip: t.dataset.uip, container: t.dataset.ctr}).catch(() => ({ok: false, error: "lanowl is not answering."}));
+    await refresh();
+    if (!r.ok) { toast(r.error || "Could not ask for it."); return; }
     approveProp(r.id, r.proposal);
   } else if (act === "reboot") {
     const ip = t.dataset.rip;

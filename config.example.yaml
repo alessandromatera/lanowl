@@ -240,6 +240,7 @@ actions:
     restart_service: {}
     apt_upgrade: {}
     routeros_upgrade: {}
+    container_update: {}              # one Docker container; `enabled: false` switches it off
     reboot: {hold_min: 5}             # its alerts are held this long while it restarts
   session:                          # investigation sessions: the model's own diagnostics
     minutes: 15

@@ -62,7 +62,7 @@ import time
 import xml.etree.ElementTree as ET
 from typing import Optional
 
-from . import probes
+from . import containers as ct, probes
 from .checks import PASSIVE, CheckError, Checks, KEEP_OUT, _exec, parse_nmap_xml  # noqa: F401 (tests patch A._exec)
 from .reboot import Rebooter
 from .report import PROPOSAL_MARK, _html, blabel, label, plural
@@ -93,11 +93,12 @@ CATALOG = {
     "reboot": "Reboot the device",
     "apt_upgrade": "Update the system",
     "routeros_upgrade": "Update RouterOS",
+    "container_update": "Update a container",
     "investigate": "Investigation session",
     "device_command": "Run a command",
 }
 PROPOSABLE = ("nmap_scan", "nmap_service", "restart_service", "shelly_reboot",
-              "reboot", "apt_upgrade", "routeros_upgrade")
+              "reboot", "apt_upgrade", "routeros_upgrade", "container_update")
 
 
 def unit_risk(unit: str) -> str:
@@ -110,11 +111,12 @@ def unit_risk(unit: str) -> str:
 # After an action that CHANGED something ran on a device, the same action on it is refused
 # for this long (catalog.<action>.cooldown_min overrides): no reboot loops, from anyone.
 COOLDOWN_MIN = {"restart_service": 30, "shelly_reboot": 30, "reboot": 30,
-                "apt_upgrade": 60, "routeros_upgrade": 60}
+                "apt_upgrade": 60, "routeros_upgrade": 60, "container_update": 30}
 RUN_TIMEOUT_S = {"nmap_scan": 180, "nmap_service": 240, "restart_service": 100,
                  "shelly_reboot": 120, "reboot": 780, "apt_upgrade": 3300,
                  "routeros_upgrade": 2000,          # both include the backup taken first;
                                                     # RouterOS + firmware = two reboots
+                 "container_update": 1800,          # a big pull, the wait for it, a rollback
                  "device_command": 90}
 STEPS_SHOWN = 12           # checks listed on a session's Telegram message
 SHELLY_BACK_S = 90         # how long a rebooting Shelly may take to answer again
@@ -416,6 +418,10 @@ class Actions:
                 "routeros_upgrade — install MikroTik's newer RouterOS on "
                 f"{', '.join(self.a.updates.ros_upgradable()) or 'none'} (downloads, then "
                 "reboots it; its alerts are held). "
+                "container_update — update ONE Docker container whose app has a newer version "
+                "(pull, recreate, health check, rolled back by itself if it does not come back; "
+                "needs `container`), only: "
+                f"{self.a.updates.container_listing()}. "
                 "Only for devices in the inventory. "
                 "Propose only when it would clearly settle or fix something. To LOOK at "
                 "anything (ping, mtr, DNS, certificates, scans, a host's health, the tunnels) "
@@ -432,6 +438,8 @@ class Actions:
                 "service": {"type": "string",
                             "description": "restart_service only: one of that device's "
                                            "listed services"},
+                "container": {"type": "string",
+                              "description": "container_update only: the container's name"},
             }, "required": ["action", "ip", "reason"]}}}
 
     # --- proposing ------------------------------------------------------------
@@ -442,14 +450,14 @@ class Actions:
             return {"error": "proposing actions is not available here"}
         return await self._propose(args if isinstance(args, dict) else {}, src)
 
-    async def ask(self, action: str, ip: str, via: str) -> dict:
+    async def ask(self, action: str, ip: str, via: str, container: str = "") -> dict:
         """The owner asked for it themselves: /reboot on Telegram, the Reboot
         button in a device's sheet on the dashboard. The same rules and the same check as a
         proposal of the model's — and still a button to press (Telegram) or a confirm
         (dashboard): a typo must not reboot the wrong thing. {"proposal"} or {"refused"}."""
         if not self.enabled:
             return {"refused": self.off_reason()}
-        return await self._propose({"action": action, "ip": ip, "reason": ""},
+        return await self._propose({"action": action, "ip": ip, "reason": "", "container": container},
                                    {"via": via, "owner": True})
 
     async def _propose(self, args: dict, src: dict) -> dict:
@@ -619,6 +627,18 @@ class Actions:
             if hosts[ip].get("risk"):
                 p["risk"].append(str(hosts[ip]["risk"]))
             return ""
+        if action == "container_update":
+            # only a container the update check found a newer app version for, run by compose,
+            # on a machine the owner let lanowl update (updates.container_updatable)
+            offered = self.a.updates.container_updatable().get(ip) or {}
+            cname = str(args.get("container") or "").strip()
+            if cname not in offered:
+                return (f"{cname or 'a container'} cannot be updated from here; it can be done for: "
+                        f"{self.a.updates.container_listing()}")
+            plan = offered[cname]
+            p["args"] = {"container": cname, "image_id": plan["image_id"]}
+            p["command"] = "\n".join(ct.update_commands(plan))
+            return ""                     # its risks come with its check (updates.container_check)
         if action == "restart_service":
             # its own allow-list decides (the inventory's `restart: {units}`), a VPS included
             units = self._restartable().get(ip)
@@ -777,6 +797,8 @@ class Actions:
             return await self.a.updates.upgrade_check(ip, name)
         if action == "routeros_upgrade":
             return await self.a.updates.ros_upgrade_check(ip, name)
+        if action == "container_update":
+            return await self.a.updates.container_check(p)
         if action == "device_command":
             return {"ok": True, "note": ""}       # the owner read the command itself
         return {"ok": False, "note": "unknown action"}
@@ -1488,6 +1510,9 @@ class Actions:
                 res[key] = f"{res.get(key, '')}\n{cap_first(words)}"
             return res
 
+        if action == "container_update":
+            return await self.a.updates.container_run(p, chk)
+
         if action == "device_command":
             return await self.a.devcmds.run_approved(p)
 
@@ -1665,7 +1690,8 @@ class Actions:
         if p.get("action") == "investigate":
             return self._session_block(p, alone, tight)
         head = [f"{PROPOSAL_MARK} <b>{'' if alone else '#' + str(p['id']) + ' '}{_html(CATALOG[p['action']])}"
-                f"</b> — {blabel(p.get('name'), p['ip'])}"]
+                f"</b> — {blabel(p.get('name'), p['ip'])}"
+                + (f" · {_html((p.get('args') or {}).get('container'))}" if p["action"] == "container_update" else "")]
         what = [f"<code>{_html(p.get('command') or '')}</code>"]
         if p.get("owner"):
             what.append(f"<i>Asked by you on {_VIA.get(p['via'], p['via'])}</i>")
@@ -1860,6 +1886,7 @@ class Actions:
     def public(self, p: dict) -> dict:
         return {"id": p.get("id"), "action": p["action"], "title": CATALOG.get(p["action"], p["action"]),
                 "ip": p["ip"], "label": label(p.get("name"), p["ip"]) if p.get("ip") else "",
+                "container": (p.get("args") or {}).get("container"),
                 "reason": p.get("reason"), "via": p.get("via"), "ts": p.get("ts"),
                 "owner": bool(p.get("owner")), "after": p.get("after"),
                 "expires": p.get("expires"), "status": p.get("status"),

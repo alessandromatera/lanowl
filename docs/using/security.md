@@ -21,8 +21,9 @@ updates:
 At `at` every day, lanowl reads each machine's waiting updates, read only: `apt` on Linux,
 RouterOS against MikroTik's own latest release (and whether the versions in between were
 security releases), Home Assistant's update list (which covers its add-ons and the firmware it
-knows), ESXi's version, OpenWrt's and UniFi's release, your profiles' `updates`. It also
-notices an insecure service newly open (telnet, ftp).
+knows), ESXi's version, OpenWrt's and UniFi's release, your profiles' `updates`, and the
+Docker containers of a Linux machine ([below](#docker-containers)). It also notices an insecure
+service newly open (telnet, ftp).
 
 **What pages, once:** a reboot pending for more than 3 days, a security update still not
 installed after 2 days, a security release or a serious vulnerability for something
@@ -33,6 +34,65 @@ or the owl's proposal. When an update leaves the machine asking for a reboot, th
 reboot finishes them" and lanowl proposes that reboot at once, on the dashboard
 (**Approve reboot** on the same row) and on Telegram: it is checked first and its alerts are held
 while it restarts, as any reboot. A machine lanowl cannot reboot says "reboot it yourself".
+
+### Docker containers
+
+On every Linux machine of the update check that runs Docker, the same morning check looks at the
+running containers, with the login it already uses. Nothing is switched on per machine. A
+machine without Docker says nothing; one whose login may not use it (it needs the `docker`
+group) says so on its row: no error, no message. It runs one fixed command that only reads
+(`docker ps` and `docker inspect`), and then asks each image's registry, anonymously, whether the
+tag has moved.
+Docker Hub, GitHub's `ghcr.io`, Quay and any other public registry work; a registry on your own
+network, or one that asks for a login, is not asked ("could not check" on the dashboard, nothing
+more). Only the image's name and tag leave your network: never an address, a host or a container name.
+
+It tells you in a message only when it is worth it, once for each thing:
+
+- **The app's version changed.** From the image's own version label, else the `NGINX_VERSION`
+  or `VERSION` kind of variable in its environment (`NGINX_VERSION` for nginx, `NODE_VERSION` for
+  node), else, for a tag like `2025.3.1`, the tag itself: "container broker 3.4.1 → 3.4.2", with
+  the command you would run, for instance `docker compose pull mosquitto && docker compose up -d mosquitto`.
+- **A pinned tag has a newer one.** For `tunnel:2025.3.1`, `3.4.1`, `v1.2.3` or
+  `1.27-alpine`, when the repository has a newer tag of the same shape (the same suffix, such as
+  `-alpine`, the same number of parts; release candidates, betas and nightlies are ignored).
+- **An advisory names the version that runs.** For a few well-known images (Mosquitto, nginx,
+  Jellyfin, Node-RED, cloudflared) lanowl asks OSV.dev, and only OSV.dev, about the exact
+  version, sending nothing but the package and the version. A **critical** one (CVSS 9 or more)
+  is a message of its own, once; a high one comes with the morning's other findings.
+
+Everything else stays quiet: a rebuilt image with the same app version (common with tags like
+`latest` or `stable-alpine`) and a local build whose base image has a newer build are counted in
+the weekly review, and nothing more. A local build says what it is built on with the labels
+`org.opencontainers.image.base.name` and `org.opencontainers.image.base.digest`; without them it is
+"local build, base unknown".
+
+lanowl tells you; with your approval it updates a container (pull, recreate, health check,
+rolled back by itself if it does not come back). It never does it on its own. lanowl's own
+containers are left out here: its own updates are on [lanowl's version and updates](settings.md).
+
+### Updating a container
+
+A container whose app has a newer version (a moving tag such as `latest` or `stable-alpine`), run
+by Docker Compose from a public registry, on a machine you let lanowl update (`upgrade` in its
+`manage`, as for apt), gets an **Update** button in the machine's sheet (Manage → Show the
+containers), and the owl may propose it too. A pinned tag (`2025.3.1`) is not offered: its tag
+is in your compose file, which lanowl never edits (the hint says what to change). A container
+you built yourself is not offered either: rebuild it.
+
+The card shows the exact commands, and nothing runs until you approve:
+
+1. the running image is kept under its own name (`<image>:lanowl-rollback`), so nothing prunes it;
+2. `docker compose pull <service>`, then `docker compose up -d <service>` in the project's folder;
+3. lanowl waits up to 2 minutes for the container to run on the new image (and to be healthy,
+   if it has a healthcheck);
+4. if it does not, lanowl reads the container's last 20 log lines, puts the old image back and
+   starts it again. The result quotes those log lines as the container wrote them, and compose's
+   own error line when compose is what failed. A compose command that fails before anything
+   changed (it cannot read an `env_file`, say) stops there, and says so.
+
+On success: "broker 3.4.1 → 3.4.2, running". The rollback image stays until the next update of that
+container replaces it.
 
 ### The monthly vulnerability scan
 

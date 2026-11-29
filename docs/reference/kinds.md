@@ -28,7 +28,7 @@ Any kind, `generic` included, can be rebooted through a Home Assistant button:
 |---|---|---|
 | `mikrotik` | A password | ssh with RouterOS commands. Updates are compared with MikroTik's own release list, and a release whose changelog mentions a security fix is flagged. An upgrade downloads the package, then reboots to install it. Backups are an `/export` plus a binary backup, copied off and deleted from the router. |
 | `openwrt` | A password | ssh. Reads its release, board, uptime and Wi-Fi clients. There is no feed of the latest release per board, so the owl's review judges its age. |
-| `linux` | lanowl's key, or a password | ssh. Updates from `apt`, a pending reboot and what asked for it; upgrades with `apt`; restarts only the units listed in `restart.units`. A user other than root needs sudo. |
+| `linux` | lanowl's key, or a password | ssh. Updates from `apt`, a pending reboot and what asked for it; its Docker containers (a new app version, a newer pinned tag, an advisory; one is updated only with your approval, and rolled back by itself if it does not come back); upgrades with `apt`; restarts only the units listed in `restart.units`. A user other than root needs sudo. |
 | `esxi` | A password | ssh. Its version, its exposure, and backups of the host's configuration bundle and every VM's settings. |
 | `unifi` | A password | ssh. Read only: a UniFi device is updated from your UniFi app. |
 | `homeassistant` | `access.ha_url` and `tokens.homeassistant` | Home Assistant's API for updates and restarts. Its backups also need an ssh login with a password: lanowl makes a full backup, copies it across, and deletes it on Home Assistant. Home Assistant's own automatic backups are never touched. |

@@ -678,8 +678,9 @@ class Dashboard:
 
     async def api_reboot(self, request):
         """{"ip"} — the Reboot button in a device's sheet (and /api/upgrade: Install on the
-        Updates card). Only PROPOSES it, with the same rules and check as the model's
-        proposals; the page then asks for the confirm like any other (api_action).
+        Updates card; with {"container"}: that Docker container's Update). Only PROPOSES it,
+        with the same rules and check as the model's proposals; the page then asks for the
+        confirm like any other (api_action).
         {"ok", "id"} or {"ok": false, "error": why not}."""
         body = await self._body(request)
         ip = str((body or {}).get("ip") or "")
@@ -689,7 +690,10 @@ class Dashboard:
         if request.path == "/api/upgrade":
             action = ("routeros_upgrade" if ip in self.a.updates.ros_upgradable()
                       else "apt_upgrade")
-        r = await self.a.actions.ask(action, ip, "dashboard")
+        container = ""
+        if request.path == "/api/upgrade" and (body or {}).get("container"):
+            action, container = "container_update", str(body["container"])      # one Docker container
+        r = await self.a.actions.ask(action, ip, "dashboard", container=container)
         if r.get("refused"):
             return web.json_response({"ok": False, "error": r["refused"]}, status=409)
         p = self.a.actions._get(r.get("proposal"))

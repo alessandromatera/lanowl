@@ -100,7 +100,9 @@ device, and nothing that changes a device runs without your button.
 
 - Every morning, what is waiting: apt, RouterOS (and whether a version in between was a
   security release), Home Assistant with its add-ons and the firmware it knows, ESXi,
-  OpenWrt, UniFi, your own kinds.
+  OpenWrt, UniFi, your own kinds, and the Docker containers of a Linux machine (a new app
+  version, a newer pinned tag, an advisory). lanowl tells you; with your approval it updates a
+  container (pull, recreate, health check, rolled back by itself if it does not come back).
 - It pages only when it matters: a security update waiting 2 days, a reboot pending for 3.
 - Install with a button: an apt upgrade or a RouterOS update, with a backup first when
   backups are on. A failed backup stops the update.
