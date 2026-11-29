@@ -2133,6 +2133,10 @@ class Lanowl:
                 # updates and the monthly scan run as tasks of their own, like the audit
                 if self.updates.due(t0):
                     self.updates.start("scheduled")
+                # ten minutes after this start, an ESXi host that had just booted (an update's
+                # reboot): checked at once, so its new build and the VMs back are told
+                if self.updates.boot_due(t0, self._started):
+                    self.updates.start_boot_look(self._started)
                 if self.updates.scan_due(t0):
                     self.updates.start_scan("scheduled")
                 # a scan whose matches were never checked (the check is newer than the scan, or

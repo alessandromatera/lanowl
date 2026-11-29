@@ -3143,7 +3143,7 @@ async function logout(everywhere) {
 // shows up for it; an open insecure port until undone.
 const backWhen = k => k.startsWith("port:") ? "until you undo it" : k.startsWith("cve:") ? "back if a scan finds something new on it"
   : k.startsWith("reboot:") ? "back if a new reboot becomes pending" : k.startsWith("secupd:") ? "back if a new security update appears"
-  : k.startsWith("ros:") ? "back when a newer RouterOS is out"
+  : k.startsWith("ros:") ? "back when a newer RouterOS is out" : k.startsWith("esxi:") ? "back when a newer ESXi build is out"
   : k.startsWith("ctr:") ? "back if a newer version or another advisory shows up"
   : k.startsWith("exp:") || isLook(k) ? "until you undo it, or the problem is gone" : "back if something new shows up";
 const disWords = f => `Accepted ${clock(f.dismissed.ts)}${f.dismissed.note ? " · " + f.dismissed.note : ""} — ${backWhen(f.key)}`;
@@ -3295,7 +3295,9 @@ const agoShort = ts => { const v = NOW - ts; return v < 3600 ? Math.max(1, Math.
 function updWord(x) {
   if (x.error) return ["red", "not read"];
   const stale = x.lists_age && x.lists_age > 7 * 86400;
+  const ex = x.kind === "esxi" && x.esxi && !x.esxi.table ? x.esxi : null;
   let w = x.kind === "routeros" ? (x.ros_behind ? ["orange", `${x.latest} out`] : ["green", "up to date"])
+    : ex ? (ex.latest ? ["orange", `${ex.latest.short} out`] : ["green", "up to date"])
     : ({esxi: 1, openwrt: 1, unifi: 1})[x.kind] ? ["gray", "not checked"] : stale ? ["orange", "lists old"]
     : x.updates ? ["orange", `${x.updates} waiting${x.security ? `, ${x.security} security` : ""}`]
     : x.ctr_waiting ? ["orange", `${x.ctr_waiting} container${x.ctr_waiting > 1 ? "s" : ""} to update`] : ["green", "up to date"];
@@ -3422,9 +3424,12 @@ function machineState(d, x) {
   // RouterOS (the system) and the RouterBOARD firmware (its boot code) are said apart: a
   // current RouterOS can still carry an older firmware, which only a flash + reboot installs
   // no feed of the latest release for these: never "up to date"
-  const nofeed = {esxi: "the latest build is not checked", openwrt: "a newer release is not checked here",
-                  unifi: "updated from the UniFi app"}[x.kind];
+  // an ESXi host: its build against Broadcom's table (updates.py), updated by hand
+  const ex = x.kind === "esxi" && x.esxi && !x.esxi.table ? x.esxi : null;
+  const nofeed = {esxi: ex ? "" : "the latest build is not checked" + (x.esxi && x.esxi.table ? " — " + x.esxi.table : ""),
+                  openwrt: "a newer release is not checked here", unifi: "updated from the UniFi app"}[x.kind];
   const bits = x.error ? [x.error] : nofeed ? [x.os, nofeed, x.clients != null ? `${x.clients} Wi-Fi client${x.clients === 1 ? "" : "s"}` : ""].filter(Boolean)
+    : ex ? esxiBits(ex)
     : [ros && !x.ros_behind ? `${x.os}, up to date` : x.os,
     ros ? [x.ros_behind ? `${x.latest} available${x.security ? " — a security release" : ""}` : "",
            x.fw_new && x.fw && x.fw !== x.fw_new ? `firmware ${x.fw} → ${x.fw_new}${x.ros_behind ? "" : " (one reboot)"}` : ""].filter(Boolean).join(" · ")
@@ -3536,6 +3541,13 @@ function pkgHtml(x) {
   } else if (x.kind === "homeassistant" && (x.ha || []).length) {
     items = x.ha.map(u => `<li><b>${esc(u.title)}</b><span class="v">${esc(u.installed || "?")} → ${esc(u.latest || "?")}</span></li>`);
     what = `the ${x.ha.length} update${x.ha.length > 1 ? "s" : ""}`;
+  } else if (x.kind === "esxi" && x.esxi && (x.esxi.behind || []).length) {
+    const rs = x.esxi.behind;
+    items = rs.map(r => `<li><b>${esc(r.name)}</b><span class="v">build ${esc(r.build)}${r.when ? " · " + esc(r.when) : ""}</span>`
+      + (r.security || []).map(i => `<span class="tagx c-red">${esc(i)}</span>`).join("")
+      + (r.security === null ? `<span class="tagx c-gray">notes not read</span>` : "")
+      + (/^https:\/\/techdocs\.broadcom\.com\//.test(r.notes || "") ? `<a class="lnk v" href="${esc(r.notes)}" target="_blank" rel="noopener noreferrer">release notes</a>` : "") + `</li>`);
+    what = `the ${rs.length} release${rs.length > 1 ? "s" : ""} since ${esc(x.esxi.installed)}`;
   } else if (x.kind === "routeros" && x.ros_behind && (x.security_releases || []).length) {
     items = [`<li><span class="v">Security releases between ${esc(x.os)} and ${esc(x.latest)}:</span><b>${x.security_releases.map(esc).join(", ")}</b></li>`];
     what = "the security releases";
@@ -3544,6 +3556,26 @@ function pkgHtml(x) {
   if (!items.length) return "";
   const id = "pk:" + x.ip;
   return `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>Show ${what || "what the reboot is for"}${ic("chev")}</summary><ul>${items.join("")}</ul></details>`;
+}
+
+// An ESXi host's newest build, said on the sheet's Updates line: installed, newest, how far behind.
+function esxiBits(e) {
+  const rs = e.behind || [], sec = rs.filter(r => (r.security || []).length).length, l = e.latest;
+  if (!l) return [e.installed, "up to date"];
+  return [e.installed, `${l.name} available (build ${l.build}${l.when ? ", " + l.when : ""})`
+    + (rs.length > 1 ? ` — ${rs.length} releases behind` : "") + (sec ? `, ${sec} with security fixes` : ""),
+    "updated by hand — the steps are below"];
+}
+// How to install it by hand (updates.py esxi_steps), closed until tapped: lanowl may run on this
+// host, so it never updates it itself. The actions are numbered; what the host's own reading
+// says about the reboot (autostart, ssh) follows, unnumbered.
+function esxiStepsHtml(x) {
+  const st = (x.esxi || {}).steps || [];
+  if (!st.length) return "";
+  const id = "st:" + x.ip;
+  let n = 0;
+  const items = st.map(s => `<li><span>${s.note ? "" : ++n + ". "}${esc(s.text)}</span>${s.cmd ? `<code>${esc(s.cmd)}</code>` : ""}</li>`);
+  return `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>How to update it by hand${ic("chev")}</summary><ul>${items.join("")}</ul></details>`;
 }
 
 // The device sheet's Manage section: everything that can be done to this machine, from
@@ -3563,7 +3595,7 @@ function manageHtml(d, ip, lead = "") {
   if (x) {
     const m = machineState(d, x);
     h += `<div class="row"><span class="sd c-${m.dot}"></span><span class="rt"><span class="rn">Updates</span><span class="rs wrap">${esc(m.bits.join(" · "))}</span>${m.res}</span>${m.btn}</div>`;
-    const pk = pkgHtml(x) + ctrHtml(d, x);
+    const pk = pkgHtml(x) + ctrHtml(d, x) + esxiStepsHtml(x);
     if (pk) h += `<div class="pkrow">${pk}</div>`;
   }
   if (canReboot) {

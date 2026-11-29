@@ -707,6 +707,11 @@ class Exposure:
                                          sudo_pw=True, timeout_s=90)
         elif via == "esxi":
             rc, out, err = await acc.ssh(ip, ESXI, timeout_s=90)
+            # its patch level, as the morning's update check read it against Broadcom's table
+            u = getattr(self.a, "updates", None)
+            fact = u.esxi_fact(ip) if u is not None else ""
+            if fact and rc is not None and (out or "").strip():
+                out += f"\n== patch level\n{fact}\n"
         elif via == "openwrt":
             rc, out, err = await acc.ssh(ip, OPENWRT, timeout_s=60)
         elif via == "profile":                                 # the owner's own kind

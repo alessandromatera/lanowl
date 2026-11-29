@@ -21,7 +21,8 @@ updates:
 At `at` every day, lanowl reads each machine's waiting updates, read only: `apt` on Linux,
 RouterOS against MikroTik's own latest release (and whether the versions in between were
 security releases), Home Assistant's update list (which covers its add-ons and the firmware it
-knows), ESXi's version, OpenWrt's and UniFi's release, your profiles' `updates`, and the
+knows), an ESXi host's build against Broadcom's table of builds ([below](#an-esxi-host)),
+OpenWrt's and UniFi's release, your profiles' `updates`, and the
 Docker containers of a Linux machine ([below](#docker-containers)). It also notices an insecure
 service newly open (telnet, ftp).
 
@@ -93,6 +94,35 @@ The card shows the exact commands, and nothing runs until you approve:
 
 On success: "broker 3.4.1 → 3.4.2, running". The rollback image stays until the next update of that
 container replaces it.
+
+### An ESXi host
+
+The morning check reads the host's build and compares it with Broadcom's table of every ESXi
+build (VMware's knowledge base article 316595, a public page: lanowl asks for the page, and sends
+nothing of yours). A newer release is a later build of your update line (8.0.3), or of a later line
+of the same release (8.0.2 → 8.0.3), never another major release. lanowl reads the release notes
+of each one: a release whose notes name a VMware security advisory (VMSA) or a CVE is a security
+release.
+
+"ESXi 8.0 Update 3b (build 24280767) → ESXi 8.0 Update 3d (build 24585383, 4 Mar 2025), 2 releases
+behind — 1 was a security release: 8.0 Update 3d (VMSA-2025-0004)". It pages once for each newest build,
+when a release you miss fixed a vulnerability; otherwise it waits on the Security tab. The machine's
+sheet lists the releases since yours (each with its advisories and a link to its release notes)
+and **How to update it by hand**.
+
+lanowl never updates an ESXi host itself: it may be one of its VMs, and would switch itself off
+halfway. The steps use the host's own reading: the datastore to copy the offline bundle to, the
+VMs to shut down, the ones its autostart will not start again (and the ones it starts although
+they are off now), and whether SSH comes back with the host.
+
+Once the host runs another build, one message says it: the build now and before, and which of the
+VMs running at the last check are running again, or not. When lanowl is one of those VMs, it
+looks ten minutes after it starts again, if the host had just booted; otherwise at the next
+morning check, or your **Check now**.
+
+What it runs on the host only reads: `vmware -vl`, `esxcli system stats uptime get`,
+`vim-cmd vmsvc/getallvms`, `esxcli vm process list`, the autostart's
+`vim-cmd hostsvc/autostartmanager/get_defaults` and `get_autostartseq`, and `chkconfig --list`.
 
 ### The monthly vulnerability scan
 

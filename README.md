@@ -99,7 +99,8 @@ device, and nothing that changes a device runs without your button.
 ### Updates, reboots, backups
 
 - Every morning, what is waiting: apt, RouterOS (and whether a version in between was a
-  security release), Home Assistant with its add-ons and the firmware it knows, ESXi,
+  security release), Home Assistant with its add-ons and the firmware it knows, ESXi (its build
+  against Broadcom's, the steps to update it by hand, and the VMs back afterwards),
   OpenWrt, UniFi, your own kinds, and the Docker containers of a Linux machine (a new app
   version, a newer pinned tag, an advisory). lanowl tells you; with your approval it updates a
   container (pull, recreate, health check, rolled back by itself if it does not come back).
