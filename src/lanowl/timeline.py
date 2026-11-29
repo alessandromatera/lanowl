@@ -348,7 +348,9 @@ def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict,
                            "by": c.get("by")})
     for f in findings:
         if (f.get("ts") or 0) >= since:
+            # with its device's address (a device log's): its site, its sheet
             others.append({"type": "check", "id": f"chk:{f['ts']:.3f}", "ts": f["ts"], "source": f.get("source"),
+                           **({"ip": f["ip"]} if f.get("ip") else {}),
                            "problem": bool(f.get("problem")), "severity": f.get("severity"),
                            "kind": f.get("kind"), "summary": f.get("summary"), "detail": f.get("detail"),
                            "log": list(f.get("log") or []),

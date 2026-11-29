@@ -108,7 +108,10 @@ there. A log check opens to the lines it read. An approval says
 which browser it came from.
 
 Filter by kind: Outages, Internet, Security & logs, The owl, New devices, Actions, Messages.
-Tapping an action opens it in a sheet (its steps, what it found, its buttons); tapping anything
+With a site picked, the owl's verdicts and the messages are the ones that name a device of that
+site (a weekly review that names a device of each site is under each); one that names none (the
+owl's all is well, lanowl's own news) is under **All sites**. The counts on
+the kinds are that site's. Tapping an action opens it in a sheet (its steps, what it found, its buttons); tapping anything
 about a device opens that device's sheet at it.
 **Seven days at a glance** (a lane per device, moments when several went down together shaded)
 is folded to one line; **Show the lanes** opens it.

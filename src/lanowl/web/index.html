@@ -2125,9 +2125,42 @@ const quietIt = x => (x.type === "incident" && x.cat !== "down") || (x.type === 
   || (x.type === "config" && ["low", "none"].includes(x.risk)) || (x.type === "owl" && x.health === "ok")
   || x.type === "telegram" || x.type === "refused";
 const shownIn = (x, f) => f === "all" ? !(x.type === "telegram" && x.attached) : tlType(x) === f;
+// The sites a text names: the devices in it by their address (a label is "Name (ip)") or by
+// their name. An address counts when it is a watched device, on a site's network, or private:
+// an outside one (an attacker's, in a log line) is no site's. A router log is the router's.
+const IPRX = /(?:^|[^\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.]*\d)/g;
+const NAMERX = new Map();
+const privIp = ip => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
+function textSites(d, text) {
+  const t = String(text || "").replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  const out = new Set(), devs = d.devices || [];
+  const nets = (d.sites || []).flatMap(s => (s.nets || []).map(n => n.split("/"))), v4 = ip => ip.split(".").every(b => +b < 256);
+  for (const [, ip] of t.matchAll(IPRX))
+    if (v4(ip) && (privIp(ip) || devs.some(x => x.ip === ip) || nets.some(([b, m]) => { const v = ip4(ip), a = ip4(b); return v >= a && v < a + 2 ** (32 - +m); })))
+      out.add(siteOf(d, ip));
+  if (/^\W*ROUTER LOG\b/.test(t) && d.router_ip) out.add(siteOf(d, d.router_ip));
+  for (const x of devs) {
+    const n = String(x.name || "");
+    if (n.length < 3 || out.has(x.site || siteOf(d, x.ip)) || !t.includes(n)) continue;
+    if (!NAMERX.has(n)) NAMERX.set(n, new RegExp("(^|[^\\p{L}\\p{N}_])" + n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\p{L}\\p{N}_])", "u"));
+    if (NAMERX.get(n).test(t)) out.add(x.site || siteOf(d, x.ip));
+  }
+  return out;
+}
+// what the owl said and what lanowl told you: under a site, only what names one of its devices;
+// a verdict or a message that names none (the owl's all is well, lanowl's own news) is under All sites
+const TLS = new WeakMap();
+const rowSites = (d, x) => {
+  if (!TLS.has(x)) TLS.set(x, x.type === "owl"
+    ? textSites(d, (x.issues || []).length ? x.issues.map(v => v.device || "").join("\n") : "")
+    : textSites(d, x.full || x.text));
+  return TLS.get(x);
+};
 function tlSite(d, x) {
-  if (S.site === "all" || x.type === "telegram" || x.type === "owl") return true;   // what lanowl told you, the owl's word on the network
+  if (S.site === "all") return true;
+  if (x.type === "telegram" || x.type === "owl") return rowSites(d, x).has(S.site);
   if (x.type === "incident") return x.members.some(m => siteOf(d, m.ip) === S.site);
+  if (x.type === "rename" && x.site) return x.site === S.site;
   if (x.type === "wan") return S.site === "home";
   if (x.type === "new_device") return x.site === S.site;
   if (x.type === "check") { const ip = logIp(d, x); return !!ip && siteOf(d, ip) === S.site; }
