@@ -197,6 +197,7 @@ class Fixes:
         t0 = time.time()
         v = None
         if not self.a.no_llm:
+            facts = self._fit(f, facts, src)
             async with self.a.model_turn():
                 v = await self.a.agent.ask_json(SYSTEM, self.context(f, facts, src), timeout_s=self.timeout_s)
         fix = self.normalise(v)
@@ -209,6 +210,19 @@ class Fixes:
         self._save()
         log.info("fixes: %s %s in %.0fs", key, "written" if fix else "not written", time.time() - t0)
         return fix
+
+    def _fit(self, f: dict, facts: str, src: str) -> str:
+        """The machine's facts, cut to what fits the model's context with the rules and the problem
+        (the review hands them over whole): past its context Ollama drops the FRONT of the prompt —
+        the rules that keep lanowl's own login, and the problem itself."""
+        from .exposure import CTX_SHARE, MIN_ROOM, Exposure
+        ctx = int((getattr(self.a.agent, "options", None) or {}).get("num_ctx") or 0)
+        if not ctx or not facts:
+            return facts
+        ex = getattr(self.a, "exposure", None)
+        ratio = ex._ratio() if ex is not None else 3.0
+        room = max(int(CTX_SHARE * ctx * ratio) - len(SYSTEM) - len(self.context(f, "", src)), MIN_ROOM)
+        return Exposure._cut_text(facts, room)[0] if len(facts) > room else facts
 
     @staticmethod
     def normalise(v) -> Optional[dict]:
