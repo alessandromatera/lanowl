@@ -391,6 +391,10 @@ through the maker's or Tailscale's servers, whatever the router does; a pending 
 link lets whoever opens it add the machine to their own network. A Shelly without a local login \
 can be switched by anything on the network that reaches it; a camera's plain-http admin page \
 sends its password unencrypted.
+- Under "packages inside its containers", the monitor has checked what npm and pip installed \
+against OSV.dev, and worked out which Node-RED endpoints the routes above reach (and so which \
+modules). A critical advisory with a fix, on an endpoint the internet reaches, is already told to \
+the owner: do not repeat it. Judge what it marks NOT DECIDED from the routes and nginx above.
 - What the owner says they chose on purpose (IoT on the main LAN, ssh kept reachable on a public \
 host) is not a finding — but HOW something can be logged into still matters.
 
@@ -744,11 +748,18 @@ class Exposure:
     async def _read(self, h: dict) -> dict:
         ip, via = h["ip"], h["via"]
         acc = self.a.access
-        if via == "key":                                       # root, over lanowl's key
-            rc, out, err = await self.a.actions._ssh_run(ip, "sh -c " + _q(LINUX), 90, root=True)
-        elif via == "sudo":                                    # the listed login + its sudo
-            rc, out, err = await acc.ssh(ip, "sudo -S -p '' sh -c " + _q(LINUX),
-                                         sudo_pw=True, timeout_s=90)
+        if via in ("key", "sudo"):
+            if via == "key":                                   # root, over lanowl's key
+                rc, out, err = await self.a.actions._ssh_run(ip, "sh -c " + _q(LINUX), 90, root=True)
+            else:                                              # the listed login + its sudo
+                rc, out, err = await acc.ssh(ip, "sudo -S -p '' sh -c " + _q(LINUX),
+                                             sudo_pw=True, timeout_s=90)
+            # the packages inside its containers, as the morning's update check read them
+            # (apppkgs.py): what the internet reaches, and what it could not decide
+            u = getattr(self.a, "updates", None)
+            fact = u.apps_fact(ip) if u is not None else ""
+            if fact and rc is not None and (out or "").strip():
+                out += "\n== packages inside its containers (lanowl's update check, OSV.dev)\n" + fact + "\n"
         elif via == "esxi":
             rc, out, err = await acc.ssh(ip, ESXI, timeout_s=90)
             # its patch level, as the morning's update check read it against Broadcom's table

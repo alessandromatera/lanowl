@@ -14,8 +14,10 @@ Only what each feature needs, to the place it needs it:
 - **The update check**: MikroTik's release list; Broadcom's table of ESXi builds and the release
   notes of the newer ones; Reolink's list of hardware versions and the firmware list of each of
   your cameras' hardware; each container image's name and tag to its registry, and for a few
-  images the version to OSV.dev; and, for the monthly vulnerability check, package names,
-  versions and CVE ids to OSV.dev and NVD, never an address or a name.
+  images the version to OSV.dev; the name and version of each npm and pip package installed in
+  a container, to OSV.dev (never one installed from a file, a folder or git), and the name of a
+  module to the npm registry when its fix needs a newer one; and, for the monthly vulnerability
+  check, package names, versions and CVE ids to OSV.dev and NVD, never an address or a name.
 - **The security review**: a port scan of your own public server, from your network, and of
   your home's public address from that server, and of each remote site's when its router
   holds it; one HTTPS request to each of your own `public_names`.

@@ -50,7 +50,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Optional
 
-from . import containers as ct, kinds, netfacts as nf, probes
+from . import apppkgs as ap, containers as ct, kinds, netfacts as nf, probes
 from .checks import _exec
 from .gone import drop_rows, managed, say
 from .model import on_own_network, scan_deny, scan_state
@@ -899,7 +899,10 @@ class Updates:
                 rc, out, err = await self.a.access.ssh(ip, LINUX, timeout_s=60)
             if rc is None or "OS=" not in (out or ""):
                 return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
-            return {"kind": "linux", **parse_linux(out), "docker_raw": await self._docker(ip, via)}
+            d = await self._docker(ip, via)
+            if d["state"] == "ok":
+                d["apps_raw"] = await self._apps_read(ip, d, via)
+            return {"kind": "linux", **parse_linux(out), "docker_raw": d}
         if via == "esxi":
             tag = secrets.token_hex(6)
             rc, out, err = await self.a.access.ssh(ip, esxi_read(tag), timeout_s=60)
@@ -1012,6 +1015,51 @@ class Updates:
             return {"state": "error", "reason": "no answer", "containers": []}
         return ct.parse_docker(out)
 
+    async def _apps_read(self, ip: str, d: dict, via: str = "") -> Optional[dict]:
+        """What npm and pip installed in the machine's Node.js and Python containers, by one fixed
+        read-only command (apppkgs.read_command: hex ids only). None when there are none; a
+        container that could not be read is said so on its row."""
+        targets = [(c["id"], c["runtime"]) for c in d["containers"]
+                   if c.get("runtime") and c.get("state") == "running" and not ct._own(c)]
+        if not targets:
+            return None
+        nonce = secrets.token_hex(8)
+        try:
+            rc, out, err = await self._shell(ip, ap.read_command(targets, nonce), 240, via)
+            got = ap.parse_read(out or "", nonce) if rc is not None else {}
+        except Exception as e:
+            # what the containers print cannot fail the machine's morning read
+            log.info("updates: packages on %s: %s: %s", ip, type(e).__name__, e)
+            rc, out, err, got = None, "", type(e).__name__, {}
+        for cid, rt in targets:
+            got.setdefault(cid, {"runtime": rt, "projects": [], "pkgs": [], "nr": [], "ports": None,
+                                 "done": False, "said": [_last(err) or "no answer"], "cut": False})
+        return got
+
+    async def _apps(self, raws: dict, before: dict):
+        """The packages read in the containers, against OSV (apppkgs.Audit), onto each container's
+        row. Which of them the internet can reach comes from the security review's last facts.
+        Never raises: a failure keeps yesterday's result, marked."""
+        reads = {ip: d["apps_raw"] for ip, d in raws.items() if d and d.get("apps_raw")}
+        if not reads:
+            return
+        rows = {ip: (self.rec["hosts"].get(ip) or {}).get("containers") or [] for ip in self.rec["hosts"]}
+        x = getattr(self.a, "exposure", None)
+        facts = {ip: f.get("text") or "" for ip, f in ((x.rec.get("facts") or {}) if x is not None else {}).items()
+                 if isinstance(f, dict) and f.get("ok")}
+        try:
+            res = await ap.Audit(self._http, self.rec.setdefault("apps_osv", {})).run(reads, rows, facts)
+        except Exception:
+            log.exception("updates: the package audit failed")
+            res = {ip: {c["name"]: {"state": "error", "why": "the check failed (see lanowl's log)"}
+                        for c in rows.get(ip) or [] if c["id"] in per} for ip, per in reads.items()}
+        for ip, per in res.items():
+            old = {c.get("name"): c for c in (before or {}).get(ip) or []}
+            for c in rows.get(ip) or []:
+                if c["name"] in per:
+                    o = old.get(c["name"]) or {}
+                    c["apps"] = ap.carry(per[c["name"]], o.get("apps") if o.get("image_id") == c["image_id"] else None)
+
     async def _containers(self, raws: dict, before: Optional[dict] = None):
         """Judge every machine's containers against their registries and OSV, one lookup per
         image for the whole run, and put the result on the machine's row. Never raises: what
@@ -1031,6 +1079,7 @@ class Updates:
                 r = {"state": "error", "reason": "its containers could not be checked", "containers": []}
             h["docker"] = {"state": r["state"], "reason": r["reason"]}
             h["containers"] = r["containers"]
+        await self._apps(raws, before or {})
 
     async def _http(self, method: str, url: str, headers: Optional[dict] = None, body=None,
                     cap: int = ct.CAP) -> tuple:
@@ -1278,7 +1327,7 @@ class Updates:
                                         f"phased rollout — {_by_itself(len(held), 'installs', 'install')} "
                                         "in a few days"})
                 for c in h.get("containers") or []:
-                    out += ct.container_findings(ip, who, c)
+                    out += ct.container_findings(ip, who, c) + ap.findings(ip, who, c)
             elif h.get("kind") == "routeros":
                 inst, lat = h.get("installed", ""), h.get("latest", "")
                 if lat and vkey(lat) > vkey(inst):
@@ -1503,6 +1552,15 @@ class Updates:
         # a critical advisory about a container is a message of its own, one per container
         crit = [f for f in new if f.get("critical")]
         new = [f for f in new if not f.get("critical")]
+        # the packages inside the containers, the first time they are checked: one summary of all
+        # of it (apppkgs.first_summary), in place of one message per package
+        if not self.rec.get("apps_first") and any((c.get("apps") or {}).get("state") == "ok"
+                                                  for h in self.rec["hosts"].values() for c in h.get("containers") or []):
+            self.rec["apps_first"] = time.time()
+            text = ap.first_summary(self.rec["hosts"], self._name)
+            if text:
+                self.a._emit_telegram("digest", text, event={"category": "security"})
+            crit = [f for f in crit if not f.get("pkg")]
         for group in _by_container(crit):
             self.a._emit_telegram("critical", self._critical_text(group), event={"category": "security"})
         new = merge_models(new)
@@ -1517,6 +1575,8 @@ class Updates:
     def _critical_text(self, group: list) -> str:
         """One container's new critical advisories, as the message of its own."""
         f0 = group[0]
+        if f0.get("pkg"):
+            return self._critical_pkg_text(group)
         head = (f"{blabel(self._name(f0['ip']), f0['ip'])}: container {_html(f0['container'])} runs "
                 f"{_html(f0['running'])} ({_html(f0['image'])})")
         lines = []
@@ -1529,6 +1589,25 @@ class Updates:
                 + (f"\n<code>{_html(hint)}</code>" if hint else "")
                 + "\n\n<i>From OSV.dev, for the version it runs. lanowl updates a container only "
                   "with your approval.</i>")
+
+    def _critical_pkg_text(self, group: list) -> str:
+        """One container's packages with a new critical advisory that has a fix, used by a flow
+        the internet reaches (apppkgs.told): the message of its own."""
+        f0 = group[0]
+        lines = []
+        for f in group:
+            v = f["pkg"]
+            lines.append(f"• {_html(v['name'])} {_html(v['version'])} ({ap._kind(v)}): {_html(v['id'])}"
+                         + (f" (CVSS {v['score']:g})" if v.get("score") else "")
+                         + (f" — {_html(v['summary'])}" if v.get("summary") else "")
+                         + (f" (+{v['n'] - 1} more)" if v.get("n", 1) > 1 else "")
+                         + f"\n  {_html(v['how'])}"
+                         + (f"\n  in {_html(', '.join(v['modules']))}" if v.get("modules") else "")
+                         + (f"; reached from the internet by {_html(', '.join(v['via']))}" if v.get("via") else ""))
+        return (f"🔴 <b>Critical advisory</b>\n\n{blabel(self._name(f0['ip']), f0['ip'])}: container "
+                f"{_html(f0['container'])} ({_html(f0['image'])})\n" + "\n".join(lines)
+                + "\n\n<i>From OSV.dev, for the version installed. lanowl changes no package: an update "
+                  "of a module can change how what uses it behaves.</i>")
 
     # --- the monthly scan -----------------------------------------------------------------
     async def scan(self, reason: str = "scheduled") -> dict:
@@ -1786,6 +1865,9 @@ class Updates:
         prev = (h or {}).get("containers") or []
         row = (await ct.Containers(self._http).check_host({"state": "ok", "reason": "", "containers": [c]},
                                                           prev))["containers"][0]
+        old = next((x for x in prev if x.get("name") == c["name"]), None)
+        if old is not None and old.get("apps") and old.get("image_id") == row["image_id"]:
+            row["apps"] = old["apps"]
         if h is not None:
             rows = [x for x in prev if x.get("name") != c["name"]]
             rows.insert(next((i for i, x in enumerate(prev) if x.get("name") == c["name"]), len(rows)), row)
@@ -2131,6 +2213,12 @@ class Updates:
             return f"{esxi_installed(h)}: the latest build is not known — {h['esxi_table']}"
         return f"{esxi_installed(h)}: the newest build of its line (Broadcom's build table)"
 
+    def apps_fact(self, ip: str) -> str:
+        """The security review's lines on the packages inside a machine's containers
+        (apppkgs.fact); "" when there are none."""
+        h = self.rec["hosts"].get(ip) or {}
+        return "\n".join([x for c in h.get("containers") or [] for x in ap.fact(c)][:40])
+
     def view(self) -> dict:
         fs = self.findings() if self.rec.get("hosts") else []
         offer = self.container_updatable()
@@ -2168,7 +2256,10 @@ class Updates:
                           # the machine's containers (containers.py): the list, why there is none,
                           # and how many have something to update (not an apt update: no button)
                           "docker": h.get("docker") or None,
-                          "containers": [{**ct.view_row(c), "can_update": c.get("name") in offer.get(ip, {})}
+                          "containers": [{**ct.view_row(c), "can_update": c.get("name") in offer.get(ip, {}),
+                                          "apps": ap.view(c.get("apps")),
+                                          **({"dot": "red"} if any(ap.told(v) for v in (c.get("apps") or {}).get("vuln") or [])
+                                             else {})}
                                          for c in h.get("containers") or []],
                           "ctr_waiting": sum(1 for c in h.get("containers") or []
                                              if c.get("status") in ("app", "tag")),
@@ -2229,6 +2320,9 @@ class Updates:
             lines.append(f"🐳 {plural(q['rebuilt'], 'container image')} rebuilt with the same app version")
         for ip, image, base in q["bases"][:4]:
             lines.append(f"• {label(self._name(ip), ip)}: rebuild {image} — its base {base} has a newer build")
+        # the packages inside the containers, counted (apppkgs.py): only a critical one with a fix,
+        # on a flow the internet reaches, is ever told in its own message
+        lines += ap.weekly_lines(self.rec["hosts"], self._name)
         return lines
 
 
@@ -2245,7 +2339,7 @@ def _by_container(fs: list) -> list:
     """Findings grouped by machine and container, in the order they come."""
     groups: dict = {}
     for f in fs:
-        groups.setdefault((f["ip"], f.get("container")), []).append(f)
+        groups.setdefault((f["ip"], f.get("container"), bool(f.get("pkg"))), []).append(f)
     return list(groups.values())
 
 

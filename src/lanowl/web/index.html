@@ -3570,9 +3570,25 @@ function ctrHtml(d, x) {
       + `<span class="v ${CTR_TAG[c.dot] || "c-gray"}" style="color:var(--ct)">${esc(c.words)}</span>`
       + (c.health && c.health !== "healthy" ? `<span class="tagx c-orange">${esc(c.health)}</span>` : "")
       + (c.advisories || []).map(a => `<span class="tagx ${a.level === "critical" ? "c-red" : "c-orange"}" title="${esc(a.summary || "")}">${esc(a.id)}</span>`).join("")
-      + btn + (c.hint && !btn ? `<code class="v">${esc(c.hint)}</code>` : "") + res + `</li>`;
+      + btn + (c.hint && !btn ? `<code class="v">${esc(c.hint)}</code>` : "") + res + (c.apps ? appsHtml(c, x.ip) : "") + `</li>`;
   });
   return `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>Show the ${cs.length} container${cs.length > 1 ? "s" : ""}${w ? ` (${w} with something to update)` : ""}${ic("chev")}</summary><ul>${items.join("")}</ul></details>`;
+}
+// The packages inside one container (apppkgs.py): the line, and the vulnerable ones, worst first,
+// closed until tapped. Told on Telegram only when critical, with a fix, on a flow the internet
+// reaches; the rest is here and in the weekly review. lanowl changes no package.
+const PKG_TAG = {critical: "c-red", high: "c-orange"};
+function appsHtml(c, ip) {
+  const a = c.apps, vs = a.vuln || [];
+  const cls = a.told ? "c-red" : vs.length ? "c-orange" : a.state === "error" ? "c-gray" : "c-green";
+  const head = `<span class="v ${cls}" style="flex-basis:100%;color:var(--ct)">${esc(a.words)}</span>`;
+  if (!vs.length) return head;
+  const id = "ap:" + ip + ":" + c.name;
+  const items = vs.map(v => `<li><b>${esc(v.name)} ${esc(v.version)}</b>`
+    + `<span class="tagx ${PKG_TAG[v.level] || "c-gray"}" title="${esc(v.summary || "")}">${esc(v.level || "unrated")} ${esc(v.id)}${v.n > 1 ? " +" + (v.n - 1) : ""}</span>`
+    + (v.facing === "yes" ? `<span class="tagx c-red">internet-facing</span>` : v.facing === "unknown" ? `<span class="tagx c-gray" title="${esc(v.why || "")}">reach not decided</span>` : "")
+    + `<span class="v">${esc(v.how)}${(v.modules || []).length ? " · in " + esc(v.modules.join(", ")) : ""}${(v.via || []).length ? " · " + esc(v.via.join(", ")) : ""}</span></li>`);
+  return head + `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>${a.total > vs.length ? `Show the ${vs.length} worst of the ${a.total}` : `Show the ${vs.length} package${vs.length > 1 ? "s" : ""}`}${ic("chev")}</summary><ul>${items.join("")}</ul></details>`;
 }
 // What an Update would install, and what asked for the pending reboot:
 // the list itself, closed until tapped, security first. Kept open across the 5-s refresh like

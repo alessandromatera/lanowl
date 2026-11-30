@@ -62,7 +62,12 @@ log = logging.getLogger("lanowl.containers")
 _CT = ('CT={"id":{{json .ID}},"name":{{json .Name}},"image":{{json .Config.Image}},'
        '"image_id":{{json .Image}},"state":{{json .State.Status}},"started":{{json .State.StartedAt}},'
        '"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}""{{end}},'
-       '"labels":{{json .Config.Labels}}}')
+       '"labels":{{json .Config.Labels}},"net":{{json .HostConfig.NetworkMode}},'
+       '"ports":{{json .NetworkSettings.Ports}},'
+       # the first word of its entrypoint and of its command only (node? python?): what follows may
+       # be a token
+       '"cmd0":{{with .Config.Entrypoint}}{{index . 0 | json}}{{else}}""{{end}},'
+       '"cmd1":{{with .Config.Cmd}}{{index . 0 | json}}{{else}}""{{end}}}')
 _IMG = ('IMG={"id":{{json .ID}},"tags":{{json .RepoTags}},"digests":{{json .RepoDigests}},'
         '"created":{{json .Created}},"os":{{json .Os}},"arch":{{json .Architecture}},'
         '"variant":{{json .Variant}},"labels":{{json .Config.Labels}},"env":{{json .Config.Env}}}')
@@ -162,12 +167,50 @@ def parse_docker(out: str) -> dict:
             "base_name": _text(il.get(L_BASE_NAME), 300),
             "base_digest": il.get(L_BASE_DIGEST) if isinstance(il.get(L_BASE_DIGEST), str)
             and DIGEST.fullmatch(il[L_BASE_DIGEST]) else "",
-            "source": _text(il.get(L_SOURCE), 300)})
+            "source": _text(il.get(L_SOURCE), 300),
+            "net": _text(j.get("net"), 64), "ports": published(j.get("ports")),
+            "runtime": runtime_of(env_versions((im or {}).get("env")), [j.get("cmd0"), j.get("cmd1")])})
     return {"state": state, "reason": reason, "containers": out_c}
 
 
 def _list(v) -> list:
     return v if isinstance(v, list) else []
+
+
+def published(v) -> list:
+    """Docker's `NetworkSettings.Ports` -> [{host, ctr}]: the machine's port each container port is
+    published on (tcp only)."""
+    out = []
+    for k, binds in (v.items() if isinstance(v, dict) else []):
+        m = re.fullmatch(r"(\d{1,5})/tcp", str(k))
+        if not m:
+            continue
+        for b in binds if isinstance(binds, list) else []:
+            hp = str((b or {}).get("HostPort") or "") if isinstance(b, dict) else ""
+            if hp.isdigit() and 0 < int(hp) < 65536 and len(out) < 40:
+                out.append({"host": int(hp), "ctr": int(m.group(1))})
+    return out
+
+
+NODE_CMDS = ("node", "nodejs")
+PY_CMDS = ("python", "python3", "gunicorn", "uvicorn", "hypercorn", "celery")
+
+
+def runtime_of(envv: dict, first_words: list) -> str:
+    """node, python or "": what a container runs, by its image's environment (`NODE_VERSION`,
+    `PYTHON_VERSION`), else the first word of its entrypoint or command — for apppkgs.py."""
+    names = set(envv or {})
+    if "NODE_VERSION" in names:
+        return "node"
+    if "PYTHON_VERSION" in names:
+        return "python"
+    for w in first_words or []:
+        b = str(w or "").rsplit("/", 1)[-1]
+        if b in NODE_CMDS:
+            return "node"
+        if b in PY_CMDS or re.fullmatch(r"python3(\.\d+)?", b):
+            return "python"
+    return ""
 
 
 def _why_docker(said: str) -> str:
@@ -767,6 +810,7 @@ class Containers:
     def _row(c: dict) -> dict:
         return {"name": c["name"], "id": c["id"], "image": c["image"], "image_id": c["image_id"],
                 "state": c["state"], "health": c["health"], "service": c["service"],
+                "net": c.get("net", ""), "ports": c.get("ports") or [], "runtime": c.get("runtime", ""),
                 "project": c["project"], "workdir": c["workdir"], "config_files": c["config_files"],
                 "status": "unchecked", "running": "", "new": "", "src": "", "new_src": "", "tag": "", "tag_new": "",
                 "moved": None, "base": None, "reason": "", "advisories": [], "adv_other": 0, "hint": ""}

@@ -74,6 +74,54 @@ lanowl tells you; with your approval it updates a container (pull, recreate, hea
 rolled back by itself if it does not come back). It never does it on its own. lanowl's own
 containers are left out here: its own updates are on [lanowl's version and updates](settings.md).
 
+### Packages inside containers
+
+In every running container whose image is a Node.js or a Python one (it says `NODE_VERSION` or
+`PYTHON_VERSION`, or its command starts with `node` or `python`), the same morning check reads
+what npm and pip installed, with one fixed read-only script run through `docker exec`: npm's own
+record of the installed tree (`node_modules/.package-lock.json`), else `package-lock.json`, else
+each `package.json` (an app installed globally, such as Node-RED itself); for pip, each package's
+own record in site-packages. npm and pip are not run, nothing is written and the container makes
+no network call. Development-only packages are left out.
+
+Each package's name and version goes to OSV.dev, in batches, and nothing else does. A package
+installed from a file, a folder, a git URL or another registry is never sent: its name may say whose
+it is. When the fix is not within the ranges already asked for, lanowl reads what the newest
+version of the module that brings it asks for, from the npm registry (one request a module, its
+name only).
+
+**Which ones the internet reaches.** From the security review's last reading of your machines
+([below](#the-security-review)): each Cloudflare tunnel route, the nginx behind it and where
+its locations send what. For Node-RED, lanowl also reads its port and HTTP root (three settings,
+read as text and never run), which module has which node types, and of its flows only each node's
+type, tab, wires and links, and an `http in` node's path and method. Never function code, credentials or
+any other setting. An `http in` whose path a route leads to is internet-facing, and so is every module whose
+nodes a message from it reaches, through wires, link nodes and subflows (a disabled node or tab
+stops it). What lanowl cannot decide (an nginx regex location, a route with a path pattern, a port
+nothing claims, a flow too large to follow whole) is marked "reach not decided", and the security
+review judges it. A path segment that looks like a key (an obscure webhook path) is kept and shown
+as `<hidden>`.
+
+**What is said.** A **critical** advisory that has a fixed version, in a package used by a flow the
+internet reaches, is a message of its own, once:
+
+```
+🔴 Critical advisory
+VM hub (192.168.10.5): container flows-ui (myhome/node-red:latest)
+• ejs 3.1.6 (npm): CVE-2022-29078 (CVSS 9.8) — template injection (+1 more)
+  fixed in 3.1.10, within the ranges already asked for (an npm update installs it)
+  in node-red-contrib-example; reached from the internet by POST /hook/:id
+```
+
+Everything else is on the container's row (Manage → Show the containers): "npm packages: 23
+with known advisories (2 critical, 14 high, 7 medium; 21 with a fix)", and the list, worst
+first, each with what fixes it ("within the ranges already asked for", "update the module
+itself", "its newest version still asks for ws ^7.0.0"), the modules it comes in with, and the
+endpoints that reach it. The weekly review counts them. The first check says all of it in one
+message.
+
+lanowl changes no package: an update of a palette module can change how your flows behave.
+
 ### Updating a container
 
 A container whose app has a newer version (a moving tag such as `latest` or `stable-alpine`), run
@@ -181,7 +229,9 @@ exposure:
 
 After the update check, lanowl reads, read only, what decides how exposed each machine is: who
 may log in and how, what listens, the firewall, which management services answer and from
-where, UPnP, an open resolver, the firmware's age. It never reads a password, a key, a Wi-Fi
+where, UPnP, an open resolver, the firmware's age; and, from the update check, the packages
+inside a Linux machine's containers ([above](#packages-inside-containers)), so that what lanowl
+could not decide about their reach is judged here. It never reads a password, a key, a Wi-Fi
 passphrase or a password hash. It also looks from outside: your public server is scanned from
 here, and your home's public address from that server, but only if that address is really your
 router's (behind a provider's shared NAT, nothing inbound can reach you anyway). Each remote
