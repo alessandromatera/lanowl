@@ -11,7 +11,12 @@ passes. So:
     tunnel's routes one line each, and what listens behind each (for nginx: its routing, a
     whitelist of directives with the values of `set` and `if` hidden); how far back a machine's
     logs reach. Whether an MQTT broker takes a client without a login: one anonymous connect,
-    never a subscribe or a publish;
+    never a subscribe or a publish. On a router, also what its forward chain lets into the LAN
+    from each of its other networks, said in words, and once a day its connection table: who
+    talks to the internet, what the internet reaches, what crosses between its networks
+    (netfacts.py). A Reolink's settings (P2P, UPnP, its ports, accounts, push/mail/FTP) and a
+    Shelly's cloud links, from their own APIs; Tailscale (funnel = a public door) and ZeroTier
+    on a Linux machine;
   - it looks from OUTSIDE at what the internet can really reach: a public host (a VPS),
     scanned from here (TCP connect, rate-limited). The network itself is scanned from that
     host only if its public address is really the router's. Behind a provider's carrier-grade
@@ -39,11 +44,13 @@ import ipaddress
 import json
 import logging
 import re
+import secrets
 import shlex
 import time
 import xml.etree.ElementTree as ET
 from typing import Optional
 
+from . import netfacts as nf
 from .checks import _exec
 from .gone import drop_rows, managed, say
 
@@ -90,6 +97,9 @@ CHECKS = {
     "wifi": "an open or weakly protected Wi-Fi",
     "mqtt_anonymous": "an MQTT broker takes clients without a login",
     "log_retention": "logs kept too briefly to look back",
+    "lan_crossing": "another network (guest, a neighbour's, a VPN or overlay) reaches LAN devices it should not",
+    "cloud_link": "a cloud or relay link that reaches a device from outside (a maker's P2P or cloud, a Tailscale funnel, a pending login link)",
+    "calls_out": "a device that should stay local talks to the internet, or the internet reaches a device",
     "other": "anything else",
 }
 
@@ -261,6 +271,20 @@ echo "== logs kept"
 j=$(journalctl -q --no-pager -o short-iso 2>/dev/null | head -1 | cut -c1-25); [ -n "$j" ] && echo "journal from: $j"
 journalctl --disk-usage 2>/dev/null
 a=$(ls -1tr /var/log/auth.log* 2>/dev/null | head -1); [ -n "$a" ] && echo "oldest auth log: $a, last written $(date -r "$a" +%F 2>/dev/null)"
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout 10"
+if command -v tailscale >/dev/null 2>&1; then
+  echo "== tailscale (an overlay network; a FUNNEL is a public door from the internet)"
+  $T tailscale version 2>/dev/null | head -1
+  # a pending login link is a key: whoever opens it with their own account adds this machine to their tailnet
+  $T tailscale status 2>&1 | head -20 | sed -E 's#https?://[^ ]+#<a pending login link, hidden: whoever opens it with their own account adds this machine to their tailnet>#g'
+  echo "-- serve:"; $T tailscale serve status 2>&1 | head -12
+  echo "-- funnel:"; $T tailscale funnel status 2>&1 | head -12
+fi
+if command -v zerotier-cli >/dev/null 2>&1; then
+  echo "== zerotier (an overlay network)"
+  $T zerotier-cli info 2>&1 | head -1
+  $T zerotier-cli listnetworks 2>&1 | head -12
+fi
 p=$(ps -eo args 2>/dev/null | grep -m1 '^[c]loudflared')
 if [ -n "$p" ]; then
   echo "== cloudflare tunnel (routes the INTERNET to services here; token never read)"
@@ -353,6 +377,20 @@ guest network should reach only the internet (plus anything the owner opened by 
 overlay interface that carries remote sites or other people's networks should not start \
 connections into the LAN except from the owner's own devices. The interface lists say which \
 interface is WAN, LAN, guest.
+- Under "who may reach the LAN", the monitor has read the forward chain for you, rule by rule, for a \
+NEW connection from each network that is neither LAN nor WAN: trust that reading. A rule that lets \
+another network (a guest's, a neighbour's, a VPN or an overlay) reach a LAN device on EVERY \
+protocol and port opens its admin pages and logins too; an interface that no rule drops reaches the \
+whole LAN.
+- The connection table is one moment of the day. Computers, phones and servers talking to the \
+internet are normal; what matters is a device that should stay local (a camera, an NVR, an intercom, \
+an IoT device) calling out, a device marked NEW, a device the internet reaches (a port forward or \
+UPnP), and connections crossing into the LAN from another network.
+- A camera's or NVR's P2P, a Shelly's cloud, a Tailscale funnel reach the device from outside \
+through the maker's or Tailscale's servers, whatever the router does; a pending Tailscale login \
+link lets whoever opens it add the machine to their own network. A Shelly without a local login \
+can be switched by anything on the network that reaches it; a camera's plain-http admin page \
+sends its password unencrypted.
 - What the owner says they chose on purpose (IoT on the main LAN, ssh kept reachable on a public \
 host) is not a finding — but HOW something can be logged into still matters.
 
@@ -490,6 +528,11 @@ def endpoint_of(peers: list, ip: str) -> str:
     return best
 
 
+def _ros_refused(out: str) -> bool:
+    """RouterOS's answer to a command it does not take."""
+    return (out or "").lstrip().startswith(("bad command", "syntax error", "expected ", "input does not match"))
+
+
 def clean(text: str) -> str:
     """A machine's facts as the model gets them: scrubbed of secrets, never cut."""
     return scrub(text or "").strip()
@@ -609,7 +652,7 @@ class Exposure:
             log.warning("exposure: record unreadable, starting empty", exc_info=True)
             self.rec = {}
         for k, dflt in (("facts", {}), ("findings", []), ("dismissed", {}), ("announced", []),
-                        ("outside", {}), ("lapsed", []), ("cut", [])):
+                        ("outside", {}), ("lapsed", []), ("cut", []), ("callers", {})):
             self.rec.setdefault(k, dflt)
 
     def _save(self):
@@ -638,6 +681,7 @@ class Exposure:
         gone |= {f.get("ip") for f in r["findings"] if f.get("ip") not in watched}
         r["findings"] = [f for f in r["findings"] if f.get("ip") in watched]
         r["cut"] = [c for c in r.get("cut") or [] if c.get("ip") in hosts]
+        r["callers"] = {k: v for k, v in (r.get("callers") or {}).items() if k in hosts}
         for k in list(r["dismissed"]) + list(r["announced"]):
             m = KEY.match(k)
             if m and m.group(1) not in watched:
@@ -728,13 +772,138 @@ class Exposure:
                     parts.append(f"== {cmd}\n{out}")
             if not parts:
                 return {"ok": False, "error": "; ".join(errs)[:300] or "no answer"}
-            return {"ok": True, "text": clean("\n".join(parts + errs))}
+            more = await self._router_more(ip)
+            return {"ok": True, "text": clean("\n".join(parts + errs + more))}
+        elif via == "reolink":
+            return await self._read_reolink(ip)
+        elif via == "shelly":
+            return await self._read_shelly(ip)
         else:
             return {"ok": False, "error": f"unknown way to read it: {via}"}
         if rc is None or not (out or "").strip():
             return {"ok": False, "error": (err or "no answer").strip().splitlines()[-1][:200]
                     if (err or "").strip() else "no answer"}
         return {"ok": True, "text": clean(out)}
+
+    def _who(self, ip: str) -> Optional[tuple]:
+        """(name, group) of an address in the inventory, None for one it does not list."""
+        d = self.a.inv.get(ip) if getattr(self.a, "inv", None) is not None else None
+        return (d.name, getattr(d, "group", "") or "") if d is not None else None
+
+    async def _router_more(self, ip: str) -> list:
+        """A RouterOS router's forward chain read for the review, network by network, and its
+        connection table (netfacts.py): lines for its facts. Read-only; the sections of the one
+        ssh read are marked with a random tag, so nothing the router prints can make up one."""
+        acc = self.a.access
+        tag = secrets.token_hex(6)
+        cmd = (f':put "== {tag} addr"; /ip address print terse; '
+               f':put "== {tag} members"; /interface list member print terse; '
+               f':put "== {tag} forward"; /ip firewall filter print terse where chain=forward; '
+               f':put "== {tag} conns"; /ip firewall connection print count-only')
+        rc, out, err = await acc.ssh(ip, cmd, user_suffix="+ct", timeout_s=40)
+        if rc is None or not (out or "").strip() or _ros_refused(out):
+            return [f"== who may reach the LAN: not read — {(err or out or 'no answer').strip()[:120]}"]
+        sec = nf.tagged(out, tag)
+        net = nf.networks(nf.terse(sec.get("addr", ""), "address"), nf.terse(sec.get("members", ""), "list"))
+        rules = nf.terse(sec.get("forward", ""), "chain")
+        lists = {}
+        named = sorted({nf.neg_of(r[k])[1] for r in rules for k in ("src-address-list", "dst-address-list")
+                        if r.get(k)})
+        for name in named[:6]:
+            if not re.fullmatch(r"[A-Za-z0-9_.:+-]{1,64}", name):
+                continue
+            rc, o, _ = await acc.ssh(ip, f'/ip firewall address-list print terse where list="{name}"',
+                                     user_suffix="+ct", timeout_s=30)
+            if rc is not None and not _ros_refused(o):
+                lists[name] = nf.terse(o, "list")[:200]
+        lines = ["== who may reach the LAN (lanowl's reading of the forward chain above, top-down, for a NEW "
+                 "connection from each of the router's other networks)"]
+        lines += nf.read_forward(rules, net, lists, self._who)
+        m = re.search(r"\d+", sec.get("conns", ""))
+        total = int(m.group()) if m else None
+        if total is None:
+            lines.append("== who talks to the internet now: the connection table could not be read")
+        elif total > nf.CONN_MAX:
+            lines.append(f"== who talks to the internet now: the connection table holds {total} connections, "
+                         f"more than lanowl reads ({nf.CONN_MAX})")
+        else:
+            o = ""
+            for props in ("protocol,src-address,dst-address,dst-port,reply-src-address",
+                          "protocol,src-address,dst-address,reply-src-address"):        # RouterOS 6: no dst-port
+                rc, o, _ = await acc.ssh(ip, f"/ip firewall connection print terse without-paging proplist={props}",
+                                         user_suffix="+ct", timeout_s=60)
+                if rc is not None and not _ros_refused(o):
+                    break
+                o = ""
+            if not o.strip() and total:
+                lines.append("== who talks to the internet now: the connection table could not be read")
+            else:
+                lines += self._callers(ip, nf.terse(o), net, total)
+        return lines
+
+    def _callers(self, ip: str, rows: list, net: dict, total: int) -> list:
+        """The connection table's lines, and today's callers kept per router and day (the last
+        nf.HISTORY days), for "new"."""
+        hist = self.rec.setdefault("callers", {}).setdefault(ip, [])
+        today = time.strftime("%Y-%m-%d")
+        earlier = [h.get("ips") or [] for h in hist if h.get("day") != today]
+        lines, now = nf.connections(rows, net, self._who, earlier, total)
+        mine = next((h for h in hist if h.get("day") == today), None)
+        if mine is None:
+            hist.append({"day": today, "ips": now})
+        else:
+            mine["ips"] = sorted(set(mine.get("ips") or []) | set(now))
+        del hist[:-(nf.HISTORY + 1)]
+        return lines
+
+    async def _read_reolink(self, ip: str) -> dict:
+        """A Reolink camera's or NVR's settings, from its own API (one login, the Get reads,
+        logout), and its firmware level as the morning's update check read it."""
+        r = await self.a.actions.reboot._reolink(ip, [{"cmd": c, "action": 0, "param": {}}
+                                                      for c in nf.REOLINK_READS])
+        if r.get("error"):
+            return {"ok": False, "error": str(r["error"])[:200]}
+        text = nf.reolink_facts(r.get("value") or [])
+        if not text:
+            return {"ok": False, "error": "its API answered nothing lanowl reads"}
+        u = getattr(self.a, "updates", None)
+        fact = u.reolink_fact(ip) if u is not None else ""
+        if fact:
+            text += f"\n== firmware\n{fact}"
+        return {"ok": True, "text": clean("== settings (its own API, read-only)\n" + text)}
+
+    async def _get(self, url: str) -> tuple:
+        """(HTTP status, JSON) of one read-only GET on the LAN; (None, None) when nothing answered."""
+        if aiohttp is None:
+            return None, None
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+                async with s.get(url, allow_redirects=False) as r:
+                    if r.content_length is not None and r.content_length > (1 << 20):
+                        return r.status, None
+                    data = b""
+                    async for chunk in r.content.iter_chunked(65536):
+                        data += chunk
+                        if len(data) > (1 << 20):
+                            return r.status, None
+                    try:
+                        return r.status, json.loads(data.decode("utf-8", "replace")) if r.status == 200 else None
+                    except (ValueError, RecursionError):
+                        return r.status, None
+        except Exception:
+            return None, None
+
+    async def _read_shelly(self, ip: str) -> dict:
+        """A Shelly's cloud links and who can switch it: /shelly, then its settings — the way its
+        own app reads them, without a login."""
+        st, info = await self._get(f"http://{ip}/shelly")
+        if not isinstance(info, dict):
+            return {"ok": False, "error": f"it did not answer (HTTP {st})" if st else "it did not answer"}
+        parts, status = {}, {}
+        for name, path in nf.shelly_reads(info):
+            status[name], parts[name] = await self._get(f"http://{ip}{path}")
+        text = nf.shelly_facts(info, parts, status)
+        return {"ok": True, "text": clean("== settings (its own HTTP API, read-only)\n" + text)}
 
     def _public_host(self) -> str:
         """The server on the internet the network is looked at from: `actions.checks.vps`, else

@@ -78,8 +78,8 @@ KINDS = {
     "unifi": {"logs": "unifi", "updates": "unifi", "reboot": "ssh"},
     "homeassistant": {"updates": "homeassistant", "reboot": "homeassistant",
                       "backup": "homeassistant"},
-    "reolink": {"reboot": "reolink"},
-    "shelly": {"reboot": "shelly", "backup": "shellies"},
+    "reolink": {"updates": "reolink", "reboot": "reolink", "security": "reolink"},
+    "shelly": {"reboot": "shelly", "backup": "shellies", "security": "shelly"},
     "generic": {},
 }
 PASSWORD = {"routeros", "openwrt", "ssh", "esxi", "unifi", "reolink", "password", "sudo",

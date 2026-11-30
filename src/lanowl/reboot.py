@@ -95,6 +95,13 @@ def fmt_s(s: Optional[float]) -> str:
     return f"{s // 86400} days"
 
 
+def _reason(text) -> str:
+    """An HTTP status phrase a device sent ("Bad Gateway"), as plain words and short: it is the
+    device's own text, said in lanowl's messages and the review's facts."""
+    s = re.sub(r"[^A-Za-z0-9 ._-]", "", str(text or ""))[:40].strip()
+    return f" {s}" if s else ""
+
+
 class Rebooter:
     def __init__(self, lanowl, cfg: dict):
         self.a = lanowl
@@ -410,18 +417,26 @@ class Rebooter:
             async with aiohttp.ClientSession(timeout=to) as s:
                 async with s.post(base + "?cmd=Login", json=[{"cmd": "Login", "param": {"User": {
                         "Version": "0", "userName": lg.user, "password": lg.password}}}]) as r:
+                    if r.status != 200:          # its own web server's answer, said as it is
+                        return {"error": f"its API answered HTTP {r.status}" + _reason(r.reason)}
                     j = await r.json(content_type=None)
                 tok = (((j or [{}])[0].get("value") or {}).get("Token") or {}).get("name")
                 if not tok:
                     return {"error": "the login was refused "
                                      f"(code {((j or [{}])[0].get('error') or {}).get('rspCode')})"}
                 async with s.post(f"{base}?cmd={cmds[0]['cmd']}&token={tok}", json=cmds) as r:
-                    val = await r.json(content_type=None)
+                    val = await r.json(content_type=None) if r.status == 200 else None
+                    if val is None:
+                        err = f"its API answered HTTP {r.status}" + _reason(r.reason)
                 if logout:
                     async with s.post(f"{base}?cmd=Logout&token={tok}",
                                       json=[{"cmd": "Logout", "param": {}}]) as r:
                         await r.read()
+            if val is None:
+                return {"error": err}
             return {"value": val if isinstance(val, list) and val else [{}]}
+        except asyncio.TimeoutError:
+            return {"error": "its API did not answer within 10 s"}
         except Exception as e:
             return {"error": f"{type(e).__name__} {str(e)[:80]}".strip()}
 

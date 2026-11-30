@@ -21,14 +21,16 @@ updates:
 At `at` every day, lanowl reads each machine's waiting updates, read only: `apt` on Linux,
 RouterOS against MikroTik's own latest release (and whether the versions in between were
 security releases), Home Assistant's update list (which covers its add-ons and the firmware it
-knows), an ESXi host's build against Broadcom's table of builds ([below](#an-esxi-host)),
+knows), an ESXi host's build against Broadcom's table of builds ([below](#an-esxi-host)), a
+Reolink camera's or NVR's firmware against Reolink's download list ([below](#a-reolink-camera-or-nvr)),
 OpenWrt's and UniFi's release, your profiles' `updates`, and the
 Docker containers of a Linux machine ([below](#docker-containers)). It also notices an insecure
 service newly open (telnet, ftp).
 
 **What pages, once:** a reboot pending for more than 3 days, a security update still not
 installed after 2 days, a security release or a serious vulnerability for something
-installed, a newly opened telnet or ftp. Everything else waits on the Security tab.
+installed (a Reolink firmware whose notes name a security fix), a newly opened telnet or ftp.
+Everything else waits on the Security tab.
 
 Installing is an action you approve: **Update** on the machine's row, `/upgrade` on Telegram,
 or the owl's proposal. When an update leaves the machine asking for a reboot, the row says "a
@@ -124,6 +126,22 @@ What it runs on the host only reads: `vmware -vl`, `esxcli system stats uptime g
 `vim-cmd vmsvc/getallvms`, `esxcli vm process list`, the autostart's
 `vim-cmd hostsvc/autostartmanager/get_defaults` and `get_autostartseq`, and `chkconfig --list`.
 
+### A Reolink camera or NVR
+
+The morning check reads the device's model, hardware version and firmware from its own API
+(`GetDevInfo`), and compares the firmware with Reolink's download list for that exact hardware
+(reolink.com's download centre, a public list: lanowl asks for the list, and sends nothing of
+yours). A newer firmware is said on the Security tab: "firmware v3.1.0.200_24010101 →
+v3.2.0.300_24060601 (6 Jun 2024)". It pages once, when the newer firmware's notes name a
+security fix (a CVE, a vulnerability, a security fix or issue: a feature such as "password
+recovery via security email" does not count). Several cameras of the same model on the same
+firmware are one line in the message.
+
+lanowl never installs firmware. The device's sheet shows what is new in it and **How to update it
+by hand**: the download (a link to Reolink's own file), the device's web page or the Reolink app,
+and for an NVR that its cameras stop recording while it upgrades. The next morning check, or
+**Check now**, reads the new version.
+
 ### The monthly vulnerability scan
 
 On `scan.day` at `scan.at` (or **Deep scan** now), the devices of every site are scanned for
@@ -173,6 +191,34 @@ that address is scanned from the server only when the site's router holds it. Be
 provider's NAT, or behind a modem or the provider's router, it is said and not scanned: the
 address may be shared. The Security tab shows it under the review: **Seen from the internet**,
 one line per site.
+
+On a MikroTik router it also reads, for you:
+
+- **Who may reach the LAN.** The forward chain, read top-down the way the router reads it, for a
+  new connection from each of the router's networks that is neither LAN nor WAN (by its interface
+  lists): the guest network, a neighbour's, a VPN or an overlay. Each rule that applies, and what
+  gets through at the end, in words: "From bridge-guest (192.168.20.0/24, list GUEST): rule 11
+  «drop guest → LAN»: DROP to every LAN device", "rule 8 «office → printer»: ACCEPT to
+  192.168.10.31 (Printer, office) — every protocol and port", "no rule applies to it:
+  anything arriving on zt0 reaches every LAN device, every protocol and port". A rule that jumps to
+  another chain is not followed: it says so.
+- **Who talks to the internet.** Its connection table, once a day: for each device, how many
+  connections, which protocols and ports, how many remote addresses; what the internet reaches
+  through a port forward or UPnP; and what crosses from one of its networks into another. A
+  device that was not calling out on any of the last days lanowl read is marked new. A camera or
+  a smart plug that starts calling out is what to look for; a computer or a phone talking to the
+  internet is normal. It is one moment of the day, and a fact for the review only: no message of
+  its own.
+
+A Reolink camera or NVR (`kind: reolink`, with `security` in `manage`) is read from its own API:
+P2P (Reolink's relay, which reaches it from anywhere), UPnP, which ports are on (the plain-http
+admin page, RTSP, ONVIF), its gateway, its accounts, and whether push notifications, e-mail and
+FTP are on, and its firmware level from the morning check. Never a password, a mail or FTP
+login, or an address. A Shelly (`kind: shelly`) is read the way its own app reads it: whether it
+has a local login, its cloud (on, connected), MQTT, an outbound websocket, an open access point,
+Bluetooth control. On a Linux machine, Tailscale (its state, and serve and funnel: a funnel is a
+public door) and ZeroTier's networks; a pending Tailscale login link is hidden, since whoever
+opens it adds the machine to their own network.
 
 The owl reads it all and names each problem with one of a fixed set of checks (ssh accepts
 passwords, a management service exposed, a firmware out of support, and so on), so the same

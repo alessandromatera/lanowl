@@ -6,14 +6,17 @@ Does anything need an update, a restart, or carry a known vulnerability?
     build against Broadcom's table of builds, and whether the releases in between fixed a
     vulnerability; updated by hand: lanowl may run on it), MikroTiks (installed against
     MikroTik's latest, and whether the versions in between were security releases), OpenWrt and UniFi gear (read only), and Home Assistant — whose own
-    update list also covers its add-ons and the camera and Shelly firmware it knows; and on
+    update list also covers its add-ons and the camera and Shelly firmware it knows; a Reolink
+    camera or NVR (its firmware against Reolink's download list for its exact hardware; updated
+    by hand); and on
     each Linux machine that runs Docker, its containers (containers.py: the app's version, a
     newer pinned tag, an advisory — a rebuild with the same version only in the weekly review);
   - how often: every day in the early morning (`updates.at`), plus a line in the weekly review;
   - what pages (one message per run, only for findings not announced before — never the same
     thing every day): a reboot pending more than 3 days, a security update still not installed
     after 2 days, a security release or a high/critical CVE for something installed, a newly
-    opened insecure service (telnet, ftp); an ESXi host that runs another build (an update
+    opened insecure service (telnet, ftp); a Reolink firmware whose notes name a security fix;
+    an ESXi host that runs another build (an update
     applied: the build, and the VMs running again — ten minutes after lanowl's own start when
     the host had just booted, since lanowl may be one of its VMs); and what is worth a word about a container — a new
     app version, a newer pinned tag, an advisory (a critical one in a message of its own).
@@ -25,7 +28,7 @@ Does anything need an update, a restart, or carry a known vulnerability?
 How it gets in: the host-log watcher's key where it has one, everything else with the owner's
 logins (access.py). It only reads: `apt list --upgradable`, the reboot flag,
 `vmware -vl` and the ESXi's VMs and autostart (`vim-cmd … get…`, `esxcli … list`),
-`/system package update print`, Home Assistant's `update.*` entities, `docker
+`/system package update print`, a Reolink's `GetDevInfo`, Home Assistant's `update.*` entities, `docker
 inspect` (one fixed command), and a TCP connect to 21 and 23. Applying an update or a reboot
 is an action with a button (actions.py), never done from the check itself. The same for a
 container: lanowl tells you, and with your approval (`container_update`) it pulls, recreates,
@@ -38,6 +41,7 @@ import calendar
 import csv
 import html
 import io
+import json
 import logging
 import re
 import secrets
@@ -46,7 +50,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Optional
 
-from . import containers as ct, kinds, probes
+from . import containers as ct, kinds, netfacts as nf, probes
 from .checks import _exec
 from .gone import drop_rows, managed, say
 from .model import on_own_network, scan_deny, scan_state
@@ -79,7 +83,21 @@ CVSS_PAGE = 7.0
 SECURITY_WORDS = re.compile(r"security|CVE-\d|vulnerab", re.I)
 # a finding's key names its machine: err:<ip>, port:<ip>:<port>, ros:<ip>:<version>, esxi:<ip>:<build>,
 # ctr:<ip>:<container>:<kind>:<what>, ... (a Home Assistant update's, ha:<entity>, names none)
-KEY_IP = re.compile(r"^(?:err|reboot|secupd|lists|upd|ros|fw|port|cve|ctr|esxi):([^:]+)")
+KEY_IP = re.compile(r"^(?:err|reboot|secupd|lists|upd|ros|fw|port|cve|ctr|esxi|rlk):([^:]+)")
+# Reolink's download centre: its list of models and hardware versions, then one hardware's firmware
+REOLINK_HW = "https://reolink.com/wp-json/reo-v2/download/hardware-version/selection-list"
+REOLINK_FW = "https://reolink.com/wp-json/reo-v2/download/firmware/?dlProductId={p}&hardwareVersion={h}&lang=en"
+REOLINK_CAP = 2 << 20
+REOLINK_HW_S = 7 * 86400           # the hardware list, read at most once a week
+REOLINK_FW_S = 6 * 3600            # one hardware's firmware list
+REOLINK_ROWS_MAX = 5000
+# a fix named in Reolink's notes — not "security" alone: "password recovery via security email"
+# is a feature
+REOLINK_SEC = re.compile(r"CVE-\d{4}-\d{3,}|vulnerab|security (?:fix|patch|issue|flaw|hole|risk|bug|update|"
+                         r"vulnerab|enhancement|improvement)|(?:fix|patch|resolv|address|improv|enhanc|strength)"
+                         r"\w* [^.\n]{0,40}\bsecurity\b(?! (?:email|question|code|mode|camera|system|light))", re.I)
+REOLINK_URL = re.compile(r"https://(?:home-cdn\.reolink\.us|(?:[a-z0-9-]+\.)?reolink\.com)/[A-Za-z0-9/._~%+-]{1,400}")
+REOLINK_VERSION = re.compile(r"v?\d{1,4}(?:\.\d{1,6}){1,5}(?:_\d{1,10})?")
 ROS_FW_SETTLE_S = 10               # /system routerboard upgrade writes it now; the reboot runs it
 APT_WATCH_S = 30                   # a running apt upgrade's latest line, read this often (the page)
 # vulners matches the version a service announces. Two ways that is known to be wrong,
@@ -463,6 +481,130 @@ def esxi_changed(name: str, ip: str, prev: dict, now: dict) -> str:
     return (f"🛡 <b>{'ESXi updated' if int(b) > int(a) else 'ESXi build changed'}</b>\n\n" + "\n".join(lines))
 
 
+def reolink_norm(s: str) -> str:
+    """A Reolink model or hardware name as their list and a device's own GetDevInfo both match
+    it: without what is in brackets, without spaces, lower case ("RLN16-410 (NVR)" = "RLN16-410")."""
+    s = re.sub(r"[(（][^)）]{0,60}[)）]", "", str(s or ""))
+    return s.replace(" ", "").lower()
+
+
+def parse_reolink_hw(js) -> list:
+    """Reolink's hardware list as [{"hid", "pid", "model", "hw"}]; [] when it is not one."""
+    rows = (js or {}).get("data") if isinstance(js, dict) else None
+    out = []
+    for d in rows if isinstance(rows, list) else []:
+        if not isinstance(d, dict) or not isinstance(d.get("dlProduct"), dict):
+            continue
+        hid, pid = d.get("id"), d["dlProduct"].get("id")
+        if not isinstance(hid, int) or not isinstance(pid, int):
+            continue
+        out.append({"hid": hid, "pid": pid, "model": str(d["dlProduct"].get("title") or "")[:80],
+                    "hw": str(d.get("title") or "")[:80]})
+        if len(out) >= REOLINK_ROWS_MAX:
+            break
+    return out
+
+
+def reolink_match(rows: list, model: str, hw: str) -> Optional[tuple]:
+    """(product id, hardware id) of a device's model and hardware in Reolink's list."""
+    m, h = reolink_norm(model), reolink_norm(hw)
+    if not m or not h:
+        return None
+    hit = next((r for r in rows if reolink_norm(r["model"]) == m and reolink_norm(r["hw"]) == h), None)
+    return (hit["pid"], hit["hid"]) if hit else None
+
+
+def rlk_key(v: str) -> tuple:
+    """A Reolink version, compared number by number, its build date last
+    ("v3.2.0.300_24060601" → (3, 2, 0, 300, 24060601))."""
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:7])
+
+
+def _notes_text(s: str) -> str:
+    s = re.sub(r"<[^<>]{0,300}>", "\n", html.unescape(str(s or "")[:60000]))
+    s = "\n".join(" ".join(ln.split()) for ln in s.splitlines())
+    return re.sub(r"\n{2,}", "\n", s).strip()[:2000]
+
+
+def parse_reolink_fw(js, hw: str) -> list:
+    """One hardware's firmware in Reolink's list, newest first: [{"version", "date", "url",
+    "notes"}]. Only what is for that hardware, with a version lanowl can read."""
+    data = (js or {}).get("data") if isinstance(js, dict) else None
+    out = []
+    for blk in data if isinstance(data, list) else []:
+        for f in (blk.get("firmwares") if isinstance(blk, dict) else None) or []:
+            if not isinstance(f, dict):
+                continue
+            v = str(f.get("version") or "").strip()
+            if not REOLINK_VERSION.fullmatch(v):
+                continue
+            hv = f.get("hardwareVersion")
+            hv = hv[0] if isinstance(hv, list) and hv else hv
+            if isinstance(hv, dict) and reolink_norm(hv.get("title")) != reolink_norm(hw):
+                continue
+            ts = f.get("updated_at")
+            date = (time.strftime("%Y-%m-%d", time.gmtime(ts / 1000))
+                    if isinstance(ts, (int, float)) and 0 < ts < 4e12 else "")
+            url = str(f.get("url") or "")
+            out.append({"version": v, "date": date,
+                        "url": url if REOLINK_URL.fullmatch(url) else "",
+                        "notes": _notes_text(f.get("new") or f.get("note") or "")})
+    return sorted(out, key=lambda x: rlk_key(x["version"]), reverse=True)
+
+
+def reolink_words(h: dict) -> str:
+    """"firmware v3.1.0.200_24010101 → v3.2.0.300_24060601 (6 Jun 2024)", and whether its notes
+    name a security fix."""
+    lat = h.get("rlk_latest") or {}
+    return (f"firmware {h.get('firmware')} → {lat.get('version')}"
+            + (f" ({esxi_date(lat['date'])})" if lat.get("date") else "")
+            + (" — its notes name a security fix" if lat.get("security") else ""))
+
+
+def reolink_steps(h: dict, ip: str) -> list:
+    """How to update a Reolink by hand, for its sheet. lanowl never installs firmware."""
+    lat = h.get("rlk_latest") or {}
+    nvr = str(h.get("channels") or "") not in ("", "0", "1", "None")
+    out = []
+    if lat.get("url"):
+        out.append({"text": f"Download {lat.get('version')} for the {h.get('model')} (hardware "
+                            f"{h.get('hardware')}) from Reolink and unzip it: inside is the .pak file.",
+                    "link": lat["url"]})
+    else:
+        out.append({"text": f"Download {lat.get('version')} for the {h.get('model')} (hardware "
+                            f"{h.get('hardware')}) from Reolink's download centre and unzip it: inside is the .pak file."})
+    out.append({"text": f"Open its web page (http://{ip}) or the Reolink app, find the firmware upgrade "
+                        "in its system settings, choose the .pak file and start it."})
+    out.append({"text": "Leave it powered while it upgrades: it restarts by itself when done."
+                        + (" Its cameras stop recording for those minutes." if nvr else "")})
+    out.append({"text": "Then lanowl reads its new version at the next morning check, or at Check now.",
+                "note": True})
+    return out
+
+
+def merge_models(fs: list) -> list:
+    """Reolink findings for the same model, hardware and firmware as ONE item: several cameras
+    on the same version are one thing to do, said once."""
+    out, by = [], {}
+    for f in fs:
+        g = f.get("group")
+        if not g:
+            out.append(f)
+            continue
+        if g in by:
+            by[g]["names"].append(f["_name"])
+            continue
+        by[g] = {**f, "names": [f["_name"]]}
+        out.append(by[g])
+    for f in out:
+        if f.get("group") and len(f["names"]) > 1:
+            n = f["names"]
+            f["text"] = (f"Reolink {f['model']}, {len(n)} devices ({', '.join(n[:6])}"
+                         + (f" and {len(n) - 6} more" if len(n) > 6 else "") + f"): {f['words']}")
+            f["ip"] = ""
+    return [{k: v for k, v in f.items() if k not in ("names",)} for f in out]
+
+
 def vkey(v: str) -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", v or "")[:4])
 
@@ -681,6 +823,11 @@ class Updates:
         # release notes no host needs any more are forgotten
         keep = {x.get("notes") for r in self.rec["hosts"].values() for x in r.get("esxi_behind") or []}
         self.rec["esxi_notes"] = {u: v for u, v in (self.rec.get("esxi_notes") or {}).items() if u in keep}
+        # a hardware's firmware list no Reolink here needs any more is forgotten
+        used = {f"{m[0]}:{m[1]}" for r in self.rec["hosts"].values() if r.get("kind") == "reolink"
+                for m in [reolink_match((self.rec.get("reolink_hw") or {}).get("rows") or [],
+                                        r.get("model", ""), r.get("hardware", ""))] if m}
+        self.rec["reolink_fw"] = {k: v for k, v in (self.rec.get("reolink_fw") or {}).items() if k in used}
         for text in (x for x in told if x):
             self.a._emit_telegram("digest", text, event={"category": "maintenance"})
         await self._containers(docker, before)
@@ -725,6 +872,30 @@ class Updates:
                 return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
             f = parse_esxi(out, tag)
             return {"kind": "esxi", **f, **(await self._esxi_level(f["version"], f["build"]))}
+        if via == "reolink":
+            # a Reolink camera or NVR: its model, hardware and firmware from its own API, against
+            # Reolink's download list for that exact hardware; updated by hand (reolink_steps)
+            r = await self.a.actions.reboot._reolink(ip, [{"cmd": "GetDevInfo", "action": 0, "param": {}}])
+            if r.get("error"):
+                return {"error": f"cannot read it: {r['error']}"}
+            it = (r.get("value") or [{}])[0]
+            it = it if isinstance(it, dict) else {}
+            val = it.get("value") if isinstance(it.get("value"), dict) else {}
+            info = val.get("DevInfo") if isinstance(val.get("DevInfo"), dict) else {}
+            fw = str(info.get("firmVer") or "").strip()
+            if it.get("code") != 0:
+                e = it.get("error") if isinstance(it.get("error"), dict) else {}
+                detail = re.sub(r"[^A-Za-z0-9 ._:-]", "", str(e.get("detail") or ""))[:100].strip()
+                code = re.sub(r"[^0-9-]", "", str(e.get("rspCode", it.get("code"))))[:6]
+                return {"error": f"its API answered: {detail or 'an error'} (code {code})"}
+            if not REOLINK_VERSION.fullmatch(fw):
+                return {"error": f"its API gave a firmware version lanowl cannot read: {re.sub(r'[^A-Za-z0-9 ._-]', '', fw)[:40]!r}"}
+            # the device's own words go into the review's prompt and the owner's messages: plain
+            # characters only, one line
+            model, hw = nf.safe(info.get("model"), 60), nf.safe(info.get("hardVer"), 60)
+            return {"kind": "reolink", "os": f"{model} firmware {fw}", "model": model, "hardware": hw,
+                    "firmware": fw, "channels": info.get("channelNum") if isinstance(info.get("channelNum"), int) else None,
+                    **(await self._reolink_level(model, hw, fw))}
         if via == "openwrt":
             # an OpenWrt / LEDE router: its release, board, uptime and
             # Wi-Fi clients. There is no feed of the latest release for a given board: the
@@ -944,6 +1115,46 @@ class Updates:
         return {"esxi_table": "", "esxi_name": own["name"] if own else "",
                 "esxi_latest": behind[0] if behind else None, "esxi_behind": behind}
 
+    async def _reolink_json(self, url: str):
+        st, _, body = await self._http("GET", url, cap=REOLINK_CAP)
+        if st != 200:
+            return st, None
+        try:
+            return st, json.loads(body.decode("utf-8", "replace"))
+        except (ValueError, RecursionError):
+            return st, None
+
+    async def _reolink_level(self, model: str, hw: str, fw: str) -> dict:
+        """A Reolink's firmware against Reolink's download list for its exact hardware:
+        {"rlk_table": why it could not be judged, "rlk_latest": the newer one or None,
+        "rlk_newest"}. Both lists are kept a while; the last good one when Reolink does not answer."""
+        c = self.rec.setdefault("reolink_hw", {})
+        if not c.get("rows") or time.time() - float(c.get("ts") or 0) > REOLINK_HW_S:
+            st, js = await self._reolink_json(REOLINK_HW)
+            rows = parse_reolink_hw(js)
+            if rows:
+                c.update(rows=rows, ts=time.time())
+            elif not c.get("rows"):
+                return {"rlk_table": f"Reolink's download list did not answer{f' (HTTP {st})' if st else ''}"}
+        m = reolink_match(c["rows"], model, hw)
+        if m is None:
+            return {"rlk_table": f"Reolink's download list has no {model} with hardware {hw}"}
+        fc = self.rec.setdefault("reolink_fw", {})
+        k = f"{m[0]}:{m[1]}"
+        hit = fc.get(k)
+        if not hit or time.time() - float(hit.get("ts") or 0) > REOLINK_FW_S:
+            st, js = await self._reolink_json(REOLINK_FW.format(p=m[0], h=m[1]))
+            fws = parse_reolink_fw(js, hw)
+            if fws:
+                hit = fc[k] = {"list": fws[:5], "ts": time.time()}
+            elif not hit:
+                return {"rlk_table": f"Reolink lists no firmware lanowl can read for the {model} ({hw})"}
+        newest = hit["list"][0]
+        lat = None
+        if rlk_key(newest["version"]) > rlk_key(fw):
+            lat = {**newest, "security": bool(REOLINK_SEC.search(newest.get("notes") or ""))}
+        return {"rlk_table": "", "rlk_newest": newest["version"], "rlk_latest": lat}
+
     async def _security_release(self, version: str) -> bool:
         """Does MikroTik's changelog for `version` speak of security? Cached for good: a
         published changelog does not change."""
@@ -1050,6 +1261,15 @@ class Updates:
                 lat, beh = h["esxi_latest"], h.get("esxi_behind") or []
                 out.append({"key": f"esxi:{ip}:{lat['build']}", "ip": ip, "page": bool(esxi_security(beh)),
                             "fp": [lat["build"]], "text": f"{who}: {esxi_words(h)}"})
+            elif h.get("kind") == "reolink" and h.get("rlk_latest"):
+                # pages, once for each newer version, when its notes name a security fix
+                lat = h["rlk_latest"]
+                out.append({"key": f"rlk:{ip}:{lat['version']}", "ip": ip, "page": bool(lat.get("security")),
+                            "fp": [lat["version"]], "text": f"{who}: {reolink_words(h)}",
+                            # the same model, hardware and version on several devices: told as one
+                            "group": f"{h.get('model')}|{h.get('hardware')}|{h.get('firmware')}|{lat['version']}",
+                            "model": h.get("model"), "words": reolink_words(h),
+                            "_name": h.get("name") or self._name(ip)})
             elif h.get("profile"):
                 ups = h.get("updates") or []
                 if ups:
@@ -1057,7 +1277,7 @@ class Updates:
                     out.append({"key": f"upd:{ip}", "ip": ip, "page": False,
                                 "text": f"{who}: {plural(len(ups), 'update')} waiting — {names}"})
             elif h.get("kind") == "homeassistant":
-                for u in h.get("ha_updates") or []:
+                for u in self._ha_own(h):
                     out.append({"key": f"ha:{u['entity']}", "ip": ip, "page": False,
                                 "text": f"{u['title']}: {u.get('installed')} → {u.get('latest')} "
                                         "(Home Assistant)"})
@@ -1250,6 +1470,7 @@ class Updates:
         new = [f for f in new if not f.get("critical")]
         for group in _by_container(crit):
             self.a._emit_telegram("critical", self._critical_text(group), event={"category": "security"})
+        new = merge_models(new)
         if not new:
             return
         self.a._emit_telegram("digest", (
@@ -1753,6 +1974,36 @@ class Updates:
                             "notes": r.get("notes") or "", "security": r.get("security")} for r in beh],
                 "steps": esxi_steps(h, bk) if lat else []}
 
+    def _ha_own(self, h: dict) -> list:
+        """Home Assistant's updates, without the firmware a Reolink's own check already tells
+        (the same installed and newer version): one update, said once — under its device."""
+        said = {(r.get("firmware"), (r.get("rlk_latest") or {}).get("version"))
+                for r in self.rec["hosts"].values() if r.get("kind") == "reolink" and r.get("rlk_latest")}
+        return [u for u in h.get("ha_updates") or []
+                if (str(u.get("installed") or ""), str(u.get("latest") or "")) not in said]
+
+    def _reolink_view(self, ip: str, h: dict) -> dict:
+        """A Reolink for the dashboard: its firmware, the newer one with its notes, the steps."""
+        lat = h.get("rlk_latest")
+        return {"model": h.get("model") or "", "hardware": h.get("hardware") or "",
+                "firmware": h.get("firmware") or "", "table": h.get("rlk_table") or "",
+                "latest": {"version": lat["version"], "when": esxi_date(lat.get("date", "")),
+                           "notes": lat.get("notes") or "", "url": lat.get("url") or "",
+                           "security": bool(lat.get("security"))} if lat else None,
+                "steps": reolink_steps(h, ip) if lat else []}
+
+    def reolink_fact(self, ip: str) -> str:
+        """The security review's line on a Reolink's firmware, from this check's reading; "" when
+        there is none."""
+        h = self.rec["hosts"].get(ip) or {}
+        if h.get("kind") != "reolink" or not h.get("firmware"):
+            return ""
+        if h.get("rlk_latest"):
+            return f"{reolink_words(h)} (Reolink's download list for its hardware, read by lanowl's update check)"
+        if h.get("rlk_table"):
+            return f"firmware {h['firmware']}: the newest is not known — {h['rlk_table']}"
+        return f"firmware {h['firmware']}: the newest Reolink lists for its hardware ({h.get('hardware')})"
+
     def esxi_fact(self, ip: str) -> str:
         """The security review's line on an ESXi host's patch level, from this check's reading;
         "" when there is none."""
@@ -1776,15 +2027,17 @@ class Updates:
                           "os": h.get("os") or (f"RouterOS {h['installed']}" if h.get("installed") else ""),
                           "error": h.get("error"), "uptime": h.get("uptime"),
                           "updates": sum(1 for u in h.get("updates") or [] if not u.get("phased"))
-                                     + len(h.get("ha_updates") or []) + int(ros_behind) + int(fw_pending)
-                                     + int(bool(h.get("esxi_latest"))),
+                                     + len(self._ha_own(h)) + int(ros_behind) + int(fw_pending)
+                                     + int(bool(h.get("esxi_latest"))) + int(bool(h.get("rlk_latest"))),
                           "phased": sum(1 for u in h.get("updates") or [] if u.get("phased")),
                           "clients": h.get("clients"),
                           "ros_behind": ros_behind, "fw": h.get("fw"), "fw_new": h.get("fw_new"),
                           "security": sum(1 for u in h.get("updates") or [] if u.get("security"))
                                       + int(ros_behind and bool(h.get("security_releases")))
-                                      + int(bool(esxi_security(h.get("esxi_behind") or []))),
+                                      + int(bool(esxi_security(h.get("esxi_behind") or [])))
+                                      + int(bool((h.get("rlk_latest") or {}).get("security"))),
                           **({"esxi": self._esxi_view(ip, h)} if h.get("kind") == "esxi" else {}),
+                          **({"reolink": self._reolink_view(ip, h)} if h.get("kind") == "reolink" else {}),
                           "reboot_since": h.get("reboot_since"), "latest": h.get("latest"),
                           # the list itself, for the device sheet: what an Update
                           # would install, and what asked for the pending reboot
@@ -1794,7 +2047,7 @@ class Updates:
                                        for u in h.get("updates") or []],
                           "reboot_pkgs": h.get("reboot_pkgs") or [],
                           "ha": [{k: u.get(k) for k in ("title", "installed", "latest")}
-                                 for u in h.get("ha_updates") or []],
+                                 for u in self._ha_own(h)],
                           "security_releases": h.get("security_releases") or [],
                           "lists_age": (time.time() - h["lists_ts"]) if h.get("lists_ts") else None,
                           # the machine's containers (containers.py): the list, why there is none,
@@ -1840,9 +2093,9 @@ class Updates:
         if not self.enabled or not self.rec.get("hosts"):
             return []
         fs = self.findings()
-        n = sum(1 for f in fs if f["key"].startswith(("upd:", "secupd:", "ros:", "ha:", "esxi:"))
+        n = sum(1 for f in fs if f["key"].startswith(("upd:", "secupd:", "ros:", "ha:", "esxi:", "rlk:"))
                 or (f["key"].startswith("ctr:") and (":app:" in f["key"] or ":tag:" in f["key"])))
-        pages = [f for f in fs if f["page"]]
+        pages = merge_models([f for f in fs if f["page"]])
         lines = [f"🛡 Updates: {plural(n, 'thing')} waiting to be updated"]
         if pages:
             lines.append(f"{len(pages)} that matter:")

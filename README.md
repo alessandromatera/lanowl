@@ -82,6 +82,9 @@ device, and nothing that changes a device runs without your button.
 - Every morning the owl reviews what each machine exposes: who may log in and how, what
   listens, the firewall, the management services and where they answer from, UPnP, an open
   resolver, firmware out of support. It also looks from the outside, through your VPS.
+- On a MikroTik, what may reach the LAN from the guest network, a neighbour's, a VPN or an
+  overlay, rule by rule in words, and who talks to the internet (its connection table, once a
+  day). A camera's P2P and open ports, a Shelly's cloud and local login, a Tailscale funnel.
 - Each finding has a written fix for that machine: the steps in an order that cannot lock you
   out, how to check it, how to undo it. You apply it; nothing runs.
 - The auth logs of your Linux machines every two minutes, and the router's log: a burst of
@@ -100,8 +103,8 @@ device, and nothing that changes a device runs without your button.
 
 - Every morning, what is waiting: apt, RouterOS (and whether a version in between was a
   security release), Home Assistant with its add-ons and the firmware it knows, ESXi (its build
-  against Broadcom's, the steps to update it by hand, and the VMs back afterwards),
-  OpenWrt, UniFi, your own kinds, and the Docker containers of a Linux machine (a new app
+  against Broadcom's, the steps to update it by hand, and the VMs back afterwards), a Reolink
+  camera's or NVR's firmware (against Reolink's list for its hardware), OpenWrt, UniFi, your own kinds, and the Docker containers of a Linux machine (a new app
   version, a newer pinned tag, an advisory). lanowl tells you; with your approval it updates a
   container (pull, recreate, health check, rolled back by itself if it does not come back).
 - It pages only when it matters: a security update waiting 2 days, a reboot pending for 3.
@@ -309,8 +312,8 @@ Built-in kinds and what each can do:
 | `esxi` | ✓ | ✓ | | | | | ✓ | ✓ |
 | `unifi` | ✓ | ✓ | | ✓ | | | | |
 | `homeassistant` | | ✓ | | ✓ | | | | ✓ |
-| `reolink` | | | | ✓ | | | | |
-| `shelly` | | | | ✓ | | | | ✓ |
+| `reolink` | | ✓ | | ✓ | | | ✓ | |
+| `shelly` | | | | ✓ | | | ✓ | ✓ |
 | `generic` | | | | | | | | |
 
 Any device can be rebooted through a Home Assistant button (a smart plug): give it a `kind`

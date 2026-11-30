@@ -14,8 +14,8 @@ its switch on in `config.yaml`. `lanowl --check` shows the result per device.
 | `esxi` | ✓ | ✓ | | | | | ✓ | ✓ |
 | `unifi` | ✓ | ✓ | | ✓ | | | | |
 | `homeassistant` | | ✓ | | ✓ | | | | ✓ |
-| `reolink` | | | | ✓ | | | | |
-| `shelly` | | | | ✓ | | | | ✓ |
+| `reolink` | | ✓ | | ✓ | | | ✓ | |
+| `shelly` | | | | ✓ | | | ✓ | ✓ |
 | `generic` | | | | | | | | |
 | a profile | | ✓ | | ✓ | | ✓ | ✓ | ✓ |
 
@@ -32,8 +32,8 @@ Any kind, `generic` included, can be rebooted through a Home Assistant button:
 | `esxi` | A password | ssh. Its build against Broadcom's table of builds (and whether a release it misses fixed a vulnerability), told and never installed: the steps are in its sheet, and lanowl confirms the new build and the VMs back afterwards. Its exposure, and backups of the host's configuration bundle and every VM's settings. |
 | `unifi` | A password | ssh. Read only: a UniFi device is updated from your UniFi app. |
 | `homeassistant` | `access.ha_url` and `tokens.homeassistant` | Home Assistant's API for updates and restarts. Its backups also need an ssh login with a password: lanowl makes a full backup, copies it across, and deletes it on Home Assistant. Home Assistant's own automatic backups are never touched. |
-| `reolink` | A password | The camera's own web API. |
-| `shelly` | None | The Shelly's own HTTP API. A reboot restarts its controller; relays never switch. lanowl refuses one whose relay would come back off. |
+| `reolink` | A password | The camera's or NVR's own web API. Its firmware against Reolink's download list for its hardware, told and never installed (the steps are in its sheet). Its exposure: P2P, UPnP, its ports, accounts, push, e-mail and FTP. |
+| `shelly` | None | The Shelly's own HTTP API. A reboot restarts its controller; relays never switch. lanowl refuses one whose relay would come back off. Its exposure: a local login or none, its cloud, MQTT, an outbound websocket, its access point. |
 | a profile | lanowl's key, or a password | ssh, with your commands ([Profiles](profiles.md)). |
 
 ## What the owl can read

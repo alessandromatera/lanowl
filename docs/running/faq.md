@@ -12,7 +12,8 @@ Only what each feature needs, to the place it needs it:
 - **Telegram**: the messages you receive, sent to Telegram's API.
 - **The internet check**: pings to `wan.targets`.
 - **The update check**: MikroTik's release list; Broadcom's table of ESXi builds and the release
-  notes of the newer ones; each container image's name and tag to its registry, and for a few
+  notes of the newer ones; Reolink's list of hardware versions and the firmware list of each of
+  your cameras' hardware; each container image's name and tag to its registry, and for a few
   images the version to OSV.dev; and, for the monthly vulnerability check, package names,
   versions and CVE ids to OSV.dev and NVD, never an address or a name.
 - **The security review**: a port scan of your own public server, from your network, and of

@@ -3144,6 +3144,7 @@ async function logout(everywhere) {
 const backWhen = k => k.startsWith("port:") ? "until you undo it" : k.startsWith("cve:") ? "back if a scan finds something new on it"
   : k.startsWith("reboot:") ? "back if a new reboot becomes pending" : k.startsWith("secupd:") ? "back if a new security update appears"
   : k.startsWith("ros:") ? "back when a newer RouterOS is out" : k.startsWith("esxi:") ? "back when a newer ESXi build is out"
+  : k.startsWith("rlk:") ? "back when a newer firmware is out"
   : k.startsWith("ctr:") ? "back if a newer version or another advisory shows up"
   : k.startsWith("exp:") || isLook(k) ? "until you undo it, or the problem is gone" : "back if something new shows up";
 const disWords = f => `Accepted ${clock(f.dismissed.ts)}${f.dismissed.note ? " · " + f.dismissed.note : ""} — ${backWhen(f.key)}`;
@@ -3296,9 +3297,11 @@ function updWord(x) {
   if (x.error) return ["red", "not read"];
   const stale = x.lists_age && x.lists_age > 7 * 86400;
   const ex = x.kind === "esxi" && x.esxi && !x.esxi.table ? x.esxi : null;
+  const rl = x.kind === "reolink" && x.reolink && !x.reolink.table ? x.reolink : null;
   let w = x.kind === "routeros" ? (x.ros_behind ? ["orange", `${x.latest} out`] : ["green", "up to date"])
     : ex ? (ex.latest ? ["orange", `${ex.latest.short} out`] : ["green", "up to date"])
-    : ({esxi: 1, openwrt: 1, unifi: 1})[x.kind] ? ["gray", "not checked"] : stale ? ["orange", "lists old"]
+    : rl ? (rl.latest ? ["orange", `${rlShort(rl.latest.version)} out`] : ["green", "up to date"])
+    : ({esxi: 1, openwrt: 1, unifi: 1, reolink: 1})[x.kind] ? ["gray", "not checked"] : stale ? ["orange", "lists old"]
     : x.updates ? ["orange", `${x.updates} waiting${x.security ? `, ${x.security} security` : ""}`]
     : x.ctr_waiting ? ["orange", `${x.ctr_waiting} container${x.ctr_waiting > 1 ? "s" : ""} to update`] : ["green", "up to date"];
   if (x.reboot_since) w = ["orange", w[1] + " · reboot pending"];
@@ -3426,10 +3429,13 @@ function machineState(d, x) {
   // no feed of the latest release for these: never "up to date"
   // an ESXi host: its build against Broadcom's table (updates.py), updated by hand
   const ex = x.kind === "esxi" && x.esxi && !x.esxi.table ? x.esxi : null;
+  // a Reolink: its firmware against Reolink's list for its hardware (updates.py), updated by hand
+  const rl = x.kind === "reolink" && x.reolink && !x.reolink.table ? x.reolink : null;
   const nofeed = {esxi: ex ? "" : "the latest build is not checked" + (x.esxi && x.esxi.table ? " — " + x.esxi.table : ""),
+                  reolink: rl ? "" : "the newest firmware is not checked" + (x.reolink && x.reolink.table ? " — " + x.reolink.table : ""),
                   openwrt: "a newer release is not checked here", unifi: "updated from the UniFi app"}[x.kind];
   const bits = x.error ? [x.error] : nofeed ? [x.os, nofeed, x.clients != null ? `${x.clients} Wi-Fi client${x.clients === 1 ? "" : "s"}` : ""].filter(Boolean)
-    : ex ? esxiBits(ex)
+    : ex ? esxiBits(ex) : rl ? reolinkBits(rl)
     : [ros && !x.ros_behind ? `${x.os}, up to date` : x.os,
     ros ? [x.ros_behind ? `${x.latest} available${x.security ? " — a security release" : ""}` : "",
            x.fw_new && x.fw && x.fw !== x.fw_new ? `firmware ${x.fw} → ${x.fw_new}${x.ros_behind ? "" : " (one reboot)"}` : ""].filter(Boolean).join(" · ")
@@ -3548,6 +3554,11 @@ function pkgHtml(x) {
       + (r.security === null ? `<span class="tagx c-gray">notes not read</span>` : "")
       + (/^https:\/\/techdocs\.broadcom\.com\//.test(r.notes || "") ? `<a class="lnk v" href="${esc(r.notes)}" target="_blank" rel="noopener noreferrer">release notes</a>` : "") + `</li>`);
     what = `the ${rs.length} release${rs.length > 1 ? "s" : ""} since ${esc(x.esxi.installed)}`;
+  } else if (x.kind === "reolink" && x.reolink && x.reolink.latest) {
+    const l = x.reolink.latest;
+    items = [`<li><b>${esc(l.version)}</b><span class="v">${l.when ? esc(l.when) : ""}</span>${l.security ? `<span class="tagx c-red">security fix</span>` : ""}</li>`]
+      .concat(l.notes ? [`<li><span class="v" style="white-space:pre-line">${esc(l.notes)}</span></li>`] : []);
+    what = `what is new in ${esc(l.version)}`;
   } else if (x.kind === "routeros" && x.ros_behind && (x.security_releases || []).length) {
     items = [`<li><span class="v">Security releases between ${esc(x.os)} and ${esc(x.latest)}:</span><b>${x.security_releases.map(esc).join(", ")}</b></li>`];
     what = "the security releases";
@@ -3566,15 +3577,26 @@ function esxiBits(e) {
     + (rs.length > 1 ? ` — ${rs.length} releases behind` : "") + (sec ? `, ${sec} with security fixes` : ""),
     "updated by hand — the steps are below"];
 }
-// How to install it by hand (updates.py esxi_steps), closed until tapped: lanowl may run on this
-// host, so it never updates it itself. The actions are numbered; what the host's own reading
-// says about the reboot (autostart, ssh) follows, unnumbered.
+// A Reolink's newest firmware on the sheet's Updates line. Its version, short: "v3.2.0.300_24060601" → "v3.2.0".
+const rlShort = v => (String(v || "").match(/^v?\d+(\.\d+){0,2}/) || [String(v || "")])[0];
+function reolinkBits(r) {
+  const l = r.latest;
+  if (!l) return [`${r.model} firmware ${r.firmware}`, "the newest for its hardware"];
+  return [`${r.model} firmware ${r.firmware}`, `${l.version} available${l.when ? " (" + l.when + ")" : ""}${l.security ? " — its notes name a security fix" : ""}`,
+    "updated by hand — the steps are below"];
+}
+// Reolink's own download link, and only that, as a link on the sheet
+const RL_URL = /^https:\/\/(home-cdn\.reolink\.us|([a-z0-9-]+\.)?reolink\.com)\//;
+// How to install it by hand (updates.py esxi_steps, reolink_steps), closed until tapped: lanowl
+// may run on an ESXi host, so it never updates it itself, nor a camera's firmware. The actions are
+// numbered; what the host's own reading says about the reboot (autostart, ssh) follows, unnumbered.
 function esxiStepsHtml(x) {
-  const st = (x.esxi || {}).steps || [];
+  const st = (x.esxi || x.reolink || {}).steps || [];
   if (!st.length) return "";
   const id = "st:" + x.ip;
   let n = 0;
-  const items = st.map(s => `<li><span>${s.note ? "" : ++n + ". "}${esc(s.text)}</span>${s.cmd ? `<code>${esc(s.cmd)}</code>` : ""}</li>`);
+  const items = st.map(s => `<li><span>${s.note ? "" : ++n + ". "}${esc(s.text)}</span>${s.cmd ? `<code>${esc(s.cmd)}</code>` : ""}`
+    + (s.link && RL_URL.test(s.link) ? `<a class="lnk v" href="${esc(s.link)}" target="_blank" rel="noopener noreferrer">the download</a>` : "") + `</li>`);
   return `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>How to update it by hand${ic("chev")}</summary><ul>${items.join("")}</ul></details>`;
 }
 
@@ -5869,7 +5891,7 @@ function pickCount() {
 // what lanowl can do with a device once it logs in, by kind: said under its login
 const GIVES = {mikrotik: "updates, configuration changes, backups, reboots when you approve", unifi: "updates, reboots when you approve",
                openwrt: "updates, what it exposes, reboots when you approve", linux: "updates, what it exposes, backups, restarts when you approve",
-               esxi: "updates, what it exposes, backups", reolink: "reboots when you approve", homeassistant: "updates, backups, restarts when you approve"};
+               esxi: "updates, what it exposes, backups", reolink: "firmware updates, what it exposes, reboots when you approve", homeassistant: "updates, backups, restarts when you approve"};
 // the result of a Try, under the login: the device's own answer, word for word
 const tryLine = T => !T ? "" : T.wait ? `<div class="twait wide"><span class="spin"></span><span>Trying…</span></div>`
   : T.ok ? `<div class="chkok wide">${ic("check")}<span>Logged in${T.what ? " · " + esc(T.what) : ""}</span></div>`
