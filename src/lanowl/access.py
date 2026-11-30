@@ -42,18 +42,28 @@ counts as a failure too.
 
 Host keys: trusted on first use, in their own known_hosts on the state volume. A device that
 makes a new host key at every boot (/var/lib on tmpfs) is listed in `access.hostkey_any`.
+A key that CHANGES is refused by ssh, as it must be; ssh's own words for it are recognised
+here (`hostkey_change`), the line every caller shows says what happened and what to do, and
+`on_hostkey` hears of it (hostkeys.py: one message, and the owner's Accept on the dashboard).
+The new key is read with ssh-keyscan, which never logs in: no password goes to a key the
+owner has not accepted.
 Old devices (RouterOS 6, dropbear on OpenWrt) offer only ssh-rsa host keys and sha1 key
 exchange, so those are ALLOWED as extras (+), never preferred over modern ones.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
+import hashlib
+import hmac
 import logging
 import os
 import re
 import stat
 import subprocess
 import tempfile
+import threading
 from typing import NamedTuple, Optional
 
 from .checks import _exec
@@ -306,6 +316,185 @@ def forget_hostkey(path: str, host: str) -> bool:
     return True
 
 
+# --- a host key that changed ---------------------------------------------------------------------
+# ssh's own words when the key a device offers is not the one known (any key type: a device that
+# now offers a key of another type is told exactly like one whose key was replaced). The last
+# line must be ssh's verdict: a server's pre-login banner (shown where LogLevel allows it) cannot
+# end ssh's output with it, as the connection goes on to the login after a banner.
+_HK_CHANGED = re.compile(r"REMOTE HOST IDENTIFICATION HAS CHANGED|^Host key for \S+ has changed", re.M)
+_HK_VERDICT = "Host key verification failed."
+_HK_FP = re.compile(r"The fingerprint for the ([A-Za-z0-9-]{2,20}) key sent by the remote host is\s+"
+                    r"(SHA256:[A-Za-z0-9+/]{20,64})")
+_KEY_TYPES = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
+              "ecdsa-sha2-nistp521")
+_KEY_LINE = re.compile(r"^(\S+) (" + "|".join(map(re.escape, _KEY_TYPES)) + r") ([A-Za-z0-9+/]{40,1024}={0,2})$")
+_FP_LINE = re.compile(r"^\d+ (SHA256:[A-Za-z0-9+/]{20,64}) .*\(([A-Z0-9-]{2,20})\)$")
+_FOUND = re.compile(r"^\S+ ([A-Z0-9-]{2,20}) (SHA256:[A-Za-z0-9+/]{20,64})$")
+
+
+def hostkey_change(err: str) -> Optional[dict]:
+    """ssh's stderr -> {"type", "fp", "said"} when it refused a host key that changed, else None.
+    `type`/`fp`: the key the device offered, as ssh printed it ("" when it did not); `said`: ssh's
+    own last line, verbatim."""
+    lines = [s.strip() for s in (err or "").splitlines() if s.strip()]
+    if not lines or lines[-1] != _HK_VERDICT or not _HK_CHANGED.search(err or ""):
+        return None
+    m = _HK_FP.search(err or "")
+    return {"type": m.group(1).upper() if m else "", "fp": m.group(2) if m else "", "said": _HK_VERDICT}
+
+
+def hostkey_words(hk: dict) -> str:
+    """The one line every caller shows (they show stderr's last line): what happened, what to do,
+    and ssh's own words."""
+    return ("its ssh host key changed — lanowl does not log in until you accept the new key on "
+            f"the dashboard (ssh: \"{hk.get('said') or _HK_VERDICT}\")")
+
+
+def lanowl_known_hosts(cfg: dict) -> list:
+    """Every known_hosts file lanowl's ssh reads: its own (password logins, `access.known_hosts`)
+    and the user's default one (lanowl's key, the host logs: hostlog.py)."""
+    return list(dict.fromkeys([known_hosts_file(cfg), os.path.expanduser("~/.ssh/known_hosts")]))
+
+
+def known_fingerprints(path: str, host: str) -> list:
+    """[{"type", "fp"}] of `host`'s keys in the known_hosts file at `path` (hashed entries too)."""
+    if not _HOST.match(host) or not os.path.exists(path):
+        return []
+    try:
+        r = subprocess.run(["ssh-keygen", "-l", "-F", host, "-f", path], capture_output=True,
+                           text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for s in (r.stdout or "").splitlines() if r.returncode == 0 else []:
+        m = _FOUND.match(s.strip())
+        if m:
+            out.append({"type": m.group(1), "fp": m.group(2)})
+    return out
+
+
+def fingerprint(line: str) -> Optional[dict]:
+    """A known_hosts line ("host type base64") -> {"type", "fp"}, by ssh-keygen; None: not a key."""
+    try:
+        r = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input=line + "\n", capture_output=True,
+                           text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = _FP_LINE.match((r.stdout or "").strip()) if r.returncode == 0 else None
+    return {"type": m.group(2), "fp": m.group(1)} if m else None
+
+
+async def keyscan(host: str, timeout_s: float = 8) -> tuple:
+    """The host keys `host` offers now, read WITHOUT logging in (ssh-keyscan): ([{"type", "fp",
+    "line"}], why-not). Only well-formed lines of the known key types are kept, rewritten as
+    "<host> <type> <base64>"."""
+    if not _HOST.match(host):
+        return [], "not an address"
+    rc, out, err = await _exec(["ssh-keyscan", "-T", str(int(timeout_s)), "-t", "ed25519,ecdsa,rsa",
+                                host], timeout_s + 5)
+    keys = []
+    for s in (out or "").splitlines():
+        m = _KEY_LINE.match(s.strip())
+        if not m or m.group(1) != host:
+            continue
+        line = f"{host} {m.group(2)} {m.group(3)}"
+        fp = fingerprint(line)
+        if fp and all(k["fp"] != fp["fp"] for k in keys):
+            keys.append({**fp, "line": line})
+    if keys:
+        return keys, ""
+    # why, in lanowl's own words: what a server sent (its identification string, echoed on
+    # stderr) is never shown
+    said = "\n".join(s for s in (err or "").splitlines() if not s.startswith("#"))
+    for pat, words in _SCAN_WHY:
+        if pat.search(said):
+            return [], words
+    return [], "it did not answer" if rc is None else "it offered no host key"
+
+
+_SCAN_WHY = ((re.compile(r"Connection refused", re.I), "it refused the connection"),
+             (re.compile(r"timed out|timeout", re.I), "it did not answer"),
+             (re.compile(r"No route to host|Network is unreachable", re.I), "no route to it"),
+             (re.compile(r"Connection (?:closed|reset)", re.I), "it closed the connection"))
+
+
+def _hashed_match(name: str, host: str) -> bool:
+    """A hashed known_hosts name (`|1|salt|hash`, HMAC-SHA1 of the host keyed by the salt) is `host`'s?"""
+    parts = name.split("|")
+    if len(parts) != 4 or parts[1] != "1":
+        return False
+    try:
+        salt, want = base64.b64decode(parts[2]), base64.b64decode(parts[3])
+    except (ValueError, binascii.Error):
+        return False
+    return hmac.compare_digest(hmac.new(salt, host.encode(), hashlib.sha1).digest(), want)
+
+
+def _without(text: str, host: str) -> str:
+    """A known_hosts file's text with `host`'s keys out: a line for it alone goes, a line naming
+    it among others keeps the others; comments, markers and other hosts' lines stay as they are."""
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("@"):
+            out.append(line)
+            continue
+        parts = s.split(None, 1)           # host and key are apart by spaces or tabs
+        names, rest = parts[0], (parts[1] if len(parts) > 1 else "")
+        if names.startswith("|"):
+            if not _hashed_match(names, host):
+                out.append(line)
+            continue
+        listed = names.split(",")
+        keep = [n for n in listed if n not in (host, f"[{host}]:22")]
+        if len(keep) == len(listed):
+            out.append(line)
+        elif keep:
+            out.append(",".join(keep) + " " + rest)
+    return "".join(x + "\n" for x in out)
+
+
+def replace_hostkey(paths: list, host: str, lines: list) -> list:
+    """`host`'s keys in each known_hosts file of `paths` that holds one replaced by `lines` (the
+    first file when none holds it). Each file is written whole, to a temporary file beside it,
+    then renamed over it: a failure leaves the old file as it was, never a host with no key at
+    all (which ssh would trust on first use). Returns the files written; raises OSError."""
+    if not _HOST.match(host) or not lines or any(not _KEY_LINE.match(x) or x.split(" ", 1)[0] != host
+                                                  for x in lines):
+        raise OSError("not a key of that host")
+    with _KH_LOCK:                          # two Accepts at once: neither undoes the other
+        return _replace_locked(paths, host, lines)
+
+
+_KH_LOCK = threading.Lock()
+
+
+def _replace_locked(paths: list, host: str, lines: list) -> list:
+    held = [p for p in paths if hostkey_known(p, host)] or paths[:1]
+    for p in held:
+        try:
+            with open(p, encoding="utf-8", errors="surrogateescape") as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = ""
+        new = _without(old, host) + "".join(x + "\n" for x in lines)
+        d = os.path.dirname(os.path.abspath(p))
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".known_hosts-", dir=d)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write(new)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, p)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+    return held
+
+
 class Access:
     def __init__(self, cfg: dict, inventory=None):
         c = cfg.get("access") or {}
@@ -315,6 +504,22 @@ class Access:
         self.known_hosts = known_hosts_file(cfg)
         self.inventory = inventory
         self._askpass: Optional[str] = None
+        # told of every login's host key: (ip, {"type", "fp", "said"}) when it changed, (ip, None)
+        # when a login went through with the key known (hostkeys.py)
+        self.on_hostkey = None
+
+    def heard(self, ip: str, rc, err: str) -> str:
+        """After an ssh/scp: a changed host key is told to `on_hostkey` and said in stderr's last
+        line (what callers show); a login that went through is told too. Returns stderr."""
+        hk = hostkey_change(err) if rc == 255 and ip not in self.hostkey_any else None
+        if hk:
+            err = (err or "").rstrip("\n") + "\n" + hostkey_words(hk)
+        if self.on_hostkey is not None and (hk or rc == 0):
+            try:
+                self.on_hostkey(ip, hk, "access")
+            except Exception:
+                log.exception("access: on_hostkey failed for %s", ip)
+        return err
 
     @property
     def _data(self) -> dict:
@@ -390,7 +595,7 @@ class Access:
                  "-o", "UserKnownHostsFile=" + ("/dev/null" if any_key else self.known_hosts)]
                 + LEGACY + [f"{lg.user}@{ip}:{remote_path}", local_path])
         rc, _, err = await _exec(argv, timeout_s, env=self._env(lg))
-        return rc, self.scrub(err, lg)
+        return rc, self.heard(ip, rc, self.scrub(err, lg))
 
     async def ssh(self, ip: str, remote: str, stdin: Optional[bytes] = None,
                   timeout_s: float = 20, user_suffix: str = "", tty: bool = False,
@@ -412,7 +617,7 @@ class Access:
                                    timeout_s, stdin=stdin, env=self._env(lg))
         # raw: a backup's content (a RouterOS export) is kept byte for byte — it is written
         # to the backup disk, never logged or shown
-        return rc, out if raw else self.scrub(out, lg), self.scrub(err, lg)
+        return rc, out if raw else self.scrub(out, lg), self.heard(ip, rc, self.scrub(err, lg))
 
     @staticmethod
     def scrub(text: str, lg: Login) -> str:

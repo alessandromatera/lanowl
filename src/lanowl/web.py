@@ -165,6 +165,8 @@ def state_payload(a, now: float = 0.0) -> dict:
         "memory": a.memory.view(),
         "shell": a.shell.view(),
         "shell_audit": a.shell_audit.view(),
+        # a device whose ssh host key changed, waiting for the owner's Accept (hostkeys.py)
+        "hostkeys": a.hostkeys.view() if getattr(a, "hostkeys", None) is not None else [],
         "weekly_last": a._weekly_last or None,
         "updates": a.updates.view(),
         "exposure": a.exposure.view(),
@@ -735,6 +737,21 @@ class Dashboard:
         log.info("dashboard: %s now", "vulnerability scan" if body.get("scan") else "update check")
         return web.json_response({"ok": True, "started": started})
 
+    async def api_hostkey(self, request):
+        """{"ip", "fps": [the fingerprints the page showed]} — the Accept of a device's new ssh host
+        key (hostkeys.py), from a logged-in browser, after the page's confirm. Written only when the
+        device offers exactly those keys now; who accepted it is kept and told on Telegram."""
+        body = await self._body(request)
+        hk = getattr(self.a, "hostkeys", None)
+        if body is None or hk is None or not isinstance(body.get("fps"), list):
+            return web.json_response({"ok": False, "error": "bad request"}, status=400)
+        who = None
+        if self.login is not None:
+            who = self.login.who(request.cookies.get(COOKIE, ""), request.remote or "",
+                                 request.headers.get("User-Agent", ""))
+        r = await hk.accept(str(body.get("ip") or ""), body["fps"], who=who)
+        return web.json_response(r, status=200 if r.get("ok") else 409)
+
     async def api_security(self, request):
         """{"handle": id, "pick": "me"|"fixed", "note"}: the owner has seen a security event the
         logs showed — it leaves To decide for Handled, with their words. {"unhandle": id} puts
@@ -989,6 +1006,7 @@ class Dashboard:
         app.router.add_post("/api/backups", self.api_backups)
         app.router.add_post("/api/sites", self.api_sites)
         app.router.add_post("/api/security", self.api_security)
+        app.router.add_post("/api/hostkey", self.api_hostkey)
         app.router.add_post("/api/memory", self.api_memory)
         app.router.add_post("/api/rename", self.api_rename)
         app.router.add_post("/api/ports", self.api_ports)

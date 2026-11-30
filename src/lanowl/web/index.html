@@ -1201,6 +1201,12 @@ html.modal{overflow:hidden}
   <div class="pinerr" id="diserr" role="alert"></div>
   <button class="btn" id="disb" type="submit" style="margin-top:6px">Accept</button>
 </form></dialog>
+<dialog id="hkdlg" class="sheet" aria-labelledby="hk-title"><form class="sheet-in" id="hkf" autocomplete="off">
+  <div class="shd"><div class="grab"></div><div class="shd-row"><h2 id="hk-title">Accept the new key?</h2><button class="x" type="button" data-act="hkclose" aria-label="Close" data-ic="x"></button></div></div>
+  <p class="sub" id="hk-what" style="margin-top:0"></p>
+  <div class="pinerr" id="hkerr" role="alert"></div>
+  <button class="btn" id="hkb" type="submit" style="margin-top:6px">Accept the new key</button>
+</form></dialog>
 <dialog id="pal" class="pal" aria-label="Search"><div class="palbox">
   <div class="palin"><span data-ic="search"></span><input id="palq" type="search" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="Devices, events, addresses, pages — or ask the owl" aria-label="Search"><kbd>esc</kbd></div>
   <div class="palres" id="palres" role="listbox"></div>
@@ -1717,7 +1723,7 @@ function newDevRows(d) {
 function decideCount(d) {
   const ps = ((d.actions || {}).pending || []).filter(p => p.status === "pending");
   const sec = secItems(d, true).filter(x => x.top && !x.dis);
-  return ps.length + sec.length + newDevRows(d).named.slice(0, 3).filter(r => r.routed !== false).length;
+  return ps.length + sec.length + (d.hostkeys || []).length + newDevRows(d).named.slice(0, 3).filter(r => r.routed !== false).length;
 }
 // The owl's stock "Nothing needs you." cannot sit on a page whose Needs-you column holds something
 // waiting for a decision. Dashboard only, at render time: the model is not asked again, the
@@ -1767,11 +1773,21 @@ function nitHtml(x) {
     ${storyLine(po)}${x.sub ? `<div class="rs clamp" data-act="more">${esc(x.sub)}</div>` : ""}
     <div class="ibtns">${x.sid ? `<button class="sbtn chg" type="button" data-act="handle" data-sid="${esc(x.sid)}">${ic("check")}Handled</button>` : ""}${x.can ? `<button class="sbtn chg" type="button" data-act="dismiss" data-fk="${esc(x.key)}">${ic("check")}Accept</button>` : ""}${x.fx ? `<button class="sbtn" type="button" data-act="fix" data-fk="${esc(x.key)}">${ic("compose")}How to fix it</button>` : ""}${po ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(po.id)}">${ic("link")}Open the story</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc("Tell me more about this: " + x.text)}">Ask</button></div></div>`;
 }
+// A device whose ssh host key changed (hostkeys.py): the keys lanowl knew and the ones it offers
+// now, and the Accept — lanowl does not log in to it until then
+const hkKeys = ks => (ks || []).map(k => `${k.type} ${k.fp}`).join(" · ");
+function hkHtml(x) {
+  return `<div class="nit c-orange" data-ip="${esc(x.ip)}"><div class="k">SSH host key</div><div class="t">${esc(x.name)}: its ssh host key changed</div>
+    <div class="m">lanowl stopped logging in to it · since ${esc(hmd(x.ts, NOW))}${x.by ? ` · said in the result of ${esc(x.by)}` : ""}</div>
+    <div class="m">Was: ${esc(hkKeys(x.old) || "not on file")}<br>Now: ${esc(hkKeys(x.new) || (x.fp ? `${x.type} ${x.fp}` : "not read yet"))}</div>
+    ${x.why ? `<div class="m">${esc(x.why)}</div>` : ""}
+    <div class="ibtns">${x.can ? `<button class="sbtn chg" type="button" data-act="hkaccept" data-hk="${esc(x.ip)}">${ic("check")}Accept the new key</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc(`Tell me more about this: ${x.name} (${x.ip}): its ssh host key changed`)}">Ask</button></div></div>`;
+}
 function renderInbox(d) {
-  const ps = (d.actions || {}).pending || [], sec = secItems(d, true).filter(x => x.top && !x.dis);
+  const ps = (d.actions || {}).pending || [], sec = secItems(d, true).filter(x => x.top && !x.dis), hk = d.hostkeys || [];
   const hs = ((d.updates || {}).hosts || []).filter(h => !h.error), nUpd = hs.reduce((t, h) => t + (h.updates || 0), 0);
   const upd = hs.filter(h => h.updates || h.reboot_since), mUpd = hs.filter(h => h.updates).length, reb = hs.filter(h => h.reboot_since).length;
-  const parts = ps.map(propHtml).concat(sec.map(nitHtml));
+  const parts = ps.map(propHtml).concat(hk.map(hkHtml), sec.map(nitHtml));
   if (upd.length) parts.push(`<div class="nit c-blue"><div class="k">Updates</div><div class="t">${esc([nUpd ? `${nUpd} update${nUpd > 1 ? "s" : ""} waiting on ${mUpd} machine${mUpd > 1 ? "s" : ""}` : "", reb ? `${reb} reboot${reb > 1 ? "s" : ""} pending` : ""].filter(Boolean).join(" · "))}</div>
     <div class="m">${esc(upd.map(h => `${h.name}${h.updates ? " " + h.updates : ""}${h.reboot_since ? " (reboot)" : ""}`).join(" · "))}</div>
     <div class="ibtns"><a class="sbtn" href="#sec">See them on Security${ic("chev")}</a></div></div>`);
@@ -1793,7 +1809,7 @@ function renderInbox(d) {
   for (const [x, who] of [[d.shell || {}, "your questions"], [d.shell_audit || {}, "the hourly audit"]])
     if (x.enabled && x.ok === false) parts.push(`<div class="nit c-red"><div class="k">lanowl itself</div><div class="t">The model's shell for ${who} failed its check</div><div class="m">${esc(x.why || "")}</div>
       <div class="ibtns"><a class="sbtn" href="#more">See it in Ask → The model${ic("chev")}</a></div></div>`);
-  const n = ps.filter(p => p.status === "pending").length + sec.length + (upd.length ? 1 : 0) + Math.min(named.length, 3) + (rest.length ? 1 : 0)
+  const n = ps.filter(p => p.status === "pending").length + hk.length + sec.length + (upd.length ? 1 : 0) + Math.min(named.length, 3) + (rest.length ? 1 : 0)
     + [d.shell || {}, d.shell_audit || {}].filter(x => x.enabled && x.ok === false).length;
   put("inbox", `<div class="sh">Needs you${n ? ` <span class="r">${n}</span>` : ""}</div><div class="card nbox">` +
     (parts.length ? parts.join("") : `<div class="nzero">${ic("check")}Nothing needs you.</div>`) + `</div>`);
@@ -3172,6 +3188,29 @@ $("disf").addEventListener("submit", async e => {
   if (r.ok) { closeDis(); toast(`Accepted — ${backWhen(key)}.`); refresh(); }
   else $("diserr").textContent = r.error || "Could not accept it.";
 });
+// The Accept of a device's new ssh host key (hostkeys.py): the fingerprints shown go with it, and
+// lanowl writes the keys only if the device still offers exactly those
+function openHk(ip) {
+  const x = ((S.d || {}).hostkeys || []).find(h => h.ip === ip), dlg = $("hkdlg");
+  if (!x || !x.can) return;
+  S.hkFor = {ip: x.ip, fps: x.new.map(k => k.fp)};
+  $("hk-what").innerHTML = `<b>${esc(x.name)}</b> (${esc(x.ip)})<br>Was: ${esc(hkKeys(x.old) || "not on file")}<br>Now: ${esc(hkKeys(x.new))}<br><span class="fine">A firmware update or a reset gives a device a new key. If nothing like that happened to it, someone may be in the middle: do not accept it. lanowl reads the keys again and writes them only if they are still these.</span>`;
+  $("hkerr").textContent = "";
+  if (!dlg.open) { dlg.showModal(); document.documentElement.classList.add("modal"); }
+}
+function closeHk() { const dlg = $("hkdlg"); if (dlg.open) dlg.close(); }
+$("hkdlg").addEventListener("close", () => document.documentElement.classList.remove("modal"));
+$("hkdlg").addEventListener("click", e => { if (e.target === $("hkdlg")) closeHk(); });
+$("hkf").addEventListener("submit", async e => {
+  e.preventDefault();
+  const h = S.hkFor;
+  if (!h) return;
+  $("hkb").disabled = true;
+  const r = await post("/api/hostkey", h).catch(() => ({ok: false, error: "lanowl is not answering."}));
+  $("hkb").disabled = false;
+  if (r.ok) { closeHk(); toast("New key accepted — lanowl logs in to it again from its next read."); refresh(); }
+  else { $("hkerr").textContent = r.error || "Could not accept it."; refresh(); }
+});
 async function undismiss(key) {
   const r = await post(isLook(key) ? "/api/reviews" : "/api/updates", {undismiss: key}).catch(() => ({ok: false, error: "lanowl is not answering."}));
   toast(r.ok ? (isLook(key) ? "Back in the list." : "Back in To decide.") : r.error || "Could not undo it.");
@@ -4377,6 +4416,8 @@ document.addEventListener("click", async e => {
   else if (act === "dismiss") openDis(t.dataset.fk);
   else if (act === "undismiss") undismiss(t.dataset.fk);
   else if (act === "disclose") closeDis();
+  else if (act === "hkaccept") openHk(t.dataset.hk);
+  else if (act === "hkclose") closeHk();
   else if (act === "handle") openHandle(t.dataset.sid);
   else if (act === "unhandle") unhandle(t.dataset.sid);
   else if (act === "hdclose") closeHandle();

@@ -40,10 +40,12 @@ What needs you, first.
   not drawn when none dropped. Scheduled sleep and paused devices do not count.
 - **Groups**: one tile per group, with what is down. A device that is down now and has already
   dropped earlier in the week says so under its name ("2nd time this week").
-- **Needs you**: proposals waiting for your approval, the security findings that matter (each
-  saying what story it is part of, with **Open the story**), updates waiting, and each device on
-  a network for the first time by name, with what the owl said of it. Buttons that change
-  something are blue with a tick; the ones that only open something end with an arrow.
+- **Needs you**: proposals waiting for your approval, a device whose ssh host key changed (the
+  key lanowl knew, the one it offers now, and **Accept the new key**), the security findings
+  that matter (each saying what story it is part of, with **Open the story**), updates waiting,
+  and each device on a network for the first time by name, with what the owl said of it.
+  Buttons that change something are blue with a tick; the ones that only open something end
+  with an arrow.
 - **Internet**: online, on the backup line, or down, through which link, the targets' answers,
   drops and blips in 24 hours, and seven days as a bar. Tap an event to see where it broke.
 - **Sites**: each site with its devices answering and its unnamed devices.

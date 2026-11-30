@@ -54,7 +54,7 @@ from . import containers as ct, kinds, netfacts as nf, probes
 from .checks import _exec
 from .gone import drop_rows, managed, say
 from .model import on_own_network, scan_deny, scan_state
-from .reboot import fmt_s, proc_uptime, routeros_field
+from .reboot import fmt_s, proc_uptime, routeros_field, routeros_uptime
 from .report import _html, blabel, label, plural
 
 log = logging.getLogger("lanowl.updates")
@@ -164,6 +164,41 @@ def parse_routeros(out: str) -> dict:
     return {"channel": field("channel"), "installed": field("installed-version"),
             "board": field("model") or field("board-name"),
             "fw": field("current-firmware"), "fw_new": field("upgrade-firmware")}
+
+
+_NB_KEY = re.compile(r"(?:(?<=\s)|^)([a-z][a-z0-9-]*)=")
+
+
+def parse_neighbors(out: str) -> list:
+    """`/ip neighbor print terse without-paging` -> [{key: value}] (a value may hold spaces:
+    `version=7.16.1 (stable)` runs to the next key). The FIRST of a key counts: a neighbour's own
+    text (its identity) cannot redefine the address or MAC printed before it."""
+    rows = []
+    for line in (out or "").splitlines():
+        keys = list(_NB_KEY.finditer(line))
+        row: dict = {}
+        for i, m in enumerate(keys):
+            row.setdefault(m.group(1), line[m.end():keys[i + 1].start() if i + 1 < len(keys) else len(line)].strip())
+        if row:
+            rows.append(row)
+    return rows
+
+
+def neighbour_version(rows, ip: str, mac: str, max_up_s: float) -> str:
+    """The RouterOS version a MikroTik announced to its router (MNDP), if the announcement was
+    made less than `max_up_s` after it booted — i.e. by the system that runs now. "" = not known."""
+    mac = (mac or "").lower()
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        if ip not in (str(r.get("address") or ""), str(r.get("address4") or "")) and \
+                not (mac and str(r.get("mac-address") or "").lower() == mac):
+            continue
+        up = routeros_uptime(f"uptime: {r.get('uptime') or ''}")
+        m = re.match(r"(\d+(?:\.\d+){1,2}(?:beta\d+|rc\d+)?)\b", str(r.get("version") or ""))
+        if m and up is not None and up <= max_up_s:
+            return m.group(1)
+    return ""
 
 
 OPENWRT = ("grep -E '^DISTRIB_DESCRIPTION' /etc/openwrt_release; echo \"MODEL=$(cat /tmp/sysinfo/model 2>/dev/null)\"; "
@@ -1811,11 +1846,49 @@ class Updates:
             if rc == 0:
                 f = {k: routeros_field(out, k) for k in ("installed-version", "latest-version",
                                                          "status", "channel")}
+                f["read"] = True                 # its status was read at least once
                 if until(f["status"]):
                     return f
+            elif rc == 255 and self._hostkey_changed(ip):
+                # no use asking again until the owner accepts the new key
+                return {**f, "timeout": True, "hostkey": True, "error": _last(err)}
             if time.time() - t0 > wait_s:
                 return {**f, "timeout": True, "error": _last(err)}
             await asyncio.sleep(ROS_POLL_S)
+
+    def _hostkey_changed(self, ip: str) -> bool:
+        hk = getattr(self.a, "hostkeys", None)
+        return hk is not None and hk.get(ip) is not None
+
+    async def _neighbour(self, ip: str, since: float) -> dict:
+        """{"version", "router"}: what the device announced to its network's router (MNDP) since it
+        booted after `since` — how an update is confirmed when lanowl cannot log in to the device.
+        {} when the router is not lanowl's to read, or has heard nothing new from it."""
+        from . import routeros
+        from .model import on_main_side, router_host
+        import ipaddress
+        dev = self.a.inv.get(ip)
+        mac = str((dev.attrs.get("mac") if dev is not None else "") or "")
+        main, rows, router = router_host(self.a.cfg), None, ""
+        if main and main != ip and on_main_side(self.a.cfg, ip):
+            r = await routeros.shared(self.a.cfg).read("ip/neighbor")
+            rows, router = (r.data.get("json") if r.ok and r.data else None), main
+        else:
+            try:
+                a = ipaddress.ip_address(ip)
+            except ValueError:
+                return {}
+            s = next((s for s in getattr(self.a.sites, "sites", None) or []
+                      if s.get("kind") == "routeros" and s.get("router") and s["router"] != ip
+                      and any(a in n for n in s.get("nets") or [])), None)
+            if s is not None:
+                # the router picks the row by the address it heard (str of a parsed address)
+                rc, out, _ = await self.a.access.ssh(
+                    s["router"], f"/ip neighbor print terse without-paging where address={a}",
+                    user_suffix="+ct", timeout_s=20)
+                rows, router = (parse_neighbors(out) if rc == 0 else None), s["router"]
+        v = neighbour_version(rows, ip, mac, time.time() - since + 5)
+        return {"version": v, "router": self._name(router)} if v else {}
 
     async def ros_upgrade_check(self, ip: str, name: str) -> dict:
         dev = self.a.inv.get(ip)
@@ -1897,6 +1970,12 @@ class Updates:
                 return r
             parts.append(r.pop("step"))
             last = r
+            if r.get("nologin"):
+                # RouterOS is in; its firmware needs lanowl's login, which waits for the owner
+                self.start("after an upgrade")
+                steps = parts + [last["result"].replace("rebooted — ", ""), r["nologin"],
+                                 "its firmware: not looked at — that needs lanowl's login"]
+                return {"ok": True, "ran": True, "result": "\n".join(_lines(steps))}
         rb = await self._routerboard(ip)
         if rb["fw"] and rb["fw_new"] and rb["fw"] != rb["fw_new"]:
             self.a.actions.step("flashing the firmware")
@@ -1931,8 +2010,14 @@ class Updates:
         # logs to memory, and the reboot that installs it by hand wipes it. Its last line now
         # marks where this download's lines begin.
         before = await self._ros_log(ip)
-        rc, _, _ = await self.a.access.ssh(ip, "/system package update download",
-                                           user_suffix="+ct", timeout_s=ROS_DOWNLOAD_S)
+        t_ask = time.time()
+        rc, _, err = await self.a.access.ssh(ip, "/system package update download",
+                                             user_suffix="+ct", timeout_s=ROS_DOWNLOAD_S)
+        if rc == 255 and self._hostkey_changed(ip):
+            # it changed since the check: nothing ran on it, and nothing is guessed about why
+            return {"ok": False, "ran": False,
+                    "error": "\n".join(_lines(["nothing was run on it", self.a.hostkeys.words(ip)]
+                                              + await self._version_words(ip, 0.0)))}
         # a command that came back with the status never moving did not start one — no use
         # waiting the full time for it
         asked = time.time()
@@ -1941,10 +2026,19 @@ class Updates:
             rc is not None and bool(ROS_IDLE.search(st or "")) and time.time() - asked > ROS_START_S))
         st = f.get("status", "")
         if f.get("timeout") or not re.search(r"downloaded|reboot", st, re.I):
+            if not f.get("read") or f.get("hostkey"):
+                # lanowl never read how it went: "nothing was installed" would be a guess
+                return {"ok": False, "ran": True,
+                        "error": "\n".join(_lines(
+                            ["the download was asked for, and its progress could not be read: "
+                             + (self.a.hostkeys.words(ip) if f.get("hostkey") else (f.get("error") or "no answer"))
+                             + " — whether it installed is not known"]
+                            + await self._version_words(ip, t_ask)))}
             return {"ok": False, "ran": False,
                     "error": f"the download did not {'start' if ROS_IDLE.search(st) else 'finish'} "
                              f"— nothing was installed ({st or f.get('error') or 'no answer'}); "
                              f"{_ros_log_says(before, await self._ros_log(ip))}"}
+        t_boot = time.time()
         r = await self.a.actions.reboot.run(ip, name, chk, via="routeros", back_s=ROS_BACK_S,
                                             hold_s=hold)
         if not r.get("ok"):
@@ -1952,12 +2046,33 @@ class Updates:
         self.a.actions.step("reading the version back")
         f = await self._ros_update(ip, 60, lambda st: True)
         now_v = f.get("installed-version", "")
+        if not now_v:
+            # its own answer is missing: what its router heard it announce since the reboot, and
+            # why lanowl could not ask the device — never a version made up ("?")
+            nb = await self._neighbour(ip, t_boot)
+            why = (self.a.hostkeys.words(ip) if f.get("hostkey") else
+                   f"lanowl could not read its version: {f.get('error') or 'no answer'}")
+            self.start("after an upgrade")
+            if nb and vkey(nb["version"]) == vkey(chk.get("latest", "")):
+                return {**r, "step": f"RouterOS {chk.get('before')} → {nb['version']} (as it announces "
+                                     f"itself to {nb['router']})", "nologin": why}
+            return {"ok": False, "ran": True,
+                    "error": "\n".join(_lines(
+                        [f"it rebooted; {why}",
+                         f"{nb['router']} hears it announce RouterOS {nb['version']} (expected "
+                         f"{chk.get('latest')})" if nb else
+                         "its router has not heard it announce a version since the reboot"]))}
         if vkey(now_v) != vkey(chk.get("latest", "")):
             self.start("after an upgrade")
             return {"ok": False, "ran": True,
-                    "error": f"it rebooted, but still runs RouterOS {now_v or '?'} "
+                    "error": f"it rebooted, but still runs RouterOS {now_v} "
                              f"(expected {chk.get('latest')})"}
         return {**r, "step": f"RouterOS {chk.get('before')} → {now_v}"}
+
+    async def _version_words(self, ip: str, since: float) -> list:
+        """[the line on what RouterOS the device announces to its router], or []."""
+        nb = await self._neighbour(ip, since)
+        return [f"it runs RouterOS {nb['version']} now, as it announces itself to {nb['router']}"] if nb else []
 
     # --- what others read ---------------------------------------------------------------
     def _esxi_view(self, ip: str, h: dict) -> dict:
@@ -2123,7 +2238,7 @@ def _sq(text: str) -> str:
 
 def _lines(steps: list) -> list:
     """What a run did, each fact as a line of its own, each starting with a capital."""
-    return [s[:1].upper() + s[1:] for s in steps]
+    return [s[:1].upper() + s[1:] for s in steps if s]
 
 
 def _by_container(fs: list) -> list:

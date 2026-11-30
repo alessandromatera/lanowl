@@ -134,6 +134,15 @@ lanowl accepts those as a fallback, never in preference to modern ones. Removing
 Settings forgets its host key and takes its `devices:` line, and its login unless another
 device still uses it.
 
+A key that changes is refused: lanowl stops logging in to that device and sends one message
+with the key it knew and the one the device offers now. It reads the new key with
+`ssh-keyscan`, which does not log in, so no password goes to a key you have not accepted. When
+the change comes with a RouterOS update lanowl is running, the update's result says it instead,
+with the version read from the router's neighbour table. You accept the new key on the
+dashboard, under Needs you. lanowl reads the keys again and writes them only if they are still
+the ones you saw. Who accepted it is kept and said on Telegram. A device whose old key works
+again leaves the list by itself.
+
 ## Checking
 
 `lanowl --check` lists where each secret comes from (the file, a variable, a `_FILE`), what is

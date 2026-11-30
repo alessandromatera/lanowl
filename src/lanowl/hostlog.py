@@ -284,6 +284,8 @@ class HostLogWatcher:
     on_event: Optional[Callable[..., None]] = None
     # seclog.py: every security event kept until the owner marks it handled
     seclog: Optional[object] = None
+    # told of each login's host key, as access.Access.on_hostkey is (hostkeys.py)
+    on_hostkey: Optional[Callable] = None
     # name -> {access_login, https, ...}: one HTTPS GET from outside (Exposure._name_check)
     access_check: Optional[Callable[[str], Awaitable[dict]]] = None
 
@@ -415,13 +417,25 @@ class HostLogWatcher:
             h.ok, h.last_error = False, "ssh timeout"
             log.warning("host-log: %s timed out", h.ip)
             return None
+        etext = err.decode(errors="replace")
+        hk = access.hostkey_change(etext) if p.returncode == 255 else None
+        if hk or p.returncode == 0:
+            self._heard(h.ip, hk)
         if p.returncode != 0:
             h.ok = False
-            h.last_error = (err.decode(errors="replace").strip().splitlines() or [""])[-1][:160]
+            h.last_error = (access.hostkey_words(hk) if hk else
+                            (etext.strip().splitlines() or [""])[-1][:160])
             log.warning("host-log: %s ssh rc=%s: %s", h.ip, p.returncode, h.last_error)
             return None
         h.ok, h.last_error = True, ""
         return out.decode(errors="replace")
+
+    def _heard(self, ip: str, hk: Optional[dict]):
+        if self.on_hostkey is not None:
+            try:
+                self.on_hostkey(ip, hk, "hostlog")
+            except Exception:
+                log.exception("host-log: on_hostkey failed for %s", ip)
 
     def _remote_cmd(self, h: _Host) -> str:
         """One shell line: the new journal lines, then the connection census.

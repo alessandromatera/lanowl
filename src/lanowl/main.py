@@ -70,6 +70,7 @@ from .sweep import (OLLAMA_KEY, CheckResult, _sweep_device, apply_offline_grace,
                     asleep_modes_at, offline_by_design, offline_mode_ips, run_sweep)
 from .tools import ToolExecutor
 from .hostlog import HostLogWatcher
+from .hostkeys import HostKeys
 from .login import Login
 from .settings import Settings
 from .wanwatch import WanWatcher
@@ -303,6 +304,11 @@ class Lanowl:
         # nothing is executed). See actions.py.
         # The owner's device logins (secrets.yaml), for reboots, updates and backups.
         self.access = Access(cfg, inv)
+        # ...and a device whose ssh host key changed: said once, its new key written only on the
+        # owner's Accept on the dashboard (hostkeys.py). Every login lanowl makes tells it.
+        self.hostkeys = HostKeys(self)
+        self.access.on_hostkey = self.hostkeys.heard
+        self.hostlog.on_hostkey = self.hostkeys.heard
         # The WAN watcher logs in to the backup router (and finds the update check's login)
         # with these too: a login may be named only in the inventory (`credentials:`), and an
         # Access built from the config alone would not find it.

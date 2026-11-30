@@ -73,9 +73,9 @@ device that sleeps by design wants `expect_offline`. One you switched off wants 
 ## ssh problems
 
 - **"others can read id_ed25519":** `chmod 600 config/id_ed25519`.
-- **A device's host key changed** (after a reinstall): delete its line from
-  `known_hosts_devices` in the state volume. One that makes a new key at every boot goes in
-  `access.hostkey_any`.
+- **A device's host key changed** (a firmware update, a reset, a reinstall): lanowl stops
+  logging in to it and tells you once. Compare the fingerprints under Needs you, then **Accept
+  the new key** there. One that makes a new key at every boot goes in `access.hostkey_any`.
 - **"needs a login with lanowl's ssh key":** the feature needs `key: true` on that login, and
   `config/id_ed25519.pub` in the device's `authorized_keys`.
 
