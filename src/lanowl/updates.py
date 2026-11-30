@@ -1518,7 +1518,7 @@ class Updates:
             f"{plural(len(new_ips), 'device')} with a known vulnerability that applies (CVSS ≥ {CVSS_PAGE:g})\n\n"
             + tg_items(fs[:12])
             + "\n\n<i>Each one checked against the machine's own build or NVD, then read by the model. "
-              "Every match, with why, is on the dashboard: Security → Deep scan results.</i>"),
+              "Every match, with why, is on the dashboard: Maintenance → Deep scan.</i>"),
             event={"category": "maintenance"})
 
     def unconfirmed(self, ip: str, v: dict) -> str:

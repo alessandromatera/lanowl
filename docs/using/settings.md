@@ -182,7 +182,7 @@ Anything else a device has in the file is kept as it is. **Remove from inventory
 it out, through the same sheet and confirm. What is its own goes with it: its login, when no
 other device uses it (one still in use stays, and the sheet says who uses it), its line in
 `secrets.yaml`'s `devices:` list, and its ssh host key. The sheet lists each, and Telegram gets
-one message for all of it. Its rows on Security go at the next restart, and an outage still
+one message for all of it. Its rows on Security and Maintenance go at the next restart, and an outage still
 open for it ends then without a "back online". Its history stays: the Timeline, past alerts,
 what the owl said about it.
 

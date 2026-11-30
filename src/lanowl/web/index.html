@@ -90,6 +90,9 @@ button{font:inherit;color:inherit;cursor:pointer}
 .badge{position:absolute;top:1px;left:calc(50% + 5px);min-width:19px;height:19px;border-radius:10px;background:var(--red);color:#fff;
   font-size:11.5px;font-weight:700;display:grid;place-items:center;padding:0 5px;border:2px solid var(--bg)}
 .badge[hidden]{display:none}
+/* six sections on a phone: a label never pushes its neighbours */
+.tab>span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:440px){.tab{font-size:10px;letter-spacing:0}.tab .tw{display:none}}
 .badge.blue{background:var(--blue)}
 
 /* ---- layout ---- */
@@ -452,6 +455,39 @@ details.acc>summary::-webkit-details-marker{display:none}
 details.acc>summary .ic{width:13px;height:13px;transition:transform .2s}
 details.acc[open]>summary .ic{transform:rotate(90deg)}
 details.acc>summary .fine{text-transform:none;letter-spacing:0;font-weight:500;margin-left:auto}
+/* a fold inside a list or a card: one line that says what it holds, opened in place */
+details.lf{border-top:1px solid var(--sep)}
+.list>details.lf:first-child{border-top:0}
+details.lf>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;min-height:50px;padding:10px 14px 10px 16px}
+details.lf>summary::-webkit-details-marker{display:none}
+details.lf>summary>.ic{width:13px;height:13px;stroke-width:2.6;color:var(--blue-t);transition:transform .2s;flex:none}
+details.lf[open]>summary>.ic{transform:rotate(90deg)}
+details.lf .ft{min-width:0;display:flex;flex-direction:column;gap:1px}
+details.lf .fa{color:var(--blue-t);font-weight:600;font-size:15px}
+details.lf .fb{font-size:13px;color:var(--ink2);overflow-wrap:anywhere}
+details.lf>.lfin{border-top:1px solid var(--sep)}
+/* Security's card: what is open, what the internet reaches, the owl's words, what you accepted */
+.xcard{padding:0;overflow:hidden}
+.xhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 16px 6px}
+.xhead h2{margin:0;font-size:18px;font-weight:700;letter-spacing:-.01em}
+.xhead .fine{margin-left:auto}
+.xlab{font-size:12px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;color:var(--ink2);margin:12px 16px 6px;display:flex;gap:6px}
+.xcard .nbox{border-top:1px solid var(--sep);border-bottom:1px solid var(--sep)}
+.inet{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 10px;margin:0 16px 14px;font-size:14px;align-items:baseline}
+.inet .sd{width:9px;height:9px;box-shadow:none;align-self:center}
+.inet b{font-weight:600}
+.owlline{display:flex;gap:10px;padding:12px 16px;background:var(--fill2);font-size:14.5px;border-top:1px solid var(--sep)}
+.owlline .ic{flex:none}
+.xfoot{padding:10px 16px;font-size:12.5px;color:var(--ink2);border-top:1px solid var(--sep)}
+.agrp{padding:9px 16px}
+.agrp+.agrp{border-top:1px solid var(--sep)}
+.agrp b{font-weight:600;font-size:14px}
+.agrp .c{color:var(--ink2);font-size:13px}
+.agrp .w{font-size:13px;color:var(--ink2);margin-top:2px;overflow-wrap:anywhere}
+/* Maintenance: its counts in one line */
+.mini{display:flex;flex-wrap:wrap;gap:6px 18px;margin:2px 4px 4px;font-size:14px;color:var(--ink2);align-items:center}
+.mini b{color:var(--ink);font-variant-numeric:tabular-nums}
+.mini .sbtn{margin-left:auto}
 @media (min-width:900px){
   .frow{grid-template-columns:minmax(180px,1.5fr) repeat(4,minmax(96px,1fr)) 64px minmax(90px,auto);grid-template-areas:none;gap:12px;padding:10px 16px}
   .frow .fcells{display:contents}
@@ -794,6 +830,7 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.38)}
 @keyframes sheetup{from{transform:translateY(40%);opacity:.4}to{transform:none;opacity:1}}
 @keyframes sheetpop{from{transform:scale(.97);opacity:.4}to{transform:none;opacity:1}}
 .sheet-in{padding:0 16px calc(24px + env(safe-area-inset-bottom))}
+#sx-manage{scroll-margin-top:150px}
 .shd{position:sticky;top:0;z-index:2;background:var(--bg);padding:8px 0 10px;margin:0 -16px;padding-left:16px;padding-right:16px;touch-action:none}
 .grab{width:38px;height:5px;border-radius:3px;background:var(--ink3);margin:0 auto 10px}
 .shd-row{display:flex;align-items:center;gap:12px}
@@ -1069,7 +1106,8 @@ html.modal{overflow:hidden}
   <button class="tab" role="tab" data-tab="devices" data-ic="grid"><span>Devices</span><b class="badge" id="b-devices" hidden></b></button>
   <button class="tab" role="tab" data-tab="log" data-ic="timeline"><span>Timeline</span></button>
   <button class="tab" role="tab" data-tab="sec" data-ic="shield"><span>Security</span><b class="badge" id="b-sec" hidden></b></button>
-  <button class="tab" role="tab" data-tab="ask" data-ic="chat"><span>Ask the owl</span><b class="badge blue" id="b-ask" hidden></b></button>
+  <button class="tab" role="tab" data-tab="maint" data-ic="wrench"><span>Maintenance</span><b class="badge blue" id="b-maint" hidden></b></button>
+  <button class="tab" role="tab" data-tab="ask" data-ic="chat"><span>Ask<span class="tw"> the owl</span></span><b class="badge blue" id="b-ask" hidden></b></button>
   <!-- lanowl's own vitals, under the sections (desktop only) -->
   <div class="sys" id="sys"></div>
 </nav>
@@ -1127,10 +1165,19 @@ html.modal{overflow:hidden}
 
   <section class="view" id="v-sec" role="tabpanel" aria-label="Security">
     <h1 class="ttl">Security</h1>
-    <p class="sub">What could let someone in, and whether every machine is patched and backed up. <span id="sec-when">Checked by itself every morning at <span id="sec-at">06:30</span>; only what matters goes to Telegram.</span></p>
+    <p class="sub">What could let someone in. <span id="sec-when">The owl reviews it by itself every morning after the update check; only what matters goes to Telegram.</span></p>
     <div class="chips sitechips" id="sec-sites" role="group" aria-label="Site"></div>
     <div id="sec-sitebar"></div>
     <div id="sec"></div>
+  </section>
+
+  <!-- Maintenance: updates, reboots, backups and the monthly scan, what needs you first -->
+  <section class="view" id="v-maint" role="tabpanel" aria-label="Maintenance">
+    <h1 class="ttl">Maintenance</h1>
+    <p class="sub">Updates, reboots, backups and the monthly scan. <span id="maint-when">Checked by itself every morning; an update or a reboot runs only when you approve it.</span></p>
+    <div class="chips sitechips" id="maint-sites" role="group" aria-label="Site"></div>
+    <div id="maint-sitebar"></div>
+    <div id="maint"></div>
   </section>
 
   <!-- Ask the owl: the conversation, and beside it the model's side — its switch, its
@@ -1292,6 +1339,7 @@ const P = {
   bolt: '<path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/>',
   plus: '<circle cx="12" cy="12" r="8.6"/><path d="M12 8v8M8 12h8"/>',
   shield: '<path d="M12 3.2 5 6v5.3c0 4.3 2.9 8 7 9.5 4.1-1.5 7-5.2 7-9.5V6z"/><path d="m9 12 2.2 2.2 3.9-4"/>',
+  wrench: '<path d="M14.7 6.3a4 4 0 0 0-5.2 5.2L4 17l3 3 5.5-5.5a4 4 0 0 0 5.2-5.2l-2.6 2.6-2.4-.6-.6-2.4z"/>',
   gear: '<circle cx="12" cy="12" r="3.1"/><path d="M19.3 13.4a7.4 7.4 0 0 0 0-2.8l2-1.5-2-3.5-2.3.9a7.4 7.4 0 0 0-2.4-1.4L14.2 2.7h-4l-.4 2.4a7.4 7.4 0 0 0-2.4 1.4l-2.3-.9-2 3.5 2 1.5a7.4 7.4 0 0 0 0 2.8l-2 1.5 2 3.5 2.3-.9a7.4 7.4 0 0 0 2.4 1.4l.4 2.4h4l.4-2.4a7.4 7.4 0 0 0 2.4-1.4l2.3.9 2-3.5z"/>',
   lock: '<rect x="5" y="10.5" width="14" height="10" rx="2.2"/><path d="M8.2 10.5V7.6a3.8 3.8 0 0 1 7.6 0v2.9"/>',
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m11 12.5 8.5-8.5M16.2 7.3l2.4 2.4M14 9.5l2 2"/>',
@@ -1381,7 +1429,7 @@ const devState = (x, sh) => x.paused ? "paused" : x.up ? "up" : x.held ? "held" 
 const isDown = x => !x.up && !x.asleep && !x.paused;
 
 // ---------------------------------------------------------------- ui state
-const TABS = ["home", "devices", "log", "sec", "ask"];
+const TABS = ["home", "devices", "log", "sec", "maint", "ask"];
 function load(k, dflt) { try { const v = localStorage.getItem("lanowl." + k); return v == null ? dflt : JSON.parse(v); } catch (e) { return dflt; } }
 function save(k, v) { try { localStorage.setItem("lanowl." + k, JSON.stringify(v)); } catch (e) {} }
 // A Settings form's unsaved edits, kept in this tab (not shared, gone with it) until saved or discarded:
@@ -1516,7 +1564,7 @@ function setTab(t, fromHash) {
   document.body.dataset.tab = t;
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.id === "v-" + t));
   document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === t)));
-  $("ptitle").textContent = {home: "Now", devices: "Devices", log: "Timeline", sec: "Security", ask: "Ask the owl", set: "Settings"}[t];
+  $("ptitle").textContent = {home: "Now", devices: "Devices", log: "Timeline", sec: "Security", maint: "Maintenance", ask: "Ask the owl", set: "Settings"}[t];
   if (!fromHash && location.hash.slice(1) !== (sub || t)) history.replaceState(null, "", "#" + (sub || t));
   window.scrollTo(0, t === "set" ? 0 : S.scroll[t] || 0);
   if (t === "set") renderSet();
@@ -1549,13 +1597,13 @@ function siteChips(d) {
 }
 function setSite(k) {
   S.site = k; save("site", k);
-  if (S.d) { renderSites(S.d); renderDevices(S.d); renderLog(S.d); renderSec(S.d); }
+  if (S.d) { renderSites(S.d); renderDevices(S.d); renderLog(S.d); renderSec(S.d); renderMaint(S.d); }
 }
 function renderSites(d) {
   const sc = siteChips(d);
-  put("dev-sites", sc); put("tl-sites", sc); put("sec-sites", sc);
+  put("dev-sites", sc); put("tl-sites", sc); put("sec-sites", sc); put("maint-sites", sc);
   const bar = S.site === "all" ? "" : `<div class="sitebar">${ic("search")}Showing ${esc(siteName(d, S.site))} only<button type="button" data-act="site" data-sk="all">Show all sites</button></div>`;
-  put("dev-sitebar", bar); put("tl-sitebar", bar); put("sec-sitebar", bar);
+  put("dev-sitebar", bar); put("tl-sitebar", bar); put("sec-sitebar", bar); put("maint-sitebar", bar);
   // Now: every site, the main one too — its devices up, the down ones named; tap = its Devices
   put("sitescard", (d.sites || []).length ? `<div class="sh">Sites</div><div class="list">` + d.sites.map(s => {
     const c = (s.down || []).length ? "red" : "green", unk = (s.dhcp || {}).unknown || 0;
@@ -1765,13 +1813,15 @@ const storyOf = x => x.sid ? (((S.d || {}).stories || {}).cfg || {})[x.sid] : nu
 const storyLine = po => po ? `<div class="m pof">${ic("link")}Part of the story of ${esc(po.name)}, which joined ${esc(hmd(po.ts, NOW))} · ${esc(po.why)}</div>` : "";
 function nitHtml(x) {
   const c = x.sev === "critical" ? "red" : x.sev === "high" ? "orange" : "yellow";
-  const kind = x.sid ? "Security" : x.from === "the owl's review" ? "Exposure" : x.from === "the update check" ? "Updates" : "Security";
+  const upd = String(x.from || "").startsWith("the update check");
+  const kind = x.sid ? "Security" : x.from === "the owl's review" ? "Exposure" : upd ? "Updates" : "Security";
   const po = storyOf(x);
   const cf = x.sid ? ((((S.d || {}).configwatch || {}).changes) || []).find(c => c.sid === x.sid) : null;
-  const foc = cf ? cf.tid : x.sid ? String(x.sid) : "";
+  // an update opens its device at Maintenance, its list open
+  const foc = cf ? cf.tid : x.sid ? String(x.sid) : upd && x.area === "maint" || /^(esxi|ros|rlk|secupd|upd|lists|ha|fw|reboot):/.test(x.key || "") ? "manage" : "";
   return `<div class="nit c-${c}"${x.ip ? ` data-ip="${esc(x.ip)}"${foc ? ` data-focus="${esc(foc)}"` : ""}` : ""}><div class="k">${kind}</div><div class="t">${esc(x.text)}</div><div class="m">${esc(x.from)}</div>
     ${storyLine(po)}${x.sub ? `<div class="rs clamp" data-act="more">${esc(x.sub)}</div>` : ""}
-    <div class="ibtns">${x.sid ? `<button class="sbtn chg" type="button" data-act="handle" data-sid="${esc(x.sid)}">${ic("check")}Handled</button>` : ""}${x.can ? `<button class="sbtn chg" type="button" data-act="dismiss" data-fk="${esc(x.key)}">${ic("check")}Accept</button>` : ""}${x.fx ? `<button class="sbtn" type="button" data-act="fix" data-fk="${esc(x.key)}">${ic("compose")}How to fix it</button>` : ""}${po ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(po.id)}">${ic("link")}Open the story</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc("Tell me more about this: " + x.text)}">Ask</button></div></div>`;
+    <div class="ibtns">${x.sid ? `<button class="sbtn chg" type="button" data-act="handle" data-sid="${esc(x.sid)}">${ic("check")}Handled</button>` : ""}${x.can ? `<button class="sbtn chg" type="button" data-act="dismiss" data-fk="${esc(x.also ? x.key + "|" + x.also : x.key)}">${ic("check")}Accept</button>` : ""}${x.fx ? `<button class="sbtn" type="button" data-act="fix" data-fk="${esc(x.fxKey || x.key)}">${ic("compose")}How to fix it</button>` : ""}${po ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(po.id)}">${ic("link")}Open the story</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc("Tell me more about this: " + x.text)}">Ask</button></div></div>`;
 }
 // A device whose ssh host key changed (hostkeys.py): the keys lanowl knew and the ones it offers
 // now, and the Accept — lanowl does not log in to it until then
@@ -1785,12 +1835,14 @@ function hkHtml(x) {
 }
 function renderInbox(d) {
   const ps = (d.actions || {}).pending || [], sec = secItems(d, true).filter(x => x.top && !x.dis), hk = d.hostkeys || [];
-  const hs = ((d.updates || {}).hosts || []).filter(h => !h.error), nUpd = hs.reduce((t, h) => t + (h.updates || 0), 0);
-  const upd = hs.filter(h => h.updates || h.reboot_since), mUpd = hs.filter(h => h.updates).length, reb = hs.filter(h => h.reboot_since).length;
+  // the machines Maintenance has something for, less those already an item of their own above
+  // (an update that is an item of its own is not said again here); each name opens its device at its update
+  const own = new Set(sec.map(x => x.ip).filter(Boolean));
+  const upd = ((d.updates || {}).hosts || []).filter(h => maintNeed(h) && !own.has(h.ip)), reb = upd.filter(h => h.reboot_since).length;
   const parts = ps.map(propHtml).concat(hk.map(hkHtml), sec.map(nitHtml));
-  if (upd.length) parts.push(`<div class="nit c-blue"><div class="k">Updates</div><div class="t">${esc([nUpd ? `${nUpd} update${nUpd > 1 ? "s" : ""} waiting on ${mUpd} machine${mUpd > 1 ? "s" : ""}` : "", reb ? `${reb} reboot${reb > 1 ? "s" : ""} pending` : ""].filter(Boolean).join(" · "))}</div>
-    <div class="m">${esc(upd.map(h => `${h.name}${h.updates ? " " + h.updates : ""}${h.reboot_since ? " (reboot)" : ""}`).join(" · "))}</div>
-    <div class="ibtns"><a class="sbtn" href="#sec">See them on Security${ic("chev")}</a></div></div>`);
+  if (upd.length) parts.push(`<div class="nit c-blue"><div class="k">Maintenance</div><div class="t">${esc(`Something to update on ${upd.length} machine${upd.length > 1 ? "s" : ""}` + (reb ? ` · ${reb} reboot${reb > 1 ? "s" : ""} pending` : ""))}</div>
+    <div class="m">${upd.map(h => `<button class="lnk" type="button" data-ip="${esc(h.ip)}" data-focus="manage" style="background:none;border:0;padding:0;font:inherit;margin-right:12px">${esc(h.name)} · ${esc(updWord(h)[1])}</button>`).join("")}</div>
+    <div class="ibtns"><a class="sbtn" href="#maint">See them in Maintenance${ic("chev")}</a></div></div>`);
   // each new device by name, with what the owl said of it and the way to its story; phones and
   // guests on one line together
   const {nrows, phoneish, named, phones} = newDevRows(d);
@@ -2910,7 +2962,7 @@ function askChat(q) {
 const PAL = {sel: 0, opts: []};
 function palOptions(q) {
   const d = S.d || {}, n = q.trim().toLowerCase(), has = v => String(v || "").toLowerCase().includes(n), out = [];
-  const views = [["home", "Now", "home"], ["devices", "Devices", "grid"], ["log", "Timeline", "timeline"], ["sec", "Security", "shield"],
+  const views = [["home", "Now", "home"], ["devices", "Devices", "grid"], ["log", "Timeline", "timeline"], ["sec", "Security", "shield"], ["maint", "Maintenance", "wrench"],
                  ["ask", "Ask the owl", "chat"], ["model", "The owl: memory, actions, shell", "owl"]];
   const cmds = [["check", "Run a full audit now", "refresh"], ["updcheck", "Check security now", "shield"], ["newchat", "New chat with the model", "compose"]];
   if (n) {
@@ -3164,13 +3216,19 @@ const backWhen = k => k.startsWith("port:") ? "until you undo it" : k.startsWith
   : k.startsWith("ctr:") ? "back if a newer version or another advisory shows up"
   : k.startsWith("exp:") || isLook(k) ? "until you undo it, or the problem is gone" : "back if something new shows up";
 const disWords = f => `Accepted ${clock(f.dismissed.ts)}${f.dismissed.note ? " · " + f.dismissed.note : ""} — ${backWhen(f.key)}`;
-function openDis(key) {
+// `keys`: one finding's key, or two joined by "|" — an update and the owl's review of the same
+// release, one item, accepted together
+function openDis(keys) {
+  const ks = String(keys).split("|"), key = ks[0];
   const f = [...(((S.d || {}).updates || {}).findings || []), ...(((S.d || {}).exposure || {}).findings || []),
              ...(((S.d || {}).drift || {}).findings || [])]
     .find(x => x.key === key), dlg = $("disdlg");
   if (!f) return;
-  S.disFor = key;
-  $("dis-what").innerHTML = `${esc(f.text || `${f.name || lookWho(f)}: ${f.title}`)}<br><span class="fine">You accept it as it is: it leaves the list and pages nothing — ${esc(backWhen(key))}. The weekly review treats it as known, with your reason.</span>`;
+  // the review's finding that goes with it, named: one Accept never takes something unseen (gone
+  // from the state meanwhile: only the update is accepted)
+  const g = ks.length > 1 ? (((S.d || {}).exposure || {}).findings || []).find(x => x.key === ks[1]) : null;
+  S.disFor = g ? [key, g.key] : [key];
+  $("dis-what").innerHTML = `${esc(f.text || `${f.name || lookWho(f)}: ${f.title}`)}${g ? `<br><span class="fine">With it, the owl's review's finding about the same release: “${esc(g.title)}”.</span>` : ""}<br><span class="fine">You accept it as it is: it leaves the list and pages nothing — ${esc(backWhen(key))}. The weekly review treats it as known, with your reason.</span>`;
   $("disq").value = ""; $("diserr").textContent = "";
   if (!dlg.open) { dlg.showModal(); document.documentElement.classList.add("modal"); }
   setTimeout(() => $("disq").focus(), 60);
@@ -3180,12 +3238,16 @@ $("disdlg").addEventListener("close", () => document.documentElement.classList.r
 $("disdlg").addEventListener("click", e => { if (e.target === $("disdlg")) closeDis(); });
 $("disf").addEventListener("submit", async e => {
   e.preventDefault();
-  const key = S.disFor;
-  if (key == null) return;
+  const ks = S.disFor;
+  if (ks == null) return;
   $("disb").disabled = true;
-  const r = await post(isLook(key) ? "/api/reviews" : "/api/updates", {dismiss: key, note: $("disq").value.trim()}).catch(() => ({ok: false, error: "lanowl is not answering."}));
+  let r = {ok: true};
+  for (const key of ks) {
+    r = await post(isLook(key) ? "/api/reviews" : "/api/updates", {dismiss: key, note: $("disq").value.trim()}).catch(() => ({ok: false, error: "lanowl is not answering."}));
+    if (!r.ok) break;
+  }
   $("disb").disabled = false;
-  if (r.ok) { closeDis(); toast(`Accepted — ${backWhen(key)}.`); refresh(); }
+  if (r.ok) { closeDis(); toast(`Accepted — ${backWhen(ks[0])}.`); refresh(); }
   else $("diserr").textContent = r.error || "Could not accept it.";
 });
 // The Accept of a device's new ssh host key (hostkeys.py): the fingerprints shown go with it, and
@@ -3252,30 +3314,6 @@ async function unhandle(id) {
 const fKind = x => x.kind || (String(x.source || "").startsWith("host log") ? "security" : "health");
 // where a device log's note went (devwatch.py): kept in the first week, or the digest's
 const fDoor = x => x.held ? "kept, not sent" : x.digest ? "for the digest" : "";
-function logsHtml(d, logs) {
-  // every log check of the last 48 hours, the same count as the Timeline's: the problems, then
-  // the latest fine ones — each opens to the lines it read
-  const bad = logs.filter(f => f.problem), fine = logs.filter(f => !f.problem);
-  const row = f => `<div class="row"${logIp(d, f) && (d.devices || []).some(v => v.ip === logIp(d, f)) ? ` data-ip="${esc(logIp(d, f))}" data-focus="chk:${esc(Number(f.ts).toFixed(3))}"` : ""}><span class="sd c-${f.problem ? (SEV[f.severity] === "red" ? "red" : "orange") : "gray"}"></span><span class="rt"><span class="rn wrap">${esc(noCall(f.summary))}</span>
-    <span class="rs wrap">${esc(hmd(f.ts, NOW))} · ${esc(f.source || "")} · ${esc(f.problem ? f.severity : "fine")}${fDoor(f) ? " · " + esc(fDoor(f)) : ""}</span>
-    ${(f.log || []).length ? `<details class="pkl" data-how="${esc("lgl:" + f.ts)}"${CH.how.has("lgl:" + f.ts) ? " open" : ""}><summary>The ${f.log.length} line${f.log.length > 1 ? "s" : ""} it read${ic("chev")}</summary><div class="wlog">${esc(f.log.join("\n"))}</div></details>` : ""}</span></div>`;
-  return `<div class="sh">Log checks <span class="r">48 h · ${logs.length} check${logs.length === 1 ? "" : "s"} · ${bad.length ? `${bad.length} a problem` : "none a problem"}</span></div><div class="list">` +
-    (logs.length ? [...bad, ...fine.slice(0, 3)].map(row).join("") : `<div class="empty">No log was read in 48 hours.</div>`) +
-    (fine.length > 3 ? `<button class="row" type="button" data-act="lbchecks"><span class="rt"><span class="rn" style="color:var(--blue-t)">${fine.length - 3} more, all fine: on the Timeline</span></span>${ic("chev", "chev")}</button>` : "") +
-    `</div>` + hostsHtml(d);
-}
-function hostsHtml(d) {
-  const hs = (d.host_logs || {}).hosts || [];
-  const tile = (v, l, c) => `<div class="tile"><div class="tv"${c ? ` style="color:var(--${c}-t)"` : ""}>${v}</div><div class="tl">${esc(l)}</div></div>`;
-  return hs.length ? hs.map(h => {
-    const nz = h.noise_24h;
-    return `<div class="card" style="margin-top:10px" data-ip="${esc(h.ip)}"><div class="mh"><span class="sd c-${h.ok ? "green" : "red"}"></span><b>${esc(h.name)}</b>
-      <span class="fine">${esc(h.ip)}${h.public ? " · public" : ""}</span><span class="fine" style="margin-left:auto">read ${esc(h.age_s != null ? dur(h.age_s) + " ago" : "never")}</span>${ic("chev", "chev")}</div>
-      ${h.ok ? "" : `<div class="running" style="color:var(--red-t);background:color-mix(in srgb,var(--red) 10%,transparent)">${esc(h.error)}</div>`}
-      <div class="stat3">${tile(h.established ?? "—", "connections")}${tile(h.peers ?? "—", "addresses")}${tile(h.failed_auths_window ?? 0, "failed logins", h.failed_auths_window ? "orange" : "")}</div>
-      ${nz ? `<div class="fine" style="margin-top:10px">Since ${esc(nz.since ? clock(nz.since) : "?")}: ${esc(nz.sources)} address${nz.sources === 1 ? "" : "es"} knocked on its ssh (scanners), ${nz.attempts ? `${Number(nz.attempts).toLocaleString()} password${nz.attempts === 1 ? "" : "s"} tried` : "none tried a password"} — counted, not read one by one.</div>` : ""}</div>`;
-  }).join("") : `<div class="list" style="margin-top:10px"><div class="empty">Host-log watching is off.</div></div>`;
-}
 // Both sandboxes, on Ask's model side beside the commands they ran (10-08: lanowl checking
 // itself is not the house's security; a failed check reaches Needs you). Proven at start,
 // daily with the security review, and when a sandbox restarted (shell.py).
@@ -3290,23 +3328,43 @@ const logIp = (d, f) => f.ip ? f.ip : f.source === "router log" ? (d.router_ip |
   : ((((d.host_logs || {}).hosts) || []).find(h => f.source === "host log " + h.name) || {}).ip || "";
 function secItems(d, all) {
   const U = d.updates || {}, X = d.exposure || {}, out = [], here = ip => all || !ip || inSite(d, ip);
+  // where each one is told: "sec" on Security (what could let someone in), "maint" on
+  // Maintenance only (an update waiting, a machine not read), "dev" on Devices (DHCP)
   for (const f of U.findings || []) if (here(f.ip))
     out.push({key: f.key, ip: f.ip, sev: f.page ? "high" : "info", top: !!f.page, text: f.text,
-              from: "the update check", sub: f.dismissed ? disWords(f) : f.hint ? "to update: " + f.hint : "", dis: !!f.dismissed, can: true});
+              from: "the update check", sub: f.dismissed ? disWords(f) : f.hint ? "to update: " + f.hint : "", dis: !!f.dismissed, can: true,
+              area: /^port:/.test(f.key) || (f.page && !/^reboot:/.test(f.key)) ? "sec" : "maint"});
   for (const f of X.findings || []) if (here(f.ip))
-    out.push({key: f.key, ip: f.ip, sev: f.severity, top: ["critical", "high"].includes(f.severity),
-              text: `${f.name}: ${f.title}`, from: "the owl's review", fx: true,
+    out.push({key: f.key, ip: f.ip, sev: f.severity, top: ["critical", "high"].includes(f.severity), check: f.check, title: f.title,
+              text: `${f.name}: ${f.title}`, from: "the owl's review", fx: true, area: "sec",
               sub: f.dismissed ? disWords(f) : `${f.evidence}${f.fix ? " → " + f.fix : ""}`, dis: !!f.dismissed, can: true});
   // what the logs showed about access: until the owner marks it handled (seclog.py)
   for (const x of (d.seclog || {}).open || []) if (here(x.ip))
-    out.push({ip: x.ip, sev: x.sev === "critical" ? "critical" : "high", top: true, sid: x.id,
+    out.push({ip: x.ip, sev: x.sev === "critical" ? "critical" : "high", top: true, sid: x.id, area: "sec",
               text: x.title + (x.count > 1 ? ` (${x.count} times)` : ""),
               from: `${x.source}, ${clock(x.last || x.ts)}${x.by === "rule" ? "" : " · the owl"}`,
               sub: logSub(x)});
   for (const s of d.sites || []) if (s.dhcp && s.dhcp.unknown && (all || S.site === "all" || S.site === s.key))
-    out.push({sev: "info", top: false, go: s.key, from: "DHCP", sub: "Watch them, or mark them Known",
+    out.push({sev: "info", top: false, go: s.key, from: "DHCP", sub: "Watch them, or mark them Known", area: "dev",
               text: `${s.dhcp.unknown} device${s.dhcp.unknown > 1 ? "s" : ""} on ${s.name}'s network, neither watched nor marked known`});
-  return out.sort((a, b) => (RANK[a.sev] ?? 3) - (RANK[b.sev] ?? 3));
+  // one machine's missing security release, said by the update check AND by the owl's review, is
+  // one item, never told twice: the update's words, the review's
+  // fix, and one Accept for both. Only a review finding about the software itself (its check
+  // end_of_life or other, its own title about a release — never the machine's name), so a root
+  // login or an open door on the same machine stays an item of its own; the merged one is
+  // Security's, as the review's finding was.
+  const UPDK = /^(esxi|ros|rlk|secupd):/, ABOUT = /patch|update|behind|firmware|release|version|outdated/i;
+  for (const u of out) {
+    if (u.from !== "the update check" || u.dis || !UPDK.test(u.key || "")) continue;
+    const r = out.find(x => x.from === "the owl's review" && !x.dis && !x.merged && x.ip === u.ip
+                            && ["end_of_life", "other"].includes(x.check) && ABOUT.test(String(x.title || "")));
+    if (!r) continue;
+    r.merged = true;
+    Object.assign(u, {also: r.key, also_title: r.title, fx: true, fxKey: r.key, top: u.top || r.top, area: "sec", from: "the update check and the owl's review",
+      sev: (RANK[r.sev] ?? 3) < (RANK[u.sev] ?? 3) ? r.sev : u.sev,
+      sub: [u.sub, "The owl's review: " + r.text.replace(/^[^:]*:\s*/, "")].filter(Boolean).join(" · ")});
+  }
+  return out.filter(x => !x.merged).sort((a, b) => (RANK[a.sev] ?? 3) - (RANK[b.sev] ?? 3));
 }
 // A log event's text: what the line said, the model's read of it when a rule paged first, and
 // whether Telegram heard of it (a login through the tunnel pages once a day, the rest are here).
@@ -3346,95 +3404,150 @@ function updWord(x) {
   if (x.reboot_since) w = ["orange", w[1] + " · reboot pending"];
   return w;
 }
-function fleetHtml(d) {
-  const U = d.updates || {}, B = d.backups || {}, X = d.exposure || {}, sc = U.scan || {};
-  const hs = (U.hosts || []).filter(x => inSite(d, x.ip)), bks = B.enabled ? (B.machines || []) : [];
-  const have = new Set(hs.map(x => x.ip));
-  const rows = [...hs.map(x => ({x, ip: x.ip, name: x.name, bk: bks.find(m => m.ip === x.ip)})),
-    ...bks.filter(m => !(m.ip && have.has(m.ip)) && (S.site === "all" || (m.ip && inSite(d, m.ip)))).map(m => ({x: null, ip: m.ip, name: m.name, bk: m}))];
-  if (!rows.length) return `<div class="list"><div class="empty">No machine is checked here.</div></div>`;
-  const fc = (w, l) => `<span class="fc c-${w[0]}"><i></i><span class="l">${l} </span>${esc(w[1])}</span>`;
-  return `<div class="fleet"><div class="frow hd"><div>Machine</div><div class="fcells"><div>Updates</div><div>Backup</div><div>Findings</div><div>Deep scan</div><div>Up for</div></div><div></div></div>` + rows.map(r => {
-    const x = r.x, bk = r.bk, xf = (X.findings || []).filter(f => f.ip === r.ip);
-    const m = x ? machineState(d, x) : null, rb = r.ip ? rebootState(d, r.ip, x) : null;
-    const useRb = rb && (rb.busy || (!(m && m.btn) && rb.pend && rb.can));
-    const btn = useRb ? rb.btn : m ? m.btn : "", res = (m && m.res) || (rb && rb.res) || "";
-    const uw = x ? updWord(x) : ["gray", "not checked"];
-    const bw = !bk ? ["gray", "no backup set up"] : bk.busy ? ["blue", "backing up…"] : bk.ok === false ? ["red", "failed"]
-      : bk.last_ok ? [NOW - bk.last_ok > 62 * 86400 ? "orange" : "green", agoShort(bk.last_ok)] : ["gray", "never"];
-    const open = xf.filter(f => !f.dismissed), hi = open.filter(f => ["critical", "high"].includes(f.severity));
-    const rw = open.length ? [hi.length ? "red" : "orange", `${open.length} open`] : xf.length ? ["gray", `${xf.length} accepted`] : X.reviewed ? ["green", "clean"] : ["gray", "—"];
-    const v = (sc.found || {})[r.ip], cf = (U.findings || []).find(f => f.key === "cve:" + r.ip && f.dismissed);
-    const sw = v ? (v.confirmed ? (cf ? ["gray", "accepted"] : ["red", `${v.confirmed} apply`]) : (v.counts || {}).unclear ? ["gray", `none apply · ${v.counts.unclear} unclear`] : ["green", "none apply"]) : sc.ts ? ["green", "nothing ≥ 7"] : ["gray", "not run"];
-    const os = x && x.os ? String(x.os).split(" (")[0] : "";
-    return `<div class="frow"${r.ip ? ` data-ip="${esc(r.ip)}"` : ""}><div class="fm"><b>${esc(r.name)}</b><span>${esc([r.ip, os].filter(Boolean).join(" · "))}</span>${res}</div>
-      <div class="fcells">${fc(uw, "Updates")}${fc(bw, "Backup")}${fc(rw, "Findings")}${fc(sw, "Scan")}${x && x.uptime ? `<span class="fc fup"><span class="l">Up for </span>${esc(dur(x.uptime))}</span>` : `<span class="fc fup nil">—</span>`}</div>
-      <div class="fbtn">${btn}</div></div>`;
-  }).join("") + `</div>`;
+// Maintenance has something for this machine: an update, a release out, old package lists, a
+// container to update, a reboot pending (updWord's orange) — and it was read
+const maintNeed = x => !x.error && updWord(x)[0] === "orange";
+// One machine as a Maintenance row: what its update check says, its backup, how long it has been
+// up, and the button its state calls for (machineState, rebootState). A tap opens it at Manage.
+function maintRow(d, x, bk) {
+  const m = x ? machineState(d, x) : null, rb = x && x.ip ? rebootState(d, x.ip, x) : null;
+  const useRb = rb && (rb.busy || (!(m && m.btn) && rb.pend && rb.can));
+  const btn = useRb ? rb.btn : m ? m.btn : "", res = (m && m.res) || (rb && rb.res) || "";
+  const w = x ? updWord(x) : ["gray", "backup only"];
+  const bw = !bk ? "no backup set up" : bk.busy ? "backing up…" : bk.ok === false ? "backup failed" : bk.last_ok ? "backup " + agoShort(bk.last_ok) : "never backed up";
+  const bits = x ? (x.error ? [x.error] : m.bits) : [bk && bk.what ? cap(bk.what) : "backed up, its updates not checked"];
+  const sub = [...bits, bw, x && x.uptime ? "up for " + dur(x.uptime) : ""].filter(Boolean).join(" · ");
+  const ip = (x && x.ip) || (bk && bk.ip) || "";
+  return `<div class="row"${ip ? ` data-ip="${esc(ip)}" data-focus="manage"` : ""}><span class="sd c-${x && x.error ? "gray" : w[0]}"></span><span class="rt"><span class="rn">${esc((x || bk).name)}</span><span class="rs wrap">${esc(sub)}</span>${res}</span>${btn}${ip ? ic("chev", "chev") : ""}</div>`;
+}
+function renderMaint(d) {
+  const U = d.updates || {}, B = d.backups || {}, R = U.running || {}, sc = U.scan || {}, X = d.exposure || {};
+  const all = U.hosts || [], hs = all.filter(x => inSite(d, x.ip)), bks = B.enabled ? (B.machines || []) : [];
+  const bkOf = x => bks.find(m => m.ip === x.ip || m.key === x.ip);
+  // the badge: every site, what needs you (an update running or waiting for its Approve stays in)
+  const nb = all.filter(maintNeed).length;
+  $("b-maint").hidden = !nb; $("b-maint").textContent = nb || "";
+  if (U.enabled === false) $("maint-when").textContent = "The morning check is off until you switch it on: Settings → Updates.";
+  else put("maint-when", `Checked by itself every morning at ${esc(U.at || "06:30")}; an update or a reboot runs only when you approve it.`);
+  const busy = (x, m) => /spin|data-act="approve"/.test(m || "");
+  const need = hs.filter(x => maintNeed(x) || busy(x, machineState(d, x).btn));
+  const unread = hs.filter(x => x.error), seen = new Set([...need, ...unread].map(x => x.ip));
+  const fine = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] === "green");
+  const nocheck = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] !== "green");
+  const have = new Set(all.map(x => x.ip));
+  const bkOnly = bks.filter(m => !(m.ip && have.has(m.ip)) && (S.site === "all" || (m.ip && inSite(d, m.ip))));
+  const reb = hs.filter(x => x.reboot_since).length, conf = Object.entries(sc.found || {}).filter(([ip, v]) => inSite(d, ip) && v.confirmed).length;
+  const chk = R.check || X.running;
+  let h = `<div class="mini"><span><b>${need.length}</b> to update</span>${unread.length ? `<span><b>${unread.length}</b> not read</span>` : ""}<span><b>${reb}</b> reboot${reb === 1 ? "" : "s"} pending</span>${U.last ? `<span>checked ${esc(ago(U.last))}</span>` : ""}
+    <button class="sbtn" type="button" data-act="updcheck"${chk ? " disabled" : ""}>${chk ? `<span class="spin"></span>${R.check ? "Checking…" : "Reviewing…"}` : ic("refresh") + "Check now"}</button></div>`;
+  h += `<div class="sh">To update${need.length ? ` <span class="r">${need.length}</span>` : ""}</div><div class="list">` +
+    (need.length ? need.map(x => maintRow(d, x, bkOf(x))).join("") : `<div class="nzero">${ic("check")}${U.last ? "Nothing to update." : U.enabled === false ? "The morning check is off: Settings → Updates switches it on." : "The first check runs at " + esc(U.at || "06:30") + "."}</div>`) + `</div>`;
+  if (unread.length) h += `<div class="sh">Not read <span class="r">${unread.length}</span></div><div class="list">` + unread.map(x => maintRow(d, x, bkOf(x))).join("") + `</div>`;
+  if (fine.length || nocheck.length || bkOnly.length) {
+    const fold = (id, a, b, rows) => `<details class="lf" data-how="${id}"${CH.how.has(id) ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">${a}</span>${b ? `<span class="fb">${b}</span>` : ""}</span></summary><div class="lfin">${rows}</div></details>`;
+    h += `<div class="sh">Everything else</div><div class="list">` +
+      (fine.length ? fold("mt-fine", `${fine.length} up to date`, "", fine.map(x => maintRow(d, x, bkOf(x))).join("")) : "") +
+      (nocheck.length + bkOnly.length ? fold("mt-nock", `${nocheck.length + bkOnly.length} not checked`, "no update feed for them, or backed up only", nocheck.map(x => maintRow(d, x, bkOf(x))).join("") + bkOnly.map(m => maintRow(d, null, m)).join("")) : "") + `</div>`;
+  }
+  h += backupsHtml(d);
+  // the monthly scan: when it ran, what applies, every match one by one behind its fold
+  const found = Object.entries(sc.found || {}).filter(([ip]) => inSite(d, ip)), K = sc.check || {};
+  h += `<div class="sh">Deep scan <span class="r">monthly, on day ${esc(sc.day || 1)}</span></div><div class="card">
+    <div style="font-weight:600">${sc.ts ? `${esc(clock(sc.ts))} · ${esc(sc.devices || 0)} devices · ${conf ? `${conf} with a CVE of 7 or more that applies` : "nothing of 7 or more applies"}` : "Not run yet"}</div>
+    ${sc.error ? `<div class="fine" style="color:var(--red-t)">${esc(sc.error)}</div>` : ""}
+    ${found.filter(([, v]) => v.confirmed).map(([ip, v]) => `<div class="fine" style="margin-top:4px"><span class="lnk" data-ip="${esc(ip)}">${esc(v.name)}</span>: ${esc(v.words || "")}</div>`).join("")}
+    ${sc.ts && found.length ? `<details class="pkl" data-how="secscan"${CH.how.has("secscan") ? " open" : ""} style="margin-top:6px"><summary>Every machine's matches${ic("chev")}</summary>${found.map(([ip, v]) => `<div style="margin-top:12px"><div class="fine"><b style="color:var(--ink)">${esc(v.name)}</b> ${esc(ip)} — ${esc(v.words || v.count + " ≥ CVSS 7")}</div>${cveRows(v, 6)}</div>`).join("")}<div class="fine" style="margin-top:12px">${cveHow(K)}</div>
+      <div class="ibtns"><button class="sbtn" type="button" data-act="cvecheck"${K.running ? " disabled" : ""}>${K.running ? '<span class="spin"></span>Checking…' : ic("refresh") + "Check the matches again"}</button></div></details>` : ""}
+    <div class="ibtns"><button class="sbtn" type="button" data-act="updscan"${R.scan ? " disabled" : ""}>${R.scan ? '<span class="spin"></span>Scanning…' : ic("search") + "Deep scan now"}</button></div>
+    <details class="how" data-how="sechow"${CH.how.has("sechow") ? " open" : ""}><summary>What Check now and Deep scan do${ic("chev")}</summary><div class="howbody"><b>Check now</b> reads every machine again (waiting updates, pending reboots, versions, telnet or ftp left open, how each can be logged into, its firewall), looks at a server you keep on the internet from here${(d.model_switch || {}).on === false ? "" : ", and the owl reviews it all"}: a few minutes, and nothing is changed. By itself every morning at ${esc(U.at || "06:30")}.<br><br><b>Deep scan</b>: nmap asks the devices on every site, a remote one through its tunnel, which software answers on their ports and looks up known vulnerabilities (CVSS 7+). 10 to 30 minutes; it probes the devices, so each one's settings say whether it is scanned (chosen at setup); one never chosen follows its group, and ${esc((sc.deny || ["security", "iot"]).join(", "))} are left out (Settings → Updates). By itself on day ${esc(sc.day || 1)} of each month.</div></details></div>`;
+  put("maint", h);
 }
 // What the internet reaches, per site (exposure.py): the network's public address, the server
-// on the internet, each remote site's — one short line each, for the sites the filter shows
+// on the internet, each remote site's — one line each, for the sites the filter shows
 function outsideHtml(d) {
   const O = ((d.exposure || {}).outside) || {}, sname = k => ((d.sites || []).find(s => s.key === k) || {}).name || k;
-  const words = x => x.error ? "not looked at: " + x.error
-    : x.behind === "provider" ? `${x.public_address}, the provider's shared address: nothing can connect in`
-    : x.behind === "box" ? `${x.public_address} is a modem or the provider's router in front of it: not scanned`
-    : x.note ? String(x.note).replace(/^UNKNOWN: /, "")
-    : (x.open || []).length ? `open: ${x.open.map(p => p.port ? `${p.port}${p.service ? " " + p.service : ""}` : p).join(", ")}`
-    : `nothing open of ${x.ports_tried || "its"} ports`;
+  const words = x => x.error ? ["gray", "not looked at: " + x.error]
+    : x.behind === "provider" ? ["green", "nothing can connect in: the address is the provider's, shared"]
+    : x.behind === "box" ? ["gray", "not scanned: a modem or the provider's router is in front"]
+    : x.note ? ["gray", String(x.note).replace(/^UNKNOWN: /, "")]
+    : (x.open || []).length ? ["orange", `open: ${x.open.map(p => p.port ? `${p.port}${p.service ? " " + p.service : ""}` : p).join(", ")}`]
+    : ["green", `nothing open of ${x.ports_tried || "its"} ports`];
   const rows = [];
   if (O.home && (S.site === "all" || S.site === "home")) rows.push([sname("home"), O.home]);
   if (O.vps && O.vps.ip && inSite(d, O.vps.ip))
     rows.push([((d.devices || []).find(x => x.ip === O.vps.ip) || {}).name || "Your server", O.vps]);
   for (const x of O.sites || []) if (inSite(d, x.ip)) rows.push([x.site, x]);
-  return rows.length ? `<div class="fine" style="margin-top:6px"><b>Seen from the internet</b>${rows.map(([n, x]) => `<br>${esc(n)}: ${esc(words(x))}`).join("")}</div>` : "";
+  return rows.length ? `<div class="xlab">From the internet</div><div class="inet">${rows.map(([n, x]) => { const w = words(x); return `<span class="sd c-${w[0]}"></span><span><b>${esc(n)}</b> · ${esc(w[1])}</span>`; }).join("")}</div>` : "";
 }
+// What you accepted, said once and folded, never a long paragraph inside the review:
+// grouped by the review's own kind of check, one line per wording with the machines it names
+const CHECKW = {ssh_password_login: "Accept ssh passwords", ssh_root_login: "Allow root ssh login", account: "Logins and accounts",
+  cloud_link: "Reachable through a cloud service", no_firewall: "No firewall, or its rules off", internet_exposed: "Reachable from the internet",
+  lan_crossing: "Networks that reach the LAN", management_exposed: "Management open on every interface", mqtt_anonymous: "MQTT without a login",
+  end_of_life: "Software past its support", upnp: "UPnP on", weak_crypto: "Old ciphers", other: "Other"};
+function acceptedHtml(d) {
+  const X = d.exposure || {}, U = d.updates || {};
+  const xs = (X.findings || []).filter(f => f.dismissed && inSite(d, f.ip));
+  const us = (U.findings || []).filter(f => f.dismissed && /^(port|cve):/.test(f.key) && inSite(d, f.ip));
+  const n = xs.length + us.length;
+  if (!n) return "";
+  // "Cam Lake uses a default password" → "Uses a default password": the name is said beside it
+  const bare = f => { const t = String(f.title || ""), nm = String(f.name || ""), i = nm ? t.toLowerCase().indexOf(nm.toLowerCase()) : -1;
+    return cap((i >= 0 ? t.slice(0, i) + t.slice(i + nm.length) : t).replace(/^[\s:,—-]+/, "").trim() || t); };
+  const groups = new Map();
+  for (const f of xs) { const k = CHECKW[f.check] ? f.check : "other"; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(f); }
+  const who = f => `<span class="lnk" data-ip="${esc(f.ip)}">${esc(f.name || f.ip)}</span>`;
+  const body = [...groups.entries()].sort((a, b) => (a[0] === "other") - (b[0] === "other") || b[1].length - a[1].length).map(([k, fs]) => {
+    const sub = new Map();
+    for (const f of fs) { const t = bare(f); if (!sub.has(t)) sub.set(t, []); sub.get(t).push(f); }
+    return `<div class="agrp"><b>${esc(CHECKW[k])}</b> <span class="c">· ${fs.length}</span>` +
+      [...sub.entries()].map(([t, ff]) => `<div class="w">${esc(t)}: ${ff.map(who).join(", ")}</div>`).join("") + `</div>`;
+  }).join("") + (us.length ? `<div class="agrp"><b>From the update check</b> <span class="c">· ${us.length}</span>${us.map(f => `<div class="w">${esc(f.text)}</div>`).join("")}</div>` : "");
+  const m = new Set([...xs, ...us].map(f => f.ip)).size;
+  return `<details class="lf" data-how="secaccepted"${CH.how.has("secaccepted") ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">Accepted by you · ${n}</span><span class="fb">on ${m} machine${m > 1 ? "s" : ""} · not said again; each one's Undo is on its device</span></span></summary><div class="lfin">${body}</div></details>`;
+}
+// Each machine whose auth log lanowl reads (hostlog.py), one row: its connections, its failed
+// logins, the scanners knocking on its ssh
+function hostRows(d) {
+  return ((d.host_logs || {}).hosts || []).filter(h => inSite(d, h.ip)).map(h => {
+    const nz = h.noise_24h;
+    const sub = h.ok ? [`${h.established ?? "—"} connections`, `${h.peers ?? "—"} addresses`, `${h.failed_auths_window || 0} failed logins`,
+      nz ? `${nz.sources} scanner address${nz.sources === 1 ? "" : "es"} since ${nz.since ? clock(nz.since) : "?"}, ${nz.attempts ? Number(nz.attempts).toLocaleString() + " passwords tried" : "none tried a password"}` : "",
+      "read " + (h.age_s != null ? dur(h.age_s) + " ago" : "never")].filter(Boolean).join(" · ") : h.error;
+    return `<div class="row" data-ip="${esc(h.ip)}"><span class="sd c-${h.ok ? (h.failed_auths_window ? "orange" : "green") : "red"}"></span><span class="rt"><span class="rn">${esc(h.name)} · who logs in${h.public ? " · public" : ""}</span><span class="rs wrap">${esc(sub)}</span></span>${ic("chev", "chev")}</div>`;
+  }).join("");
+}
+// Security: only what could let someone in. One card — what is open (the same rows as Needs
+// you), what the internet reaches, the owl's words, what you accepted — then what changed, the logs.
+// Updates, backups and the scan are Maintenance's.
 function renderSec(d) {
-  const U = d.updates || {}, X = d.exposure || {}, b = $("b-sec");
-  const top = secItems(d, true).filter(x => x.top && !x.dis).length;      // the badge: every site
+  const U = d.updates || {}, X = d.exposure || {}, b = $("b-sec"), R = U.running || {};
+  const top = secItems(d, true).filter(x => x.top && !x.dis && x.area === "sec").length;      // the badge: every site
   b.hidden = !top; b.textContent = top || "";
-  const items = secItems(d), R = U.running || {}, hs = (U.hosts || []).filter(x => inSite(d, x.ip)), sc = U.scan || {};
   const noModel = (d.model_switch || {}).on === false;
-  if (U.enabled === false) $("sec-when").textContent = "The morning check is off until you switch it on: Settings → Updates.";
-  else $("sec-when").innerHTML = `Checked by itself every morning at <span id="sec-at">${esc(U.at || "06:30")}</span>; only what matters goes to Telegram.`;
-  const found = Object.entries(sc.found || {}).filter(([ip]) => inSite(d, ip));
-  const matters = items.filter(x => x.top && !x.dis), later = items.filter(x => !x.top && !x.dis), dism = items.filter(x => x.dis);
-  const hand = handledRows(d);
-  const reb = hs.filter(x => x.reboot_since).length, waiting = hs.reduce((t, x) => t + (x.error ? 0 : x.updates || 0), 0);
-  const busy = R.check || X.running, unread = (X.machines || []).filter(m => !m.ok), conf = found.filter(([, v]) => v.confirmed).length;
-  const kpi = (v, l, c) => `<div class="kpi${v && c ? " c-" + c : ""}"><b>${v}</b><span>${esc(l)}</span></div>`;
-  // what you accepted is said once, apart: the review must not call it "most pressing" every day
-  const accepted = (X.findings || []).filter(x => x.dismissed && inSite(d, x.ip));
-  const review = `<div class="sh">The owl's review</div><div class="secgrid"><div class="card"><div class="mh">${ic("owl")}<b>How exposed the network is</b><span class="fine" style="margin-left:auto">${X.reviewed ? esc(ago(X.reviewed)) : "not yet"}</span></div>
-    ${X.summary ? `<p class="mtext">${linkify(d, X.summary)}</p>` : noModel ? `<p class="mtext muted">No model is set, so there is no review: the checks below run without it. <a class="lnk" href="#set/s/model">Settings → The model</a>.</p>` : U.enabled === false ? `<p class="mtext muted">No review yet: it follows the morning update check, which is off (Settings → Updates).</p>` : `<p class="mtext muted">No review yet: it runs every morning after the update check.</p>`}
-    <div class="fine" style="margin-top:8px">${U.last ? "Checked " + esc(ago(U.last)) : "Not checked yet"}${unread.length ? " · not read: " + esc(unread.map(m => m.name).join(", ")) : ""}${sc.ts ? " · deep scan " + esc(clock(sc.ts)) : ""}${X.enabled ? (X.paging ? " · a new critical finding pages you, once" : ` · its first two weeks are a trial: what it finds stays here, and from ${esc(X.page_from)} a new critical finding goes to Telegram, once`) : ""}</div>
-    ${outsideHtml(d)}
-    ${(X.cut || []).length ? `<div class="fine" style="margin-top:6px">Some facts were cut to fit the model: ${esc(X.cut.slice(0, 3).map(c => `${c.machine} (${c.lines} line${c.lines === 1 ? "" : "s"})`).join(", "))}${X.cut.length > 3 ? ` and ${X.cut.length - 3} more` : ""}.</div>` : ""}
-    ${accepted.length ? `<div class="fine" style="margin-top:6px">Accepted by you, not repeated: ${esc(accepted.map(x => `${x.name}: ${x.title}`).join(" · "))}</div>` : ""}
-    <div class="ibtns"><button class="sbtn" type="button" data-act="updcheck"${busy ? " disabled" : ""}>${busy ? `<span class="spin"></span>${R.check ? "Checking…" : "Reviewing…"}` : ic("refresh") + "Check now"}</button>
-      <button class="sbtn" type="button" data-act="updscan"${R.scan ? " disabled" : ""}>${R.scan ? '<span class="spin"></span>Scanning…' : ic("search") + "Deep scan"}</button></div>
-    <details class="how" data-how="sechow"${CH.how.has("sechow") ? " open" : ""}><summary>What the two buttons do${ic("chev")}</summary><div class="howbody"><b>Check now</b> reads every machine again (waiting updates, pending reboots, versions, telnet or ftp left open, how each can be logged into, its firewall), looks at a server you keep on the internet from here${noModel ? "" : ", and the owl reviews it all"}: a few minutes, and nothing is changed. By itself every morning at ${esc(U.at || "06:30")}.<br><br><b>Deep scan</b>: nmap asks the devices on every site, a remote one through its tunnel, which software answers on their ports and looks up known vulnerabilities (CVSS 7+). 10 to 30 minutes; it probes the devices, so each one's settings say whether it is scanned (chosen at setup); one never chosen follows its group, and ${esc((sc.deny || ["security", "iot"]).join(", "))} are left out (Settings → Updates). By itself on day ${esc(sc.day || 1)} of each month.</div></details></div>
-    <div class="kpis">${kpi(matters.length, "to decide", "red")}${kpi(waiting, "updates waiting", "orange")}${kpi(reb, "reboots pending", "orange")}${kpi(conf, "with a CVE ≥ 7 that applies", "orange")}</div></div>`;
-  // the order follows urgency (10-08): what to decide, the review, what changed (10-11: after the
-  // review), the logs, then the rest
-  let h = `<div class="sh">To decide${matters.length ? ` <span class="r">${matters.length}</span>` : ""}</div><div class="card nbox">` + (matters.length ? matters.map(nitHtml).join("")
-    : `<div class="nzero">${ic("check")}${U.last ? "Nothing to decide." : U.enabled === false ? "The morning check is off: Settings → Updates switches it on." : "The first check runs at " + esc(U.at || "06:30") + "."}</div>`) + `</div>`;
-  h += review;
+  $("sec-when").textContent = U.enabled === false ? "The morning check is off until you switch it on: Settings → Updates."
+    : `The owl reviews it by itself every morning at ${U.at || "06:30"}, after the update check; only what matters goes to Telegram.`;
+  const open = secItems(d).filter(x => !x.dis && x.area === "sec"), busy = R.check || X.running;
+  const unread = (X.machines || []).filter(m => !m.ok);
+  let h = `<div class="card xcard"><div class="xhead">${ic("owl")}<h2>How exposed the network is</h2><span class="fine">${X.reviewed ? "reviewed " + esc(ago(X.reviewed)) : "not reviewed yet"}</span>
+    <button class="sbtn" type="button" data-act="updcheck"${busy ? " disabled" : ""}>${busy ? `<span class="spin"></span>${R.check ? "Checking…" : "Reviewing…"}` : ic("refresh") + "Check now"}</button></div>
+    <div class="xlab">Open${open.length ? ` <span>${open.length}</span>` : ""}</div><div class="nbox">` +
+    (open.length ? open.map(nitHtml).join("") : `<div class="nzero">${ic("check")}${U.last || X.reviewed ? "Nothing open." : U.enabled === false ? "The morning check is off: Settings → Updates switches it on." : "The first check runs at " + esc(U.at || "06:30") + "."}</div>`) + `</div>`;
+  h += outsideHtml(d);
+  h += X.summary ? `<div class="owlline">${ic("owl")}<span>${linkify(d, X.summary)}</span></div>`
+    : `<div class="owlline">${ic("owl")}<span class="muted">${noModel ? `No model is set, so there is no review: the checks run without it. <a class="lnk" href="#set/s/model">Settings → The model</a>.` : U.enabled === false ? "No review yet: it follows the morning update check, which is off (Settings → Updates)." : "No review yet: it runs every morning after the update check."}</span></div>`;
+  const foot = [U.last ? "Checked " + ago(U.last) : "", unread.length ? "not read: " + unread.map(m => m.name).join(", ") : "",
+    (X.cut || []).length ? `some facts were cut to fit the model: ${X.cut.slice(0, 3).map(c => c.machine).join(", ")}${X.cut.length > 3 ? ` and ${X.cut.length - 3} more` : ""}` : "",
+    X.enabled ? (X.paging ? "a new critical finding pages you, once" : `its first two weeks are a trial: from ${X.page_from} a new critical finding goes to Telegram, once`) : ""].filter(Boolean);
+  if (foot.length) h += `<div class="xfoot">${esc(foot.join(" · "))}</div>`;
+  h += acceptedHtml(d) + `</div>`;
   h += cfgHtml(d);
-  h += logsHtml(d, (d.findings || []).filter(f => inSite(d, logIp(d, f))));
-  if (later.length) h += `<div class="sh">Worth fixing, not urgent <span class="r">${later.length}</span></div><div class="list">` + later.map(itemRow).join("") + `</div>`;
-  h += `<div class="sh">Machines <span class="r">tap one to update, reboot or back it up</span></div>` + fleetHtml(d);
-  h += backupsHtml(d);
-  if (dism.length || hand.length) h += `<details class="acc" data-how="secacc"${CH.how.has("secacc") ? " open" : ""}><summary>${ic("chev")}Accepted and handled<span class="fine">${dism.length} accepted · ${hand.length} handled this week</span></summary><div class="list">${[...dism, ...hand].map(itemRow).join("")}</div></details>`;
-  if (sc.ts || sc.error) {
-    const K = sc.check || {};
-    h += `<details class="acc" data-how="secscan"${CH.how.has("secscan") ? " open" : ""}><summary>${ic("chev")}Deep scan results<span class="fine">${sc.ts ? esc(clock(sc.ts)) : ""}</span></summary><div class="card">` +
-    (sc.error ? `<div class="fine" style="color:var(--red-t)">${esc(sc.error)}</div>` : "") +
-    (sc.ts ? (found.length ? found.map(([ip, v]) => `<div style="margin-top:12px"><div class="fine"><b style="color:var(--ink)">${esc(v.name)}</b> ${esc(ip)} — ${esc(v.words || v.count + " ≥ CVSS 7")}</div>${cveRows(v, 6)}</div>`).join("")
-      : `<div class="fine">Nothing at CVSS 7 or above${S.site === "all" ? ` on ${esc(sc.devices)} devices` : " here"}.</div>`) : "") +
-    `<div class="fine" style="margin-top:12px">${cveHow(K)}</div>
-    <div class="ibtns"><button class="sbtn" type="button" data-act="cvecheck"${K.running ? " disabled" : ""}>${K.running ? '<span class="spin"></span>Checking…' : ic("refresh") + "Check again"}</button></div></div></details>`;
-  }
+  // the log checks are told on the Timeline, each with its lines: here, how many found something
+  const logs = (d.findings || []).filter(f => inSite(d, logIp(d, f))), bad = logs.filter(f => f.problem);
+  h += `<div class="sh">Logs <span class="r">48 hours</span></div><div class="list"><button class="row" type="button" data-act="lbchecks"><span class="sd c-${bad.length ? "orange" : "green"}"></span><span class="rt">
+    <span class="rn">${bad.length ? `${bad.length} log check${bad.length > 1 ? "s" : ""} found something` : logs.length ? "No log check found anything" : "No log was read"}</span><span class="rs">${logs.length} check${logs.length === 1 ? "" : "s"} · each one on the Timeline, with the lines it read</span></span>${ic("chev", "chev")}</button>${hostRows(d)}</div>`;
+  const hand = handledRows(d);
+  if (hand.length) h += `<details class="acc" data-how="sechand"${CH.how.has("sechand") ? " open" : ""}><summary>${ic("chev")}Handled this week<span class="fine">${hand.length}</span></summary><div class="list">${hand.map(itemRow).join("")}</div></details>`;
   put("sec", h);
 }
 
@@ -3702,9 +3815,9 @@ function secHtml(d, ip) {
   const bare = t => t.replace(/^.*?\(\d{1,3}(?:\.\d{1,3}){3}\):\s*/, "");
   let h = `<div class="sh">Security</div>`;
   if (xf.length) h += `<div class="list">` + xf.map(f => `<div class="row"><span class="sd c-${f.dismissed ? "gray" : SEV[f.severity] || "gray"}"></span>
-    <span class="rt"><span class="rn wrap" style="font-weight:${!f.dismissed && ["critical", "high"].includes(f.severity) ? 600 : 400}">${esc(cap(f.title))}</span><span class="rs wrap">${esc(f.dismissed ? disWords(f) : `the owl's review · ${f.evidence}${f.fix ? " → " + f.fix : ""}`)}</span></span></div>`).join("") + `</div>`;
+    <span class="rt"><span class="rn wrap" style="font-weight:${!f.dismissed && ["critical", "high"].includes(f.severity) ? 600 : 400}">${esc(cap(f.title))}</span><span class="rs wrap">${esc(f.dismissed ? disWords(f) : `the owl's review · ${f.evidence}${f.fix ? " → " + f.fix : ""}`)}</span></span>${f.dismissed ? `<button class="rowbtn ghost" type="button" data-act="undismiss" data-fk="${esc(f.key)}">Undo</button>` : ""}</div>`).join("") + `</div>`;
   if (fs.length) h += `<div class="list">` + fs.map(f => `<div class="row"><span class="sd c-${f.page ? "red" : "gray"}"></span>
-    <span class="rt"><span class="rn wrap" style="font-weight:${f.page ? 600 : 400}">${esc(cap(bare(f.text)))}</span>${f.dismissed ? `<span class="rs wrap">${esc(disWords(f))}</span>` : f.hint ? `<span class="rs wrap">to update: <code>${esc(f.hint)}</code></span>` : ""}</span></div>`).join("") + `</div>`;
+    <span class="rt"><span class="rn wrap" style="font-weight:${f.page ? 600 : 400}">${esc(cap(bare(f.text)))}</span>${f.dismissed ? `<span class="rs wrap">${esc(disWords(f))}</span>` : f.hint ? `<span class="rs wrap">to update: <code>${esc(f.hint)}</code></span>` : ""}</span>${f.dismissed ? `<button class="rowbtn ghost" type="button" data-act="undismiss" data-fk="${esc(f.key)}">Undo</button>` : ""}</div>`).join("") + `</div>`;
   const cf = (U.findings || []).find(f => f.key === "cve:" + ip && f.dismissed);
   if (v) {
     h += `<div class="card" style="margin-top:${fs.length ? 10 : 0}px"><div class="mh"><b>Vulnerability scan</b><span class="fine" style="margin-left:auto">${(U.scan || {}).ts ? esc(clock(U.scan.ts)) : ""}</span></div>
@@ -3796,7 +3909,7 @@ function detailsHtml() {
 
 // Backups (backups.py): each machine's last good backup on the homehub's disk,
 // what failed and why, and Back up now — for one machine or all of them.
-// Backups (backups.py): every machine's last good one is on its row under Machines;
+// Backups (backups.py): every machine's last good one is on its row in Maintenance;
 // here, what failed or is old, and Back up everything now.
 function backupsHtml(d) {
   const B = d.backups || {};
@@ -3815,7 +3928,10 @@ function backupsHtml(d) {
   // the machines it does not back up are named, so "all 13" and the table's "no backup set up" agree
   const inB = new Set(ms.map(x => x.ip).filter(Boolean));
   const none = ((d.updates || {}).hosts || []).filter(x => x.ip && !inB.has(x.ip) && inSite(d, x.ip));
-  h += `<div class="card"><div class="fine">${bad.length ? `${ms.length - bad.length} of the ${ms.length} machines it backs up were backed up in the last two months` : `All ${ms.length} machines it backs up were backed up in the last two months`}${none.length ? ` (no backup set up for ${esc(none.map(x => x.name).join(", "))})` : ""}, onto the store: <span class="mono">${esc(B.where || "")}</span>. Every month (the last ${esc(B.keep || 6)} kept) and before every Update — no backup, no update. ${B.encrypted ? "Encrypted." : "<b>Not encrypted</b>: they hold the network's passwords and keys, readable by anyone who can read the store."}</div>
+  h += `<div class="card"><div style="font-weight:600">${bad.length ? `${ms.length - bad.length} of the ${ms.length} machines it backs up were backed up in the last two months` : `All ${ms.length} machines it backs up were backed up in the last two months`}</div>
+    <div class="fine">Every month (the last ${esc(B.keep || 6)} kept) and before every Update — no backup, no update — onto <span class="mono">${esc(B.where || "")}</span></div>
+    ${B.encrypted ? "" : `<div class="fine" style="color:var(--orange-t);margin-top:4px">Not encrypted: they hold the network's passwords and keys, readable by anyone who can read the store.</div>`}
+    ${none.length ? `<details class="pkl" data-how="bknone"${CH.how.has("bknone") ? " open" : ""} style="margin-top:4px"><summary>${none.length} machine${none.length > 1 ? "s" : ""} with no backup set up${ic("chev")}</summary><div class="fine">${esc(none.map(x => x.name).join(", "))}</div></details>` : ""}
     <div class="ibtns"><button class="sbtn" type="button" data-act="bkall"${B.running ? " disabled" : ""}>${B.running ? '<span class="spin"></span>Backing up' + (B.current ? " " + esc(B.current) : "") + "…" : ic("refresh") + "Back up everything now"}</button></div></div>`;
   return h;
 }
@@ -3879,6 +3995,13 @@ function renderWan() {
 
 // ---------------------------------------------------------------- device sheet
 function openSheet(ip, focus) {
+  // opened at its update (an update item, a Maintenance row): Manage in view, the list open
+  if (focus === "manage") {
+    const x = (((S.d || {}).updates || {}).hosts || []).find(h => h.ip === ip);
+    CH.how.add("pk:" + ip);
+    if (x && x.ctr_waiting) CH.how.add("ct:" + ip);
+  }
+  S.keepAt = 0;
   S.sheet = ip; S.wan = null; S.hist = null; S.histAt = 0; S.histTries = 0; S.sheetProp = null; S.sheetFocus = focus || null;
   if (S.whatAll !== ip) S.whatAll = null;        // another device: its week folded again
   devSetLeave();
@@ -3991,7 +4114,7 @@ function renderSheet() {
   h += `<div id="sx-what"></div>` + whatHtml(d, ip, lbx);
   const siteRow = x && x.can_site ? `<div class="row"><span class="sd c-gray"></span><span class="rt"><span class="rn">Another network</span><span class="rs wrap">behind this router? Make it a site: its own chip, its devices, its DHCP list</span></span>
     <button class="rowbtn" type="button" data-act="mksite">Make it a site</button></div>` : "";
-  h += `<div id="sx-manage"></div>` + manageHtml(d, ip, monRow + siteRow) + `<div id="sx-sec"></div>` + secH;
+  h += `<div id="sx-manage" data-tid="manage"></div>` + manageHtml(d, ip, monRow + siteRow) + `<div id="sx-sec"></div>` + secH;
   if ((d.model_switch || {}).on !== false) h += `<button class="btn ghost" data-act="askdev">${ic("chat")}Ask the owl about it</button>`;
   h += `<div id="sx-details"></div>` + detailsHtml();
   const keepY = $("sheet").scrollTop;
@@ -3999,6 +4122,8 @@ function renderSheet() {
   $("sheet-in").__ip = ip;
   $("sheet").scrollTop = keepY;
   sheetFocusNow();
+  // opened at Manage: it stays in view while the chart and the week arrive above it
+  if (S.keepAt && Date.now() < S.keepAt) { const m = $("sx-manage"); if (m) m.scrollIntoView({behavior: "auto", block: "start"}); }
   // the row just opened at stays in view while what is above it grows (the chart arriving)
   if (LIT.id && Date.now() < LIT.until) { const el = document.querySelector(`#sheet [data-tid="${CSS.escape(LIT.id)}"]`); if (el) el.scrollIntoView({block: "center"}); }
   // Redraw only when the sheet was rebuilt or new history came in — not on every poll, which
@@ -4080,6 +4205,8 @@ function sheetFocusNow() {
   const el = document.querySelector(`#sheet [data-tid="${CSS.escape(f)}"]`);
   if (!el) { if (TL.d) S.sheetFocus = null; return; }
   S.sheetFocus = null;
+  // Manage: its title under the sheet's header, the Updates row and its list below it
+  if (f === "manage") { el.scrollIntoView({behavior: "auto", block: "start"}); S.keepAt = Date.now() + 3000; return; }
   el.scrollIntoView({behavior: "auto", block: "center"});
   lightUp(el, el.dataset.tid);
 }
@@ -4179,7 +4306,7 @@ function renderAll() {
   $("gdot").hidden = !((d.settings || {}).pending);
   renderHeader(d); tickAgo();
   renderSites(d); renderStatus(d); renderInbox(d); renderPaused(d); renderNet(d); renderModel(d); renderSys(d);
-  renderDevices(d); renderLog(d); renderSec(d); renderAsk(); renderAskPanel(); renderMore(d); renderMemory(d); renderShell(d); renderActs(d); renderScore(d);
+  renderDevices(d); renderLog(d); renderSec(d); renderMaint(d); renderAsk(); renderAskPanel(); renderMore(d); renderMemory(d); renderShell(d); renderActs(d); renderScore(d);
   if ($("fixdlg").open) renderFix();
   if (S.sheet) { renderSheet(); if (Date.now() - S.histAt > 60000 && S.histAt) loadHist(); }
   else if (S.sheetProp != null) renderSheet();
@@ -4259,7 +4386,7 @@ function cfgRow(c) {
   return `<div class="nit c-${hd ? "gray" : r[0]}" data-ip="${esc(c.ip)}" data-focus="${esc(c.tid || "")}"><div class="k">${esc(r[1])} · ${esc(c.name)} · ${esc(clock(c.ts))}${c.by === "rule" ? " · the rule" : ""}</div>
     <div class="t">${esc(c.what)}</div>${c.why ? `<div class="m">${esc(c.why)}</div>` : ""}
     ${(c.lines || []).length ? `<div class="rs clamp difl" data-act="more">${esc(c.lines.join("\n"))}</div>` : ""}
-    ${c.sid ? `<div class="fine" style="margin-top:6px">${hd ? `Handled ${esc(clock(hd.ts))}` : "To decide, above"}</div>` : ""}</div>`;
+    ${c.sid ? `<div class="fine" style="margin-top:6px">${hd ? `Handled ${esc(clock(hd.ts))}` : "To decide, under Open"}</div>` : ""}</div>`;
 }
 // the changes of one story (timeline.story_index: a route that names a new device, the peer for
 // its network) as one card, its worst first; the rest one by one, the worst first (10-08)
@@ -4282,18 +4409,38 @@ function cfgStory(x) {
   return `<div class="nit c-${open.length ? top[0] : "gray"}"><div class="k">The story of ${esc(g.po.name)}, which joined ${esc(hmd(g.po.ts, NOW))} · ${cs.length} change${cs.length > 1 ? "s" : ""}</div>
     ${cs.map(c => `<div class="t" style="font-weight:${c.risk === "critical" || c.risk === "high" ? 600 : 450}"><span class="tagx c-${(RISK[c.risk] || RISK.low)[0]}">${esc((RISK[c.risk] || RISK.low)[1])}</span> ${esc(c.name)}: ${esc(c.what)}</div>`).join("")}
     ${cs[0].why ? `<div class="m">${esc(cs[0].why)}</div>` : ""}
-    <div class="ibtns">${open.length ? `<span class="fine" style="align-self:center">${open.length} to decide, above</span>` : ""}<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(g.po.id)}">${ic("link")}Open the story</button></div></div>`;
+    <div class="ibtns">${open.length ? `<span class="fine" style="align-self:center">${open.length} to decide, under Open</span>` : ""}<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(g.po.id)}">${ic("link")}Open the story</button></div></div>`;
+}
+// One comparison's many changes (3 or more on a morning) as one card: the owl's summary above says
+// what they come to, each change one tap away, never a row for each of one morning's re-writes
+function cfgRun(cs) {
+  const top = RISK[[...cs].sort((a, b) => (RISKN[a.risk] ?? 2) - (RISKN[b.risk] ?? 2))[0].risk] || RISK.low;
+  const open = cs.filter(c => c.sid && !c.handled), names = [...new Set(cs.map(c => c.name))], id = "cfgrun:" + Math.round(cs[0].ts);
+  return `<div class="nit c-${open.length ? top[0] : "gray"}"><div class="k">${esc(clock(cs[0].ts))} · ${cs.length} changes on ${names.length} machine${names.length > 1 ? "s" : ""}</div>
+    <div class="t">${esc(names.join(", "))}</div><div class="m">${open.length ? `${open.length} to decide, under Open` : cs.every(c => !c.sid || c.handled) && cs.some(c => c.handled) ? "Handled by you" : "Nothing to decide"}</div>
+    <details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>Each change${ic("chev")}</summary><div class="nbox" style="margin-top:6px">${cs.map(cfgRow).join("")}</div></details></div>`;
 }
 function cfgHtml(d) {
   const C = d.configwatch || {};
   if (!C.enabled) return "";
-  const ch = (C.changes || []).filter(c => inSite(d, c.ip)), all = cfgGroups(d, ch), shown = S.cfgAll ? all : all.slice(0, 6);
+  // the last 48 hours, and anything older still to decide; the rest is one line
+  const chs = (C.changes || []).filter(c => inSite(d, c.ip));
+  const ch = S.cfgAll ? chs : chs.filter(c => NOW - c.ts < 172800 || (c.sid && !c.handled)), older = chs.length - ch.length;
+  const groups = cfgGroups(d, ch), runs = new Map(), shown = [];
+  for (const x of groups) {
+    if (x.g) { shown.push(x); continue; }
+    const k = Math.round(x.c.ts / 600);
+    if (!runs.has(k)) { runs.set(k, {run: [], w: x.w, ts: x.ts}); shown.push(runs.get(k)); }
+    runs.get(k).run.push(x.c);
+  }
+  const all = shown.map(x => x.run && x.run.length < 3 ? x.run.map(c => ({c})) : [x]).flat();
   const bad = (C.machines || []).filter(m => !m.ok);
   return `<div class="sh">What changed <span class="r">${C.running ? "comparing…" : C.last ? "compared " + esc(ago(C.last)) : "not compared yet"}</span></div><div class="card nbox">
     <div class="lkbox"><p class="lksum" style="margin:0">${C.summary && ch.length ? linkify(d, C.summary) : "Every morning after the update check, each router's and server's configuration is compared with the day before, and the owl says what each change does and how it changes who can get in."}</p>
     ${bad.length ? `<p class="fine" style="margin-top:6px">Not read this time: ${esc(bad.map(m => m.name + (m.error ? " — " + m.error : "")).join("; "))}</p>` : ""}${C.error ? `<p class="fine" style="margin-top:6px;color:var(--orange-t)">${esc(C.error)}</p>` : ""}</div>` +
-    (shown.length ? shown.map(x => x.g ? cfgStory(x) : cfgRow(x.c)).join("") : `<div class="nzero">${ic("check")}${C.last ? "Nothing changed in the last 30 days." : "The first comparison is the baseline: nothing to say yet."}</div>`) +
-    (all.length > shown.length ? `<button class="more" type="button" data-act="cfgall">${all.length - shown.length} more</button>` : "") +
+    (all.length ? all.map(x => x.g ? cfgStory(x) : x.run ? cfgRun(x.run) : cfgRow(x.c)).join("")
+      : `<div class="nzero">${ic("check")}${!C.last ? "The first comparison is the baseline: nothing to say yet." : older ? "Nothing changed in the last 48 hours." : "Nothing changed in the last 30 days."}</div>`) +
+    (older ? `<button class="more" type="button" data-act="cfgall">${older} older change${older > 1 ? "s" : ""}, in the last 30 days</button>` : "") +
     `<div class="lkfoot"><div class="ibtns"><button class="sbtn" type="button" data-act="lookrun" data-look="configwatch"${C.running ? " disabled" : ""}>${C.running ? `<span class="spin"></span>Comparing…` : ic("refresh") + "Compare now"}</button></div></div></div>`;
 }
 
@@ -5743,7 +5890,7 @@ async function devReview(remove) {
     }
     return r;
   }, {blocked: (p.problems || []).length > 0 || ((p.secrets || {}).problems || []).length > 0, label: remove ? "Remove it" : "Save",
-      ...(remove ? {note: "Its login (unless another device uses it) and its ssh host key go with it, its rows on Security at the restart. Its history stays. Telegram gets one line."} : {})});
+      ...(remove ? {note: "Its login (unless another device uses it) and its ssh host key go with it, its rows on Security and Maintenance at the restart. Its history stays. Telegram gets one line."} : {})});
   return V;
 }
 async function migrateSheet() {

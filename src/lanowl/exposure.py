@@ -422,7 +422,7 @@ Name each problem with ONE check from this list (the machine + the check is its 
 problem must get the same check every day): {checks}.
 
 Reply with ONLY this JSON object, no prose, no code fence:
-{{"summary": "<two sentences at most: how exposed the network is, the worst thing first>",
+{{"summary": "<two sentences at most: how exposed the network is, the worst thing first — only what the owner has NOT accepted; never one of the accepted>",
  "findings": [{{"ip": "<the machine's address, exactly as given>", "check": "<one of the checks>",
    "severity": "critical"|"high"|"warning"|"info",
    "title": "<one short line: the problem, for a phone>",

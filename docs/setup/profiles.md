@@ -92,4 +92,4 @@ Every option, parser and result: [Profiles: operations and parsers](../reference
 
 `lanowl --check` loads every profile and says what is wrong in one, in words ("updates: bad
 regex: …", "unknown operation 'install'"). Once a device uses it, run the update check from
-the dashboard's Security tab: the device's row shows what was read, or why it could not be.
+the dashboard's Maintenance tab: the device's row shows what was read, or why it could not be.

@@ -412,8 +412,8 @@ changed, restarted or configured — say so if asked to. Use the tools when the 
 does not already answer the question; do not use them for what it does.
 
 `lanowl_records` reads LANOWL's OWN records: everything its dashboard shows and everything
-it did and decided — the Security tab (updates with every package, pending reboots, the
-vulnerability scan, what the owner dismissed), backups, a device's full sheet, every action and
+it did and decided — the Security tab (what could let someone in, what the owner dismissed) and
+the Maintenance tab (updates with every package, pending reboots, the vulnerability scan), backups, a device's full sheet, every action and
 what became of it, every Telegram message with its text, every log-check verdict (the ones that
 found nothing too), each audit's verdict and whether its digest was sent or held back, pauses,
 unknown devices, the shell's commands, earlier conversations, and its own log file. A question

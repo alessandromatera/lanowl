@@ -11,8 +11,9 @@ events, messages and log checks, jumps to a tab, or sends what you typed to the 
 question.
 
 Each thing has one home, and the other tabs link to it: a security item to decide lives under
-Security → To decide (Now's Needs you is the same list, with the same buttons), a story on the
-Timeline. When a site is picked (Home, the office…), every tab it
+Security → Open (Now's Needs you is the same list, with the same buttons), an update under
+Maintenance, a story on the Timeline. One machine's missing release, said by the update check
+and by the owl's review, is one item: one **Accept** takes both. When a site is picked (Home, the office…), every tab it
 filters says so in a blue line, with **Show all sites**.
 
 It is closed until you log in: see [Logging in](#logging-in). The **gear** in the header opens
@@ -42,8 +43,9 @@ What needs you, first.
   dropped earlier in the week says so under its name ("2nd time this week").
 - **Needs you**: proposals waiting for your approval, a device whose ssh host key changed (the
   key lanowl knew, the one it offers now, and **Accept the new key**), the security findings
-  that matter (each saying what story it is part of, with **Open the story**), updates waiting,
-  and each device on a network for the first time by name, with what the owl said of it.
+  that matter (each saying what story it is part of, with **Open the story**), the machines
+  Maintenance has something for (each name opens its sheet at its update), and each device on a
+  network for the first time by name, with what the owl said of it.
   Buttons that change something are blue with a tick; the ones that only open something end
   with an arrow.
 - **Internet**: online, on the backup line, or down, through which link, the targets' answers,
@@ -73,7 +75,8 @@ when the sheet closes, no restart needed. **Known** only stops it counting as un
 
 Tap a device for its sheet (centered on a computer, rising from the bottom on a phone). Tap
 a warning, a log check or a configuration change anywhere, and its machine's sheet opens at that
-item, under **What happened**:
+item, under **What happened**; tap an update, and it opens at **Manage**, the list of what the
+update would install already open:
 
 - **Overview**: down since when, the share of answers in 24 hours and seven days, its
   outages, a latency chart with lost probes, seven days as a bar.
@@ -122,29 +125,45 @@ is folded to one line; **Show the lanes** opens it.
 
 ## Security
 
-What could let someone in, and whether every machine is patched and backed up.
+What could let someone in. One card, **How exposed the network is**:
 
-- **To decide**: what matters, first, each saying what story it is part of.
-- **The owl's review**: this morning's summary (what you accepted is said once, apart), what
-  each site looks like from the internet (**Seen from the internet**), **Check now** (updates,
-  then the review) and **Deep scan** (the monthly vulnerability scan, now).
-- **What changed**: configuration changes since yesterday, with the owl's reading of each, the
-  worst first; the changes of one story (a route that names a new device, the VPN peer for its
-  network) are one card. **Compare now** runs it.
-- **Log checks**: every one of the last 48 hours, the problems first, each opening to the lines
-  it read; and each public host's ssh scanners, counted.
-- **Worth fixing, not urgent**: the rest. **How to fix** shows the owl's written fix for you
-  to apply yourself; **Accept** takes it off the list until it changes (with a note, if you
-  like).
-- **Machines**: per machine, its updates, its last backup, the review's findings, the deep scan
-  and how long it has been up, with **Update** or **Reboot** where they apply.
-- **Backups**: where they go, when the next run is, and **Back up everything now**.
-- **Accepted and handled**: what you accepted, and the security events you marked handled
-  ("It was me" or "Fixed").
+- **Open**: every finding not accepted, the worst first, each saying where it came from (the
+  owl's review, the update check, a log) and what story it is part of. **How to fix** shows the
+  owl's written fix for you to apply yourself; **Accept** takes it off the list until it
+  changes (with a note, if you like).
+- **From the internet**: what each site looks like from outside, one line each.
+- **The owl's summary** of this morning's review, about what is not accepted.
+- **Accepted by you**, folded: grouped by kind ("Accept ssh passwords · 3"), one line per
+  wording with the machines it names. Each one's **Undo** is on its device's sheet.
+- **Check now** runs the update check, then the review.
+
+Under the card: **What changed** (the configurations' changes of the last 48 hours with the
+owl's reading of each; a morning's many changes are one card, the older ones one line away; a
+story's changes, such as a route that names a new device, are one card; **Compare now** runs
+it), **Logs** (how many log checks of the last 48 hours found something, each on the Timeline
+with the lines it read, and each host whose auth log lanowl reads: its connections, its failed
+logins, the ssh scanners counted), and **Handled this week** (the security events you marked
+handled, "It was me" or "Fixed").
 
 ![The Security tab](../img/sec-wide.png)
 
 More: [Updates, backups and the security review](security.md).
+
+## Maintenance
+
+Updates, reboots, backups and the monthly scan, what needs you first.
+
+- **To update**: each machine with something to install (updates, a newer RouterOS, ESXi or
+  firmware, a container, package lists too old to say) or a reboot pending, with **Update**,
+  **Approve** or **Reboot** where they apply. A tap opens its sheet at Manage.
+- **Not read**: a machine the check could not read, and why.
+- **Everything else**, folded: the machines up to date, and those not checked (no update feed
+  for them, or backed up only).
+- **Backups**: how many were backed up in the last two months, where they go, the machines with
+  no backup set up (folded), and **Back up everything now**.
+- **Deep scan**: when it last ran, what applies, every machine's matches behind a fold, and
+  **Deep scan now**.
+- **Check now** reads every machine again.
 
 ## Ask the owl
 

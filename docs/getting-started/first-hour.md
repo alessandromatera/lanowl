@@ -28,7 +28,7 @@ What happens after `docker compose up -d`, and what is worth tuning in the first
 With the update check on (`updates.enabled`), lanowl reads every managed machine's waiting
 updates at 06:30 (`updates.at`), then the owl reviews what each machine exposes
 (`exposure.enabled`). If lanowl starts after that time, the first check runs at once. Only
-what is new and matters reaches Telegram; everything is on the Security tab.
+what is new and matters reaches Telegram; everything is on the Security and Maintenance tabs.
 
 The weekly review arrives on Sundays at 10:00 (`weekly`).
 

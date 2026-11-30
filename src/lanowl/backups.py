@@ -760,7 +760,7 @@ class Backups:
                 f"💾 <b>{'Monthly' if kind == 'monthly' else 'Daily'} backup</b> — {len(bad)} of {len(results)} failed\n\n"
                 + "\n".join(f"• {blabel(self.name(m), m['ip'] if m['ip'] != 'shellies' else '')}: "
                             f"{_html(r.get('error') or '?')}" for m, r in bad)
-                + "\n\n<i>The rest are on the store. Security tab → Backups.</i>"), event={"category": "maintenance"})
+                + "\n\n<i>The rest are on the store. Maintenance → Backups.</i>"), event={"category": "maintenance"})
 
     async def _daily(self):
         with contextlib.suppress(Exception):
@@ -781,7 +781,7 @@ class Backups:
                 + "\n".join(f"• <b>{_html(self.name(m))}</b>: last good backup "
                             f"{time.strftime('%d/%m/%Y', time.localtime(self.rec['machines'][m['ip']]['last_ok']))}"
                             for m in new)
-                + "\n\n<i>Security tab → Backups → Back up now.</i>"), event={"category": "maintenance"})
+                + "\n\n<i>Maintenance → Backups → Back up everything now.</i>"), event={"category": "maintenance"})
 
     # --- what others read -------------------------------------------------------------------
     def next_run(self, now: Optional[float] = None) -> float:

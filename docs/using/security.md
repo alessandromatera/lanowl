@@ -3,7 +3,8 @@
 Every morning, lanowl checks what is waiting to be updated, the owl reviews what each machine
 exposes, and the configurations are compared with yesterday's. Once a month the machines are
 backed up and scanned for known vulnerabilities. Only what is new and matters reaches
-Telegram, once; everything is on the Security tab and in `/security`.
+Telegram, once; everything is on the dashboard (what could let someone in on the Security tab,
+updates, backups and the scan on the Maintenance tab) and in `/security`.
 
 Each part works on the devices whose `manage` list names it ([Devices](../setup/inventory.md)),
 with its switch on in `config.yaml`, on every site. The vulnerability scan needs no login: it
@@ -30,7 +31,7 @@ service newly open (telnet, ftp).
 **What pages, once:** a reboot pending for more than 3 days, a security update still not
 installed after 2 days, a security release or a serious vulnerability for something
 installed (a Reolink firmware whose notes name a security fix), a newly opened telnet or ftp.
-Everything else waits on the Security tab.
+Everything else waits on the Maintenance tab.
 
 Installing is an action you approve: **Update** on the machine's row, `/upgrade` on Telegram,
 or the owl's proposal. When an update leaves the machine asking for a reboot, the row says "a
@@ -156,7 +157,7 @@ release.
 
 "ESXi 8.0 Update 3b (build 24280767) → ESXi 8.0 Update 3d (build 24585383, 4 Mar 2025), 2 releases
 behind — 1 was a security release: 8.0 Update 3d (VMSA-2025-0004)". It pages once for each newest build,
-when a release you miss fixed a vulnerability; otherwise it waits on the Security tab. The machine's
+when a release you miss fixed a vulnerability; otherwise it waits on the Maintenance tab. The machine's
 sheet lists the releases since yours (each with its advisories and a link to its release notes)
 and **How to update it by hand**.
 
@@ -179,7 +180,7 @@ What it runs on the host only reads: `vmware -vl`, `esxcli system stats uptime g
 The morning check reads the device's model, hardware version and firmware from its own API
 (`GetDevInfo`), and compares the firmware with Reolink's download list for that exact hardware
 (reolink.com's download centre, a public list: lanowl asks for the list, and sends nothing of
-yours). A newer firmware is said on the Security tab: "firmware v3.1.0.200_24010101 →
+yours). A newer firmware is said on the Maintenance tab: "firmware v3.1.0.200_24010101 →
 v3.2.0.300_24060601 (6 Jun 2024)". It pages once, when the newer firmware's notes name a
 security fix (a CVE, a vulnerability, a security fix or issue: a feature such as "password
 recovery via security email" does not count). Several cameras of the same model on the same
@@ -239,7 +240,7 @@ site the same way: when your server is the hub of the sites' WireGuard tunnels, 
 address each tunnel comes from (`wg show`'s endpoints and allowed IPs: public keys only), and
 that address is scanned from the server only when the site's router holds it. Behind the
 provider's NAT, or behind a modem or the provider's router, it is said and not scanned: the
-address may be shared. The Security tab shows it under the review: **Seen from the internet**,
+address may be shared. The Security tab shows it in the review's card: **From the internet**,
 one line per site.
 
 On a MikroTik router it also reads, for you:
@@ -274,7 +275,8 @@ The owl reads it all and names each problem with one of a fixed set of checks (s
 passwords, a management service exposed, a firmware out of support, and so on), so the same
 problem keeps the same name every day. That is what lets you **Accept** it once, with a note.
 It is accepted until you undo it, or until the problem has been gone for three reviews. The
-review's summary leaves it out; the Security tab names what you accepted once, under the summary.
+review's summary leaves it out; the Security tab folds what you accepted into one line, grouped by
+kind, and each one's **Undo** is on its device's sheet.
 
 Pages start from `page_from` (watch what it finds for a couple of weeks first), and then
 only for a new critical finding, once.
@@ -355,7 +357,7 @@ actions, conversations, dismissals, pauses), its secrets, and the config it runs
 > store's path as private as `secrets.yaml`.
 
 One message when a monthly run had a failure, or when a machine has had no good backup for two
-months. **Back up everything now** on the Security tab, `/backups` on Telegram.
+months. **Back up everything now** on the Maintenance tab, `/backups` on Telegram.
 
 ### Setting it up from the dashboard
 
@@ -371,4 +373,4 @@ Backups start switched off, like every optional feature: until then a device's p
    one of your devices, or one lanowl reaches only by password, is said there, with what to
    do, and nothing is saved (the backups are written over lanowl's key).
 3. **Restart** (the banner offers it). Each machine with `backup` ticked on its page is then
-   backed up monthly, and **Back up everything now** is on the Security tab.
+   backed up monthly, and **Back up everything now** is on the Maintenance tab.

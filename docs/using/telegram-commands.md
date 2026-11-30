@@ -8,7 +8,7 @@ the table says.
 |---|---|
 | `/status` | The network right now: health, devices answering, the internet, what is open. Instant. |
 | `/audit` | A full audit by the owl, and its digest, now: the dashboard's **Audit now**. (`/check` works too.) |
-| `/security` | What is left to decide, from every check, by severity: the Security tab's To decide. |
+| `/security` | What is left to decide, from every check, by severity: what the dashboard's Security and Maintenance tabs list. |
 | `/updates` | What is waiting to be updated, pending reboots, known vulnerabilities, from the last morning check. |
 | `/backups` | Each machine's last backup on the store, and the next run. |
 | `/sites` | Every site: devices up, the ones down by name, unknown devices on its network. |
