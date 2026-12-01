@@ -104,7 +104,7 @@ device, and nothing that changes a device runs without your button.
 - Every morning, what is waiting: apt, RouterOS (and whether a version in between was a
   security release), Home Assistant with its add-ons and the firmware it knows, ESXi (its build
   against Broadcom's, the steps to update it by hand, and the VMs back afterwards), a Reolink
-  camera's or NVR's firmware (against Reolink's list for its hardware), OpenWrt, UniFi, your own kinds, and the Docker containers of a Linux machine (a new app
+  camera's or NVR's firmware (against Reolink's list for its hardware), your own kinds, and the Docker containers of a Linux machine (a new app
   version, a newer pinned tag, an advisory). lanowl tells you; with your approval it updates a
   container (pull, recreate, health check, rolled back by itself if it does not come back).
 - It pages only when it matters: a security update waiting 2 days, a reboot pending for 3.
@@ -164,18 +164,18 @@ it up:
 
 ![The first-run setup: the setup code and a password, the router, Find my devices, a camera's login tried, Telegram, and the files written](docs/img/setup.gif)
 
-1. **The setup code** the last command printed, then a password of yours. Only its hash is
-   kept.
-2. **Your router.** Its address is found for you, and a read-only user is enough: the page
+1. **Welcome.** The setup code the last command printed, then a password of yours (only its
+   hash is kept), and your time zone.
+2. **The router.** Its address is found for you, and a read-only user is enough: the page
    gives the two RouterOS lines that make one. **Try the router** logs in and counts its DHCP
    list.
-3. **Find my devices.** The router's DHCP list, its ARP table (the fixed addresses), one ping
-   to every address and a few ports on each: what each device is, and why lanowl thinks so.
-   Half a minute, and nothing is changed.
-4. **Logins.** Tick what to watch. Give a login to what lanowl may update, back up or reboot:
-   **Try** asks the device and quotes its answer.
-5. **Telegram.** A bot from @BotFather, its token, then `/start` from your phone. Optional.
-6. **Write.** What it will do, and every change to the three files, checked first. Then it
+3. **Your devices.** **Find my devices** reads the router's DHCP list, its ARP table (the
+   fixed addresses), one ping to every address and a few ports on each: what each device is,
+   and why lanowl thinks so. Half a minute, and nothing is changed. Tick what to watch, and
+   give a login to what lanowl may update, back up or reboot: **Try** asks the device and
+   quotes its answer.
+4. **Telegram.** A bot from @BotFather, its token, then `/start` from your phone. Optional.
+5. **Write.** What it will do, and every change to the three files, checked first. Then it
    restarts and watches.
 
 The owl stays off until you tell lanowl where Ollama runs (Settings → The model): nothing

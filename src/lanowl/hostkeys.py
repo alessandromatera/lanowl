@@ -26,6 +26,7 @@ import time
 from typing import Optional
 
 from . import access
+from .login import who_words
 from .report import _html, blabel
 
 log = logging.getLogger("lanowl.hostkeys")
@@ -37,14 +38,6 @@ RETELL_S = 12 * 3600      # one device's key changes told at most once in this l
                           # someone in the middle, showing a new key at every connection)
 # an update lanowl runs that says a changed key in its own result (updates.py, _ros_package)
 SAID_BY = ("routeros_upgrade",)
-
-
-def _who_words(who) -> str:
-    """'192.168.10.40, Chrome on Mac, login 3f2a1b' — which browser accepted it."""
-    if not isinstance(who, dict):
-        return ""
-    return ", ".join(x for x in (str(who.get("addr") or ""), str(who.get("agent") or ""),
-                                 f"login {who['browser']}" if who.get("browser") else "") if x)
 
 
 def _keys(ks) -> str:
@@ -241,7 +234,7 @@ class HostKeys:
         self.changed.pop(ip, None)
         self.told.pop(ip, None)          # a next change of this device is news again
         self._save()
-        src = _who_words(who)
+        src = who_words(who)
         log.warning("hostkeys: %s's new ssh host key ACCEPTED on the dashboard (%s): %s; written to %s",
                     ip, src or "?", _keys(rec["new"]), ", ".join(files))
         self.a._emit_telegram("digest", (

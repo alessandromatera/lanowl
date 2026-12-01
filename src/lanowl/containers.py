@@ -93,7 +93,9 @@ C_PROJECT = "com.docker.compose.project"
 C_WORKDIR = "com.docker.compose.project.working_dir"
 C_FILES = "com.docker.compose.project.config_files"
 
-_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+# what a machine prints is free text: no control character, no line or paragraph separator, no
+# direction mark or invisible character may reach a message, the record or the review's prompt
+_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]")
 _NAME = re.compile(r"[^A-Za-z0-9_.-]")
 _SVC = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _DIR = re.compile(r"/[A-Za-z0-9_./@+-]{1,200}")
@@ -101,7 +103,8 @@ _IMAGE_ARG = re.compile(r"[a-z0-9][a-z0-9._/:@-]{0,250}")
 
 
 def _text(v, n: int = 200) -> str:
-    """A string off the machine: control characters gone, cut. Anything else is nothing."""
+    """A string off the machine: one line, control and invisible characters gone, cut. Anything
+    else is nothing."""
     return " ".join(_CTRL.sub(" ", v).split())[:n] if isinstance(v, str) else ""
 
 

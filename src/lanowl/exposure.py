@@ -542,11 +542,7 @@ def clean(text: str) -> str:
     return scrub(text or "").strip()
 
 
-# a Cloudflare tunnel route as TUNNEL_ROUTES prints it: "route: <host or *> <path or -> -> <service>",
-# the three fields without an ASCII space in them (TUNNEL_ROUTES turns every one into "_"; any other
-# whitespace — a no-break space — is part of the field, never a separator), and the one
-# exact note after them when cloudflared checks Access itself — nothing else counts as that note
-ROUTE = re.compile(r"^route: ([^ \n]+) ([^ \n]+) -> ([^ \n]+)( \(cloudflared checks Access itself\))?$", re.M)
+ROUTE = nf.ROUTE                    # a Cloudflare tunnel route line (netfacts)
 
 # the look from outside is about names: DNS syntax only — a tunnel's config is text a machine
 # (a container, a compromised app) wrote, and what is in it is looked up and requested from here
@@ -776,8 +772,7 @@ class Exposure:
             parts, errs = [], []
             for cmd in ROUTEROS:
                 rc, out, err = await acc.ssh(ip, cmd, user_suffix="+ct", timeout_s=40)
-                if rc is None or (out or "").lstrip().startswith(("bad command", "syntax error",
-                                                                      "expected ")):
+                if rc is None or _ros_refused(out):
                     errs.append(f"[{cmd.split(';')[0]} …: {(err or out or 'no answer').strip()[:120]}]")
                 else:
                     parts.append(f"== {cmd}\n{out}")

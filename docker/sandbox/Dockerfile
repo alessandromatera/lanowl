@@ -21,7 +21,9 @@
 # unreachable — and, for the offline sandbox, the internet and every resolver too.
 FROM debian:12-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# upgrade: Debian's security fixes newer than the base image (libpam, libzstd and zlib fixes, for
+# some, were out before debian:12-slim was rebuilt with them), as lanowl's own image does
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
         bash ca-certificates iptables iproute2 iputils-ping iputils-tracepath mtr-tiny \
         traceroute bind9-dnsutils whois curl wget nmap fping netcat-openbsd openssl jq \
         python3 procps less \

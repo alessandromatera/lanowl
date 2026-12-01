@@ -22,6 +22,12 @@ import time
 from collections import Counter
 from typing import Callable, Optional
 
+# a Cloudflare tunnel route as TUNNEL_ROUTES prints it: "route: <host or *> <path or -> -> <service>",
+# the three fields without an ASCII space in them (TUNNEL_ROUTES turns every one into "_"; any other
+# whitespace — a no-break space — is part of the field, never a separator), and the one
+# exact note after them when cloudflared checks Access itself — nothing else counts as that note
+ROUTE = re.compile(r"^route: ([^ \n]+) ([^ \n]+) -> ([^ \n]+)( \(cloudflared checks Access itself\))?$", re.M)
+
 # --- RouterOS `print terse` --------------------------------------------------------------------
 _HEAD = re.compile(r"^\s*(\d+)\s+(?:([A-Za-z*]+)\s+)?(.*)$")
 _KEYAT = re.compile(r"(?:^|\s)([a-z][a-z0-9-]{0,40})=")

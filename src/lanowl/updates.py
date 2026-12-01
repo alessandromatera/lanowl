@@ -893,10 +893,7 @@ class Updates:
     async def _host(self, h: dict) -> dict:
         ip, via = h["ip"], h["via"]
         if via in ("key", "password"):
-            if via == "key":
-                rc, out, err = await self.a.actions._ssh_run(ip, LINUX, 60)
-            else:
-                rc, out, err = await self.a.access.ssh(ip, LINUX, timeout_s=60)
+            rc, out, err = await self._shell(ip, LINUX, 60, via)
             if rc is None or "OS=" not in (out or ""):
                 return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
             d = await self._docker(ip, via)

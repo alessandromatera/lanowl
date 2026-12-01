@@ -64,6 +64,7 @@ from typing import Optional
 
 from . import containers as ct, probes
 from .checks import PASSIVE, CheckError, Checks, KEEP_OUT, _exec, parse_nmap_xml  # noqa: F401 (tests patch A._exec)
+from .login import who_words
 from .reboot import Rebooter
 from .report import PROPOSAL_MARK, _html, blabel, label, plural
 from .reviews import MODEL_MAX
@@ -145,14 +146,6 @@ def report(cfg: dict) -> tuple:
                  f"confirm instead): remove {', '.join('actions.' + k for k in old)}")
     return head, 0
 
-
-
-def _from_words(who) -> str:
-    """'192.168.88.140, Chrome on Mac' — which browser approved, for the log and Telegram."""
-    if not isinstance(who, dict):
-        return ""
-    return ", ".join(x for x in (str(who.get("addr") or ""), str(who.get("agent") or ""),
-                                 f"login {who['browser']}" if who.get("browser") else "") if x)
 
 
 def _hm(ts: float) -> str:
@@ -1287,7 +1280,7 @@ class Actions:
             # which browser: "from you, on the dashboard" cannot tell two apart (10-08)
             p["decided_from"] = who
         log.info("actions: #%d %s by %s%s", p["id"], "APPROVED" if approve else "rejected", by,
-                 f" ({_from_words(who)})" if who else "")
+                 f" ({who_words(who)})" if who else "")
         if not approve:
             p.update(status="rejected", done_ts=now)
             self._save()
@@ -1555,7 +1548,7 @@ class Actions:
         o = p.get("outcome") or {}
         icon = {"done": "✅", "failed": "⚠️", "skipped": "⏭"}.get(p["status"], "•")
         what = o.get("result") or o.get("error") or o.get("check") or ""
-        src = _from_words(p.get("decided_from"))
+        src = who_words(p.get("decided_from"))
         # the header (and which browser), then the result on lines of its own: what ran,
         # what was kept safe first, what comes next
         return (f"{icon} <b>Approved on the dashboard</b> — #{p['id']} "

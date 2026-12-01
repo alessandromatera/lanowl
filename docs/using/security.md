@@ -281,7 +281,7 @@ kind, and each one's **Undo** is on its device's sheet.
 Pages start from `page_from` (watch what it finds for a couple of weeks first), and then
 only for a new critical finding, once.
 
-**Fix** shows the owl's written fix for that machine: the exact steps, in an order that cannot
+**How to fix it** shows the owl's written fix for that machine: the exact steps, in an order that cannot
 lock you out, how to check it, and how to undo it. Nothing runs.
 
 ## What changed
@@ -296,7 +296,7 @@ accounts, sudo rules, keys, crontabs, services, listening ports, firewall and VP
 owl says what each change does and how risky it is, knowing what you ran on the machine in
 between. A change in a part that decides who gets in, that the owl did not explain, is listed
 anyway. The first comparison is the baseline. Nothing pages: a high or critical change rides
-the next digest and stays in To decide until you mark it handled ("It was me").
+the next digest and stays under Open until you mark it handled ("It was me").
 
 ## Slowly changing
 
@@ -330,7 +330,7 @@ it): a login that does not fit and failed passwords again and again are the owl'
 the device's own lines — at once from a critical device or when it reads like someone getting
 in, else in the next digest ([Device kinds](../reference/kinds.md#every-hour-its-ports-and-its-log)).
 
-Each security event stays in To decide until you mark it **handled**.
+Each security event stays under Open until you mark it **handled**.
 
 ## Backups
 

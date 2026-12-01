@@ -86,7 +86,7 @@ tap on the dashboard, beats its grade. The totals are on the Ask tab and in the 
 
 For each finding of the morning security review, the owl writes the exact fix for that
 machine: what to type, where, in which order so you cannot lock yourself out, how to check it
-worked, and how to undo it. Nothing runs: you read it on the Security tab (**Fix**), copy it,
+worked, and how to undo it. Nothing runs: you read it on the Security tab (**How to fix it**), copy it,
 and apply it yourself, or not (`fixes`).
 
 ## Over MQTT

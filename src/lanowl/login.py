@@ -89,6 +89,15 @@ def _tok(token: str) -> str:
     return hashlib.sha256(str(token).encode()).hexdigest()
 
 
+def who_words(who) -> str:
+    """Login.who in words, for the log and Telegram: '192.168.10.40, Chrome on Mac, login 3f2a1b' —
+    which browser approved or accepted something."""
+    if not isinstance(who, dict):
+        return ""
+    return ", ".join(x for x in (str(who.get("addr") or ""), str(who.get("agent") or ""),
+                                 f"login {who['browser']}" if who.get("browser") else "") if x)
+
+
 def browser_name(agent: str) -> str:
     """'Chrome on Mac' from a User-Agent: enough to recognise one's own browser, nothing more."""
     a = str(agent or "")

@@ -7,11 +7,11 @@ computer the tabs sit in a sidebar, with lanowl's own vitals under them (last sw
 audit, how long it has been running).
 
 **Search** (⌘K, or the magnifier on a phone) finds devices by name or address, the Timeline's
-events, messages and log checks, jumps to a tab, or sends what you typed to the owl as a
-question.
+events, messages and log checks, jumps to a tab, or puts what you typed into Ask, ready to
+send.
 
 Each thing has one home, and the other tabs link to it: a security item to decide lives under
-Security → Open (Now's Needs you is the same list, with the same buttons), an update under
+Security → Open (Now's Needs you holds the ones that matter, with the same buttons), an update under
 Maintenance, a story on the Timeline. One machine's missing release, said by the update check
 and by the owl's review, is one item: one **Accept** takes both. When a site is picked (Home, the office…), every tab it
 filters says so in a blue line, with **Show all sites**.
@@ -29,7 +29,8 @@ internet, the owl and the sites sit beside them.
 - **The headline** says the state of the network in one line: "Cam Garage is down", "All
   clear", or "All answering · 2 need you" when every device answers but something waits in
   **Needs you** (tap the count to jump there; the pill at the top reads "All answering" then).
-  It is the same number as beside **Needs you** and on the Now tab: one count. It also says how
+  It is the same number as beside **Needs you**: one count; the Now tab's badge adds the open
+  problems to it. It also says how
   many of all devices answer (asleep and paused said apart, the same count as the digest's),
   the internet (its drops in 24 hours, from the record), and each site.
 - **The incident card**, when there is one: the problem, its severity, since when, and its
@@ -107,8 +108,9 @@ warning, a log check or a configuration change at History, on that item.
   to update it by hand), its reboot and its backup, each confirmed in a sheet that says what runs.
 - **Security**: the review's findings on it and the update check's, the accepted ones with
   their **Undo**, and its matches in the monthly scan.
-- **Details**: its checks, its kind, its login type, and what lanowl may do with it and why
-  not.
+- **Details**: its address, importance, what it is reached through, its checks, its ports
+  (with Mute), its log, whether lanowl has a login for it, and what lanowl may do with it and
+  why not.
 - The pencil renames it. The inventory's name stays underneath.
 - The gear opens its settings in the sheet itself: the page of Settings → Devices, and **‹**
   back to the sheet. A device not in `inventory.yaml` gets **Add a device**, filled in with what
@@ -206,6 +208,8 @@ Updates, reboots, backups and the monthly scan, what needs you first.
   **Deep scan now**.
 - **Check now** reads every machine again.
 
+![The Maintenance tab](../img/maint-wide.png)
+
 ## Ask the owl
 
 A conversation with the model, with the same tools as the Telegram bot. You watch it work:
@@ -222,10 +226,11 @@ did, and the weekly review. Then four lines, each opening in place:
 
 - **Memory**: the notes it keeps. Add, edit or forget them.
 - **Proposed and run**: the last five things it proposed, what you decided and what happened,
-  and the rest behind **more**. It opens by itself while one waits for you or is running.
+  and the rest behind **more**. What waits for you or is running is in Needs you, and the line
+  says how many.
 - **Track record**: each diagnosis, checked with hindsight once the problem was over.
 - **The model's shell**: its two sandboxes' daily check (fenced off from your network; only a
-  failed check reaches Needs you, and opens this line) and every command they ran.
+  failed check reaches Needs you, and opens this line) and the latest 15 commands they ran.
 
 On a phone the side also says how long lanowl has been running and when it last swept the
 network, which a wider screen shows in the sidebar.
@@ -266,7 +271,7 @@ A password in `config.yaml` wins: `/password` then only points to it. `lanowl --
 where the password comes from, or that there is none.
 
 A browser stays logged in for 30 days after its last visit, across restarts and upgrades of
-lanowl. **Log out** and **Log out everywhere** are in the Ask tab, under lanowl. A new
+lanowl. **Log out** and **Log out everywhere** are in Settings (the gear), under This browser. A new
 password, from either place, logs every browser out.
 
 Five wrong passwords in a row lock the login for 15 minutes, for every browser, and Telegram

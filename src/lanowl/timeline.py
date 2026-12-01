@@ -33,6 +33,7 @@ import re
 import time
 from typing import Optional
 
+from .actions import COOLDOWN_MIN
 from .configwatch import change_id
 from .model import router_host, wan_links
 from .wanexplain import RANK, merge
@@ -52,9 +53,9 @@ REPEAT_S = 1200.0     # the same action on the same device asked again this soon
 RUN_GAP_S = 900.0     # actions asked this soon after the last one ended are one piece of work
 AFTER_S = 3 * 3600.0  # a log check on a machine this long after the work on it is in its story
 WORK_AFTER_S = 120.0  # an outage this soon after an action on the device (or in front of it) ended is its work
-# the actions that can take a device down; a scan or an investigation reads, it never does
-WORK_KINDS = ("reboot", "shelly_reboot", "restart_service", "apt_upgrade", "routeros_upgrade",
-              "container_update", "device_command")
+# the actions that can take a device down (those with a cooldown after they changed something),
+# and a device command; a scan or an investigation reads, it never does
+WORK_KINDS = (*COOLDOWN_MIN, "device_command")
 GIST_MAX = 220        # what a message said after its title, in one line
 WAN_KEY = "wan-incident:"                 # the WAN watcher's issue key (wanwatch.WAN_KEY)
 LOGSRC = ("device log", "router log", "host log")
@@ -657,8 +658,9 @@ def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict,
     for f in findings:
         if (f.get("ts") or 0) >= since:
             # the message it sent (a device log's warning pages), found by its words
-            told = [m for m in telegram if f.get("problem") and f.get("summary") and abs(m["ts"] - f["ts"]) <= 900
-                    and str(f["summary"])[:40] in _plain(m.get("text", ""))]
+            said = str(f["summary"])[:40] if f.get("problem") and f.get("summary") else ""
+            told = [m for m in telegram if abs(m["ts"] - f["ts"]) <= 900
+                    and said in _plain(m.get("text", ""))] if said else []
             attached.update(id(m) for m in told)
             # with its device's address (a device log's): its site, its sheet
             others.append({"type": "check", "id": f"chk:{f['ts']:.3f}", "ts": f["ts"], "source": f.get("source"),

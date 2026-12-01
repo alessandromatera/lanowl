@@ -41,7 +41,7 @@ import re
 import urllib.parse
 from typing import Optional
 
-from . import containers as ct
+from . import containers as ct, netfacts as nf
 
 log = logging.getLogger("lanowl.apppkgs")
 
@@ -342,9 +342,6 @@ _HEXID = re.compile(r"[0-9a-f]{12,64}")
 _NONCE = re.compile(r"[0-9a-f]{16}")
 _NPM_NAME = re.compile(r"(?:@[a-z0-9][a-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*")
 METHODS = ("get", "post", "put", "delete", "patch", "head", "options", "all")
-# what a container prints is free text: no control character, no line or paragraph separator, no
-# direction mark or invisible character may reach a message, the record or the review's prompt
-_BAD = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]")
 
 
 def read_command(targets: list, nonce: str) -> str:
@@ -372,9 +369,7 @@ def read_command(targets: list, nonce: str) -> str:
     return "; ".join(parts)
 
 
-def _clean(v, n: int) -> str:
-    """Free text off a container: one line, no invisible or control character, cut."""
-    return " ".join(_BAD.sub(" ", v).split())[:n] if isinstance(v, str) else ""
+_clean = ct._text                   # free text off a container: one line, nothing invisible, cut
 
 
 def _path(v) -> str:
@@ -886,7 +881,7 @@ class AppLookups(ct.Lookups):
 
 
 # --- where the internet comes in: the review's facts ------------------------------------------------------
-ROUTE = re.compile(r"^route: ([^ \n]+) ([^ \n]+) -> ([^ \n]+)( \(cloudflared checks Access itself\))?$", re.M)
+ROUTE = nf.ROUTE
 LOOPBACK = ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::")
 
 
@@ -1593,8 +1588,8 @@ class Audit:
                 if e["kind"] == "npm" and e["fix"] and e["in_range"] is not True:
                     for mod in sorted(e["modules"] & public_mods)[:3]:
                         asks.setdefault(mod, None)
-        for mod in sorted(asks)[:MAX_MODULE_READS]:
-            asks[mod] = await self.web.module(mod)
+        mods = sorted(asks)[:MAX_MODULE_READS]       # at once, four at a time (Lookups' semaphore)
+        asks.update(zip(mods, await asyncio.gather(*map(self.web.module, mods))))
         for ip, per in reads.items():
             by_id = {c["id"]: c for c in rows.get(ip) or []}
             for cid, rd in (per or {}).items():

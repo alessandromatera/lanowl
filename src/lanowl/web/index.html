@@ -107,7 +107,6 @@ main{max-width:1180px;margin:0 auto;padding:0 max(16px,env(safe-area-inset-right
   display:flex;align-items:baseline;gap:8px}
 .sh .r{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:500}
 .sh .r.bad{color:var(--red-t)}
-.cols{display:flex;flex-direction:column}
 .col{display:contents}
 .empty{color:var(--ink2);padding:18px 16px;text-align:center;font-size:15px}
 
@@ -144,13 +143,9 @@ button.row:active,a.row:active{background:var(--fill)}
 .gnow{display:flex;flex-direction:column;margin-top:14px}
 .ncol{display:contents}
 #inbox{scroll-margin-top:64px}
-.o1{order:1}.o2{order:2}.o3{order:3}.o4{order:4}.o5{order:5}.o6{order:6}.o7{order:7}.o8{order:8}
+.o1{order:1}.o2{order:2}.o3{order:3}.o4{order:4}.o5{order:5}.o6{order:6}
 /* the model's own looks, its fixes, its track record */
 .lkbox{padding:13px 16px 11px}
-.lkhd{display:flex;align-items:center;gap:8px}
-.lkhd .ic{width:18px;height:18px;color:var(--ink2)}
-.lkhd b{font-size:15px}
-.lkhd .fine{margin-left:auto;display:inline-flex;align-items:center;gap:6px}
 .lksum{margin:6px 0 0;font-size:14px;line-height:1.42;color:var(--ink2)}
 .lkfoot{padding:10px 16px 13px}
 .lkfoot .ibtns{margin-top:0}
@@ -311,9 +306,6 @@ button.lrow{cursor:pointer}
 .stabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--ink)}
 .stabs .sd{width:7px;height:7px;box-shadow:none}
 @media (hover:hover){.stabs button:hover{color:var(--ink)}}
-.jumps{display:flex;gap:16px;margin-top:10px;font-size:13.5px;font-weight:600}
-.jumps button{border:0;background:none;padding:4px 0;color:var(--ink2)}
-@media (hover:hover){.jumps button:hover{color:var(--ink)}}
 .chart .band{fill:var(--blue);opacity:.1}
 .chart .loss{fill:var(--orange)}.chart .none{fill:var(--red)}.chart .zz{fill:var(--gray)}
 label.row.mon{cursor:pointer}
@@ -423,31 +415,8 @@ html.kb .askside,html.kb .askseg{display:none}
 .sitebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:color-mix(in srgb,var(--blue) 9%,transparent);color:var(--blue-t);border-radius:10px;padding:7px 12px;font-size:13.5px;font-weight:600;margin:8px 0 2px}
 .sitebar button{background:none;border:0;padding:0;color:inherit;font:inherit;text-decoration:underline;cursor:pointer}
 
-/* ---- Security (phase 2): the review and its numbers, the machines as a table ---- */
-.secgrid{display:grid;gap:0 16px}
-.kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px}
-.kpi{background:var(--card);border:1px solid var(--sep);border-radius:12px;padding:12px 14px;box-shadow:var(--shadow)}
-.kpi b{display:block;font-size:24px;font-weight:720;letter-spacing:-.02em;line-height:1.15;color:var(--ct,var(--ink))}
-.kpi span{font-size:12.5px;color:var(--ink2)}
+/* ---- Security ---- */
 .how .howbody{margin:0 4px 6px;padding:10px 12px;background:var(--fill2);border-radius:12px;font-size:13px;color:var(--ink2);line-height:1.45}
-.fleet{background:var(--card);border:1px solid var(--sep);border-radius:var(--r);overflow:hidden;box-shadow:var(--shadow);margin-bottom:10px}
-.frow{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"fm fbtn" "cells cells";gap:6px 12px;padding:11px 14px;align-items:center}
-.frow+.frow{border-top:1px solid var(--sep)}
-.frow[data-ip]{cursor:pointer}
-@media (hover:hover){.frow[data-ip]:hover{background:var(--fill2)}}
-.frow.hd{display:none}
-.frow .fm{grid-area:fm;min-width:0}
-.fm b{display:block;font-weight:600;font-size:15px;overflow-wrap:anywhere}
-.fm>span{display:block;font-size:12.5px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.frow .fbtn{grid-area:fbtn}
-.frow .fbtn .rowbtn{margin-left:0}
-.frow .fcells{grid-area:cells;display:flex;flex-wrap:wrap;gap:3px 14px}
-.fc{font-size:13px;white-space:nowrap;color:var(--ink)}
-.fc i{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--c);margin-right:6px;vertical-align:1px}
-.fc.c-red,.fc.c-orange{color:var(--ct)}
-.fc .l{color:var(--ink2)}
-.fc.fup{color:var(--ink2)}
-@media (max-width:899px){.fc.nil{display:none}}
 /* a long list's fold: one line that says what it holds, opened in place */
 .fold{display:flex;align-items:center;gap:10px;width:100%;min-height:50px;padding:10px 14px;border:0;text-align:left;
   background:color-mix(in srgb,var(--blue) 6%,transparent);color:inherit;font:inherit;cursor:pointer}
@@ -501,21 +470,6 @@ details.lf>.lfin{border-top:1px solid var(--sep)}
 .mini{display:flex;flex-wrap:wrap;gap:6px 18px;margin:2px 4px 4px;font-size:14px;color:var(--ink2);align-items:center}
 .mini b{color:var(--ink);font-variant-numeric:tabular-nums}
 .mini .sbtn{margin-left:auto}
-@media (min-width:900px){
-  .frow{grid-template-columns:minmax(180px,1.5fr) repeat(4,minmax(96px,1fr)) 64px minmax(90px,auto);grid-template-areas:none;gap:12px;padding:10px 16px}
-  .frow .fcells{display:contents}
-  .frow .fm,.frow .fbtn{grid-area:auto}
-  .frow .fbtn{justify-self:end}
-  .frow.hd{display:grid;padding-top:10px;padding-bottom:8px;cursor:default}
-  .frow.hd>div,.frow.hd .fcells>div{font-size:11px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--ink2)}
-  .fc{white-space:normal}
-  .fc .l{display:none}
-  .kpis{grid-template-columns:repeat(4,1fr)}
-}
-@media (min-width:1100px){
-  .secgrid{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);align-items:start}
-  .kpis{grid-template-columns:repeat(2,1fr)}
-}
 
 /* ---- issues ---- */
 .diag{margin-top:8px;border-radius:12px;padding:8px 11px;font-size:14px;background:color-mix(in srgb,var(--indigo) 10%,var(--card));
@@ -682,16 +636,6 @@ div.row[data-ip]>.chev{margin-left:6px}
 .chip.sug{font-weight:500;font-size:14px;text-align:left}
 .groups{margin-top:4px}
 .group{padding-top:12px}
-/* the groups, in columns the page fills itself (renderDevices): CSS columns split a card
-   across two — half an empty card, and a sliver of a list's shadow */
-.gcols{display:grid;grid-template-columns:repeat(var(--k,1),minmax(0,1fr));gap:0 18px;align-items:start}
-/* the site: one select in the title row of Devices, Logbook and Security (sites.py) */
-.ttlrow{display:flex;align-items:flex-end;gap:8px}
-.ttlrow .ttl{flex:1;min-width:0}
-.sitesel{position:relative;flex:none;margin-bottom:3px}
-.sitesel select{appearance:none;-webkit-appearance:none;border:0;border-radius:999px;padding:7px 30px 7px 13px;
-  font:inherit;font-size:14px;font-weight:600;color:var(--ink);background:var(--card);box-shadow:var(--shadow);max-width:52vw}
-.sitesel .ic{position:absolute;right:11px;top:50%;width:12px;height:12px;margin-top:-6px;transform:rotate(90deg);pointer-events:none;color:var(--ink2)}
 .group .sh{margin-top:0}
 
 /* ---- logbook ---- */
@@ -713,8 +657,6 @@ div.row[data-ip]>.chev{margin-left:6px}
 .sw input:checked+span::after{transform:translateX(20px)}
 .sw input:disabled{cursor:default}.sw input:disabled+span{opacity:.5}
 .toggle .tt{min-width:0}.toggle .tt b{font-weight:600}.toggle .tt .fine{display:block;margin-top:2px;line-height:1.35}
-.ev{--inset:108px}
-.evt{width:44px;flex:none;font-size:13.5px;color:var(--ink2);font-variant-numeric:tabular-nums;text-align:right;line-height:1.2}
 .evi{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;flex:none;background:color-mix(in srgb,var(--c) 15%,transparent);color:var(--ct)}
 .evi .ic{width:16px;height:16px;stroke-width:2.6}
 .row.dim .rn{color:var(--ink2);font-weight:400}
@@ -840,7 +782,6 @@ html.kb .askfoot{display:none}
 @keyframes dots{0%,80%,100%{transform:scale(.6);opacity:.5}40%{transform:scale(1);opacity:1}}
 
 /* ---- more ---- */
-.stat3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
 .kv{display:flex;justify-content:space-between;gap:12px;padding:12px 16px;font-size:15px}
 .kv+.kv{border-top:.5px solid var(--sep)}
 .kv span:last-child{color:var(--ink2);text-align:right}
@@ -855,7 +796,6 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.38)}
 @keyframes sheetup{from{transform:translateY(40%);opacity:.4}to{transform:none;opacity:1}}
 @keyframes sheetpop{from{transform:scale(.97);opacity:.4}to{transform:none;opacity:1}}
 .sheet-in{padding:0 16px calc(24px + env(safe-area-inset-bottom))}
-#sx-manage{scroll-margin-top:150px}
 .shd{position:sticky;top:0;z-index:2;background:var(--bg);padding:8px 0 10px;margin:0 -16px;padding-left:16px;padding-right:16px;touch-action:none}
 .grab{width:38px;height:5px;border-radius:3px;background:var(--ink3);margin:0 auto 10px}
 .shd-row{display:flex;align-items:center;gap:12px}
@@ -876,7 +816,6 @@ dialog.sheet::backdrop{background:rgba(0,0,0,.38)}
 .skel{height:160px;border-radius:12px;background:linear-gradient(90deg,var(--fill2) 0%,var(--fill) 50%,var(--fill2) 100%);background-size:200% 100%;animation:shim 1.2s linear infinite}
 @keyframes shim{to{background-position:-200% 0}}
 html.modal{overflow:hidden}
-#sheet [id^="sx-"]{scroll-margin-top:118px}
 
 .toast{position:fixed;left:50%;bottom:calc(var(--tabh) + env(safe-area-inset-bottom) + 14px);transform:translate(-50%,20px);z-index:60;
   background:var(--ink);color:var(--bg);border-radius:14px;padding:11px 16px;font-size:14.5px;font-weight:550;max-width:calc(100% - 32px);
@@ -913,7 +852,6 @@ html.modal{overflow:hidden}
   .sys div{display:flex;align-items:center;gap:8px;min-width:0}
   .sys .sd{width:7px;height:7px;box-shadow:none}
   .sys .v{margin-left:auto;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 18px;align-items:start}
   .col{display:block}
   .gtiles{grid-template-columns:repeat(auto-fill,minmax(168px,1fr))}
   .shl h1{font-size:28px}
@@ -1026,11 +964,6 @@ html.modal{overflow:hidden}
 .ckadd{display:flex;gap:6px;margin-top:8px}
 .ckadd .fsw{flex:1}
 .ckadd .fin{width:96px;flex:none}
-.sdiff{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:11.5px;line-height:1.6;background:var(--card);border:1px solid var(--sep);border-radius:12px;overflow-x:auto;padding:7px 0;max-height:46vh}
-.sdiff div{white-space:pre;padding:0 10px 0 6px;min-width:max-content}
-.sdiff .dxa{background:color-mix(in srgb,var(--green) 15%,transparent)}
-.sdiff .dxd{background:color-mix(in srgb,var(--red) 13%,transparent)}
-.sdiff .dxh{color:var(--ink3)}
 /* a phone's header with the gear: the "swept …" words give way, its dot stays */
 @media (max-width:430px){#ago{display:none}.live{padding-left:4px}}
 .dlab{display:flex;align-items:baseline;gap:8px;font-size:12.5px;font-weight:650;letter-spacing:.03em;text-transform:uppercase;color:var(--ink2);margin:14px 4px 6px}
@@ -1469,7 +1402,7 @@ function noSecrets(o) {
   if (o && typeof o === "object") { const r = {}; for (const [k, v] of Object.entries(o)) if (!SECRETISH.test(k)) r[k] = noSecrets(v); return r; }
   return o;
 }
-const S = {d: null, tab: "home", scroll: {}, pane: load("pane", "events"), sched: load("sched", false),
+const S = {d: null, tab: "home", scroll: {}, sched: load("sched", false),
            filter: "all", q: "", sheet: null, hist: null, histAt: 0, expanded: false,
            upgBusy: {}, rebootBusy: {},   // ip -> true while its Update / Reboot is being checked
            sort: load("dsort", "group"), group: null,   // the Devices table's order; a group tapped on Now
@@ -1477,7 +1410,7 @@ const S = {d: null, tab: "home", scroll: {}, pane: load("pane", "events"), sched
            tlf: load("tlf", "all"),       // the Timeline's filter
            lanes: load("lanes", false),   // the Timeline's seven-day lanes, folded to one line by default
            askp: load("askp", "chat"),
-           lookAll: {}, cfgAll: false, scAll: false, fixFor: null, cp: []};   // the model's looks   // Ask below 1100px: the chat, or the model's side    // the Devices and Security tabs' site filter (sites.py)
+           cfgAll: false, scAll: false, fixFor: null, cp: []};   // the model's looks   // Ask below 1100px: the chat, or the model's side    // the Devices and Security tabs' site filter (sites.py)
 
 // the Timeline's folds, in this page only: the days tapped open (Today: tapped shut) and the days whose
 // routine log reads are open; a reload folds them again
@@ -1831,10 +1764,12 @@ function newDevRows(d) {
   const phoneish = r => (r.vendor || "").startsWith("private") || r.guest;
   return {nrows, phoneish, named: nrows.filter(r => !phoneish(r)), phones: nrows.filter(phoneish)};
 }
-// One count of what needs the owner: the headline's "N need you", the header's pill, the Now
-// tab's badge and the number beside Needs you are all the cards of that list (needList) that
-// wait on the owner; a proposal already decided and running is shown there, not counted
-const needCount = d => needList(d).filter(x => x.need).length;
+// One count of what needs the owner: the headline's "N need you", the header's pill and the
+// number beside Needs you are all the cards of that list (needList) that wait on the owner (the
+// Now tab's badge adds the open problems); a proposal already decided and running is shown there, not counted
+// counted once for each state received: the header, the headline and the model's row all ask for it
+const NEEDN = new WeakMap();
+const needCount = d => { if (!NEEDN.has(d)) NEEDN.set(d, needList(d).filter(x => x.need).length); return NEEDN.get(d); };
 // The owl's stock "Nothing needs you." cannot sit on a page whose Needs-you column holds something
 // waiting for a decision. Dashboard only, at render time: the model is not asked again, the
 // Timeline keeps what was said word for word. Only a whole-network statement goes (alone, or
@@ -1873,19 +1808,24 @@ function renderStatus(d) {
 // what a security item is part of (timeline.story_index): "your own setup work", not a lone critical
 const storyOf = x => x.sid ? (((S.d || {}).stories || {}).cfg || {})[x.sid] : null;
 const storyLine = po => po ? `<div class="m pof">${ic("link")}${po.kind === "work" ? esc(cap(poText(po, NOW))) : `Part of the story of ${esc(po.name)}, which joined ${esc(hmd(po.ts, NOW))}`} · ${esc(po.why)}</div>` : "";
+// the update check's findings about a machine's own software, against its containers, ports and scans
+const SOFTK = /^(esxi|ros|rlk|secupd|upd|lists|ha|fw|reboot):/;
+const nitTone = x => x.sev === "critical" ? "red" : x.sev === "high" ? "orange" : "yellow";
 function nitHtml(x) {
-  const c = x.sev === "critical" ? "red" : x.sev === "high" ? "orange" : "yellow";
+  const c = nitTone(x);
   const upd = String(x.from || "").startsWith("the update check");
   const kind = x.sid ? "Security" : x.from === "the owl's review" ? "Exposure" : upd ? "Updates" : "Security";
   const po = storyOf(x);
   const cf = x.sid ? ((((S.d || {}).configwatch || {}).changes) || []).find(c => c.sid === x.sid) : null;
   // an update opens its device at Maintenance, its list open
-  const foc = cf ? cf.tid : x.sid ? String(x.sid) : upd && x.area === "maint" || /^(esxi|ros|rlk|secupd|upd|lists|ha|fw|reboot):/.test(x.key || "") ? "manage"
+  const foc = cf ? cf.tid : x.sid ? String(x.sid) : upd && x.area === "maint" || SOFTK.test(x.key || "") ? "manage"
     : x.from === "the owl's review" || /^(port|cve):/.test(x.key || "") ? "sec" : "";
   return `<div class="nit c-${c}"${x.ip ? ` data-ip="${esc(x.ip)}"${foc ? ` data-focus="${esc(foc)}"` : ""}` : ""}><div class="k">${kind}</div><div class="t">${esc(x.text)}</div><div class="m">${esc(x.from)}</div>
     ${storyLine(po)}${x.sub ? `<div class="rs clamp" data-act="more">${esc(x.sub)}</div>` : ""}
-    <div class="ibtns">${x.sid ? `<button class="sbtn chg" type="button" data-act="handle" data-sid="${esc(x.sid)}">${ic("check")}Handled</button>` : ""}${x.can ? `<button class="sbtn chg" type="button" data-act="dismiss" data-fk="${esc(x.also ? x.key + "|" + x.also : x.key)}">${ic("check")}Accept</button>` : ""}${x.fx ? `<button class="sbtn" type="button" data-act="fix" data-fk="${esc(x.fxKey || x.key)}">${ic("compose")}How to fix it</button>` : ""}${po ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(po.id)}">${ic("link")}Open the story</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc("Tell me more about this: " + x.text)}">Ask</button></div></div>`;
+    <div class="ibtns">${x.sid ? `<button class="sbtn chg" type="button" data-act="handle" data-sid="${esc(x.sid)}">${ic("check")}Handled</button>` : ""}${nitBtns(x, po)}</div></div>`;
 }
+// an item's Accept (with the review's finding merged into it), How to fix it, its story and Ask
+const nitBtns = (x, po) => `${x.can ? `<button class="sbtn chg" type="button" data-act="dismiss" data-fk="${esc(x.also ? x.key + "|" + x.also : x.key)}">${ic("check")}Accept</button>` : ""}${x.fx ? `<button class="sbtn" type="button" data-act="fix" data-fk="${esc(x.fxKey || x.key)}">${ic("compose")}How to fix it</button>` : ""}${po ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(po.id)}">${ic("link")}Open the story</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc("Tell me more about this: " + x.text)}">Ask</button>`;
 // A device whose ssh host key changed (hostkeys.py): the keys lanowl knew and the ones it offers
 // now, and the Accept — lanowl does not log in to it until then
 const hkKeys = ks => (ks || []).map(k => `${k.type} ${k.fp}`).join(" · ");
@@ -2127,18 +2067,6 @@ function growFollow() {
   $("followf").querySelector(".go").disabled = !f.value.trim();
 }
 
-function evRow(e, name, withDay) {
-  const up = e.kind === "up";
-  const note = up ? (e.down_for_text ? "back after " + e.down_for_text : "back") : e.open ? "still down · " + dur(NOW - e.ts) : "went down";
-  const quiet = e.paused ? "paused" : e.by_design ? "on schedule" : "";
-  const c = e.paused ? "indigo" : e.by_design ? "gray" : up ? "green" : "red";
-  const tag = name == null ? "div" : "button";
-  const title = name == null ? cap(note) : name, sub = name == null ? quiet : note + (quiet ? " · " + quiet : "");
-  return `<${tag} class="row ev${quiet ? " dim" : ""}"${tag === "button" ? ` data-ip="${esc(e.ip)}"` : ""}>
-    <span class="evt">${withDay ? esc(wd(e.ts)) + "<br>" : ""}${esc(hm(e.ts))}</span>
-    <span class="evi c-${c}">${ic(up ? "up" : "down")}</span>
-    <span class="rt"><span class="rn">${esc(title)}</span>${sub ? `<span class="rs">${esc(sub)}</span>` : ""}</span></${tag}>`;
-}
 function devName(d, ip, fallback) { const x = (d.devices || []).find(v => v.ip === ip); return x ? x.name : fallback || ip; }
 
 // ---------------------------------------------------------------- devices
@@ -2338,7 +2266,7 @@ const IPRX = /(?:^|[^\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.]*\d)/g;
 const NAMERX = new Map();
 const privIp = ip => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
 function textSites(d, text) {
-  const t = String(text || "").replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  const t = plainTg(text);
   const out = new Set(), devs = d.devices || [];
   const nets = (d.sites || []).flatMap(s => (s.nets || []).map(n => n.split("/"))), v4 = ip => ip.split(".").every(b => +b < 256);
   for (const [, ip] of t.matchAll(IPRX))
@@ -3123,17 +3051,16 @@ function renderActs(d) {
   // the model's own requests the rules refused are its noise, not the owner's business: one
   // line for them — Ask can still list each
   const r = all.filter(p => !(p.status === "refused" && !p.owner)), hid = all.length - r.length;
-  // the latest five, and every one still waiting on the owner or running, wherever it is
-  const live = p => p.status === "pending" || p.status === "running";
-  const wait = r.filter(p => p.status === "pending").length, run = r.filter(p => p.status === "running").length;
-  const shown = r.slice(0, 15).filter((p, i) => i < (S.actAll ? 15 : 5) || live(p)), more = Math.min(r.length, 15) - shown.length;
-  put("acts", mFold("askActs", "Proposed and run", !A.enabled ? "off" : wait ? `${wait} waiting on you` : run ? `${run} running` : A.mode === "live" ? "live" : "dry run",
+  // what waits for the owner, runs or is open is A.pending, and its home is Needs you: here what
+  // happened to the rest, the latest five first
+  const inNeeds = (A.pending || []).length;
+  const shown = r.slice(0, S.actAll ? 15 : 5), more = Math.min(r.length, 15) - shown.length;
+  put("acts", mFold("askActs", "Proposed and run", !A.enabled ? "off" : (A.mode === "live" ? "live" : "dry run") + (inNeeds ? ` · ${inNeeds} in Needs you` : ""),
     !A.enabled ? `<div class="empty">Actions are off (actions.enabled).</div>` :
     (r.length ? `<div class="props">` + shown.map(propHtml).join("") + `</div>` +
       (more > 0 ? `<button class="more" type="button" data-act="actall" style="margin:0 16px 6px">${more} more</button>` : "") :
-    `<div class="empty">The model has not proposed anything yet.</div>`) +
-    (hid ? `<div class="fine" style="margin:6px 16px 12px">${hid} of the model's own request${hid > 1 ? "s" : ""} refused by the rules, not shown — ask about them if you want to know.</div>` : ""),
-    wait + run > 0));
+    `<div class="empty">${inNeeds ? "Nothing decided yet: what waits for you is in Needs you." : "The model has not proposed anything yet."}</div>`) +
+    (hid ? `<div class="fine" style="margin:6px 16px 12px">${hid} of the model's own request${hid > 1 ? "s" : ""} refused by the rules, not shown — ask about them if you want to know.</div>` : "")));
 }
 async function decideProp(id, approve) {
   PBUSY[id] = true; renderAll();
@@ -3461,7 +3388,7 @@ async function logout(everywhere) {
 // The Security tab (updates.py): what matters first — the findings that paged, red —
 // then each machine (Update where it can be updated from here), the updates that
 // do not page, and the monthly vulnerability scan.
-// A dismissed finding (updates.py dismiss): out of "To decide" until something new
+// A dismissed finding (updates.py dismiss): out of Open until something new
 // shows up for it; an open insecure port until undone.
 const backWhen = k => k.startsWith("port:") ? "until you undo it" : k.startsWith("cve:") ? "back if a scan finds something new on it"
   : k.startsWith("reboot:") ? "back if a new reboot becomes pending" : k.startsWith("secupd:") ? "back if a new security update appears"
@@ -3529,10 +3456,10 @@ $("hkf").addEventListener("submit", async e => {
 });
 async function undismiss(key) {
   const r = await post(isLook(key) ? "/api/reviews" : "/api/updates", {undismiss: key}).catch(() => ({ok: false, error: "lanowl is not answering."}));
-  toast(r.ok ? (isLook(key) ? "Back in the list." : "Back in To decide.") : r.error || "Could not undo it.");
+  toast(r.ok ? (isLook(key) ? "Back in the list." : "Back under Open.") : r.error || "Could not undo it.");
   refresh();
 }
-// A security event the logs showed (seclog.py): it stays in To decide until the
+// A security event the logs showed (seclog.py): it stays under Open until the
 // owner marks it handled — a pick ("It was me" / "Fixed") and a note, both optional.
 function openHandle(id) {
   const x = (((S.d || {}).seclog || {}).open || []).find(v => v.id === id), dlg = $("hdlg");
@@ -3558,7 +3485,7 @@ $("hdf").addEventListener("submit", async e => {
 });
 async function unhandle(id) {
   const r = await post("/api/security", {unhandle: id}).catch(() => ({ok: false, error: "lanowl is not answering."}));
-  toast(r.ok ? "Back in To decide." : r.error || "Could not undo it.");
+  toast(r.ok ? "Back under Open." : r.error || "Could not undo it.");
   refresh();
 }
 // Who gets in, what is exposed: the log checks' verdicts about ACCESS, the auth logs lanowl
@@ -3576,7 +3503,6 @@ const boxRow = (x, who) => `<div class="row"><span class="sd c-${x.ok ? "green" 
 // ONE list of what matters: the update check's findings, the model's security review, the
 // security log problems and the DHCP devices nobody knows — by severity, each saying where it
 // came from, dismissed the same way wherever it came from.
-const openReview = d => (((d.exposure || {}).findings) || []).filter(f => !f.dismissed);
 const RANK = {critical: 0, high: 1, warning: 2, info: 3};
 const logIp = (d, f) => f.ip ? f.ip : f.source === "router log" ? (d.router_ip || "")
   : ((((d.host_logs || {}).hosts) || []).find(h => f.source === "host log " + h.name) || {}).ip || "";
@@ -3686,8 +3612,7 @@ function renderMaint(d) {
   $("b-maint").hidden = !nb; $("b-maint").textContent = nb || "";
   if (U.enabled === false) $("maint-when").textContent = "The morning check is off until you switch it on: Settings → Updates.";
   else put("maint-when", `Checked by itself every morning at ${esc(U.at || "06:30")}; an update or a reboot runs only when you approve it.`);
-  const busy = (x, m) => /spin|data-act="approve"/.test(m || "");
-  const need = hs.filter(x => maintNeed(x) || busy(x, machineState(d, x).btn));
+  const need = hs.filter(x => maintNeed(x) || machineState(d, x).busy);
   const unread = hs.filter(x => x.error), seen = new Set([...need, ...unread].map(x => x.ip));
   const fine = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] === "green");
   const nocheck = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] !== "green");
@@ -3891,7 +3816,9 @@ function machineState(d, x) {
     : okDone ? `<span class="rs ok wrap">✓ ${esc(oneLine(rbRan && o.updated ? o.updated : o.result || "done"))}</span>`
     : bad ? `<span class="rs bad wrap">✗ ${esc(o.error || o.check || "it did not work")}</span>`
     : refusedNow ? `<span class="rs bad wrap">✗ Not now: ${esc(p.refused || "refused")}</span>` : "";
-  return {bits, btn, res, dot: x.error ? "orange" : x.security || x.reboot_since ? "yellow" : "green"};
+  // busy: an update or a reboot waiting for its Approve, or running (a queued one waits its turn)
+  const busy = !!(S.upgBusy[x.ip] || (!queued && p && ["running", "pending"].includes(p.status)) || rbp || rbRun);
+  return {bits, btn, res, busy, dot: x.error ? "orange" : x.security || x.reboot_since ? "yellow" : "green"};
 }
 
 // One machine's reboot: the button (Reboot, Checking…, Approve, Rebooting…) and what the last
@@ -3924,7 +3851,6 @@ function rebootState(d, ip, x) {
 // A machine's Docker containers (containers.py), closed until tapped: what each one runs, and what
 // the morning check made of it. lanowl tells you; an Update is yours to approve — it pulls, recreates,
 // checks the container answers, and puts the old image back by itself if it does not (`container_update`).
-const CTR_TAG = {red: "c-red", orange: "c-orange", gray: "c-gray", green: "c-green"};
 function ctrHtml(d, x) {
   const cs = x.containers || [];
   if (!cs.length) return "";
@@ -3942,7 +3868,7 @@ function ctrHtml(d, x) {
       : recent && p.status === "done" ? `<span class="v c-green" style="flex-basis:100%;white-space:pre-line;color:var(--ct)">✓ ${esc(o.result || "done")}</span>`
       : recent && ["failed", "skipped"].includes(p.status) ? `<span class="v c-red" style="flex-basis:100%;white-space:pre-line;color:var(--ct)">✗ ${esc(o.error || o.check || "it did not work")}</span>` : "";
     return `<li><b>${esc(c.name)}</b><span class="v">${esc(c.image)}${c.service ? " · compose service: " + esc(c.service) : ""}</span>`
-      + `<span class="v ${CTR_TAG[c.dot] || "c-gray"}" style="color:var(--ct)">${esc(c.words)}</span>`
+      + `<span class="v c-${c.dot || "gray"}" style="color:var(--ct)">${esc(c.words)}</span>`
       + (c.health && c.health !== "healthy" ? `<span class="tagx c-orange">${esc(c.health)}</span>` : "")
       + (c.advisories || []).map(a => `<span class="tagx ${a.level === "critical" ? "c-red" : "c-orange"}" title="${esc(a.summary || "")}">${esc(a.id)}</span>`).join("")
       + btn + (c.hint && !btn ? `<code class="v">${esc(c.hint)}</code>` : "") + res + (c.apps ? appsHtml(c, x.ip) : "") + `</li>`;
@@ -4321,15 +4247,23 @@ async function loadHist() {
 // doing and its four numbers, the 24h chart, the week and its ups & downs, then Manage (the
 // Monitoring switch first), Security, Ask, and Details at the very end.
 // What waits for you on one machine, on top of its sheet whatever the tab: an approval, a
-// changed ssh host key, its findings not accepted, an update when no finding says it already
+// changed ssh host key, its findings not accepted, and its updates as ONE card (its security
+// updates and its other updates are never two cards): the most serious of the
+// update check's findings about its software, the machine's update state and its Update button.
+// Accept takes that finding; what else waits shows in its place.
 function waitHtml(d, ip) {
   const items = secItems(d, true).filter(v => v.ip === ip && !v.dis);
   const hk = (d.hostkeys || []).filter(v => v.ip === ip), ps = ((d.actions || {}).pending || []).filter(p => p.ip === ip && p.status === "pending");
   const x = ((d.updates || {}).hosts || []).find(v => v.ip === ip);
-  const parts = ps.map(propHtml).concat(hk.map(hkHtml), items.map(nitHtml));
-  if (x && maintNeed(x) && !items.some(v => v.area === "maint" || /^(esxi|ros|rlk|secupd):/.test(v.key || ""))) {
-    const m = machineState(d, x);
-    parts.push(`<div class="nit c-blue" data-ip="${esc(ip)}" data-focus="manage"><div class="k">Maintenance</div><div class="t">${esc(cap(updWord(x)[1]))}</div><div class="m">${esc(m.bits.join(" · "))}</div>${m.res}${m.btn ? `<div class="ibtns">${m.btn}</div>` : ""}</div>`);
+  const soft = v => v.from.startsWith("the update check") && SOFTK.test(v.key || ""), ups = items.filter(soft);
+  const parts = ps.map(propHtml).concat(hk.map(hkHtml), items.filter(v => !soft(v)).map(nitHtml));
+  if (ups.length || (x && maintNeed(x))) {
+    const f = ups[0], m = x ? machineState(d, x) : null;
+    // without the machine's state (not in the update check's hosts), each finding is said instead
+    const said = m ? m.bits : ups.slice(1).map(v => v.text);
+    parts.push(`<div class="nit c-${f && f.top ? nitTone(f) : "blue"}" data-ip="${esc(ip)}" data-focus="manage"><div class="k">${f ? "Updates" : "Maintenance"}</div><div class="t">${esc(f ? f.text : cap(updWord(x)[1]))}</div>
+      <div class="m">${esc([f && f.from, ...said].filter(Boolean).join(" · "))}</div>${f && f.sub ? `<div class="rs clamp" data-act="more">${esc(f.sub)}</div>` : ""}${m ? m.res : ""}
+      <div class="ibtns">${m && m.btn || ""}${f ? nitBtns(f) : ""}</div></div>`);
   }
   return parts.length ? `<div class="sh">Waiting on you <span class="r">${parts.length}</span></div><div class="card nbox">${parts.join("")}</div>` : "";
 }
@@ -4362,7 +4296,7 @@ function renderSheet() {
     ["sec", "Security", secOpen ? "red" : ""], ["details", "Details", ""]];
   let h = `<div class="shd" id="shd"><div class="grab"></div><div class="shd-row">${s ? `<span class="sd c-${DSTATE[s][1]}"></span>` : ""}
     <h2 id="sh-title">${esc(name)}</h2>${x ? `<button class="ren" type="button" data-act="rename" data-rip="${esc(ip)}" aria-label="Rename" title="Rename">${ic("compose")}</button>` : ""}<button class="ren" type="button" data-act="devset" aria-label="Its settings" title="Its settings">${ic("gear")}</button><button class="x" data-act="close" aria-label="Close">${ic("x")}</button></div>
-    <div class="shchips">${chips}</div><div class="stabs" role="tablist" aria-label="Sections">${tabs.map(([k, l, c]) => `<button type="button" role="tab" data-act="stab" data-st="${k}" aria-selected="${k === T}">${l}${c ? `<span class="sd c-${c}"></span>` : ""}</button>`).join("")}</div></div><div id="sx-top"></div>`;
+    <div class="shchips">${chips}</div><div class="stabs" role="tablist" aria-label="Sections">${tabs.map(([k, l, c]) => `<button type="button" role="tab" data-act="stab" data-st="${k}" aria-selected="${k === T}">${l}${c ? `<span class="sd c-${c}"></span>` : ""}</button>`).join("")}</div></div>`;
   h += wait;
   let monRow = "";
   if (T === "overview") {
@@ -4401,13 +4335,13 @@ function renderSheet() {
     // What happened: its own seven days from the Timeline — outages, messages, log checks that
     // name it, its configuration's changes, actions, the owl's words (10-08: "a click on a
     // warning, logs, etc. opens the device sheet but with also everything happened")
-    h += `<div id="sx-what"></div>` + whatHtml(d, ip, lbx);
+    h += `` + whatHtml(d, ip, lbx);
   } else if (T === "maint") {
-    h += `<div id="sx-manage" data-tid="manage"></div>` + (manageHtml(d, ip, "") || `<div class="sh">Maintenance</div><div class="list"><div class="empty">Its updates are not checked, it is not backed up, and lanowl does not reboot it.</div></div>`);
+    h += `<div data-tid="manage"></div>` + (manageHtml(d, ip, "") || `<div class="sh">Maintenance</div><div class="list"><div class="empty">Its updates are not checked, it is not backed up, and lanowl does not reboot it.</div></div>`);
   } else if (T === "sec") {
-    h += `<div id="sx-sec"></div>` + (secH || `<div class="sh">Security</div><div class="list"><div class="empty">Nothing found on it.</div></div>`);
+    h += `` + (secH || `<div class="sh">Security</div><div class="list"><div class="empty">Nothing found on it.</div></div>`);
   } else {
-    h += `<div id="sx-details"></div>` + detailsHtml();
+    h += `` + detailsHtml();
   }
   const keepY = $("sheet").scrollTop;
   const rebuilt = put("sheet-in", h);
@@ -4808,7 +4742,7 @@ function renderScore(d) {
 document.addEventListener("click", async e => {
   // .tab, not any [data-tab]: <body> carries data-tab too (the CSS keys on it), so every tap
   // outside a button used to land on "the current tab again" and scroll the page to the top
-  const t = e.target.closest(".tab[data-tab],[data-pi],[data-askp],[data-ip],[data-wan],[data-act],[data-filter],[data-sort],[data-tlf],[data-pane],[data-suggest],a[href^='#']");
+  const t = e.target.closest(".tab[data-tab],[data-pi],[data-askp],[data-ip],[data-wan],[data-act],[data-filter],[data-sort],[data-tlf],[data-suggest],a[href^='#']");
   if (!t) return;
   // a click on something of its own inside a row — an expander, its lines, a link, a field, a
   // text being selected — is that thing's, never the row's too ("What changed, line by line"
@@ -4824,7 +4758,6 @@ document.addEventListener("click", async e => {
   if (t.dataset.sort) { S.sort = t.dataset.sort; save("dsort", S.sort); renderDevices(S.d); return; }
   // a filter chip; a story's line with data-tlf is a jump (data-act="tlgo"), handled below
   if (t.dataset.tlf && !t.dataset.act) { S.tlf = t.dataset.tlf; save("tlf", S.tlf); renderLog(S.d); return; }
-  if (t.dataset.pane) { S.pane = t.dataset.pane; save("pane", S.pane); renderLog(S.d); return; }
   if (t.dataset.suggest) { $("askq").value = t.dataset.suggest; autosize(); $("askq").focus(); return; }
   if (t.dataset.ip) { openSheet(t.dataset.ip, t.dataset.focus); return; }
   if (t.dataset.wan) { openWan(t.dataset.wan); return; }
