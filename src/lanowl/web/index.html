@@ -410,6 +410,7 @@ html.kb .askside,html.kb .askseg{display:none}
 .tls .t{flex:1;min-width:0;overflow-wrap:anywhere}
 .tls .why{flex:none;color:var(--ink3);font-size:12px;white-space:nowrap}
 .tls.hot .t{color:var(--red-t)}
+.tlsm{padding-left:21px;margin:-2px 0 4px}.tlsm .tlt{margin-top:2px;font-size:12.5px}
 @media (hover:hover){.tls:hover .t{color:var(--blue-t)}}
 @media (max-width:560px){.tls{flex-wrap:wrap}.tls .why{width:100%;padding-left:21px}}
 .tlp{display:flex;gap:6px;align-items:flex-start;margin-top:5px;background:none;border:0;padding:0;font-size:12.5px;color:var(--blue-t);text-align:left;cursor:pointer}
@@ -1837,7 +1838,7 @@ function renderStatus(d) {
 // updates, devices on a network for the first time. Nothing else is on it.
 // what a security item is part of (timeline.story_index): "your own setup work", not a lone critical
 const storyOf = x => x.sid ? (((S.d || {}).stories || {}).cfg || {})[x.sid] : null;
-const storyLine = po => po ? `<div class="m pof">${ic("link")}Part of the story of ${esc(po.name)}, which joined ${esc(hmd(po.ts, NOW))} · ${esc(po.why)}</div>` : "";
+const storyLine = po => po ? `<div class="m pof">${ic("link")}${po.kind === "work" ? esc(cap(poText(po, NOW))) : `Part of the story of ${esc(po.name)}, which joined ${esc(hmd(po.ts, NOW))}`} · ${esc(po.why)}</div>` : "";
 function nitHtml(x) {
   const c = x.sev === "critical" ? "red" : x.sev === "high" ? "orange" : "yellow";
   const upd = String(x.from || "").startsWith("the update check");
@@ -2219,7 +2220,7 @@ async function loadTimeline() {
   TL.busy = true;
   try {
     const j = await (await fetch("/api/timeline", {cache: "no-store"})).json();
-    if (j.ok) { TL.d = j; TL.err = ""; } else TL.err = j.error || "not read";
+    if (j.ok) { TL.d = j; TL.err = ""; tlIndex(j); } else TL.err = j.error || "not read";
   } catch (e) { TL.err = "not read — is lanowl running?"; }
   TL.at = Date.now(); TL.busy = false;
   if (S.d) renderLog(S.d);
@@ -2229,14 +2230,39 @@ async function loadTimeline() {
 if (S.tlf === "chk") S.tlf = "sec";
 const TLF = [["all", "Everything"], ["out", "Outages"], ["wan", "Internet"], ["sec", "Security & logs"], ["owl", "The owl"],
              ["new", "New devices"], ["act", "Actions"], ["tg", "Messages"]];
-const tlType = x => ({incident: "out", wan: "wan", security: "sec", check: "sec", config: "sec", owl: "owl", action: "act",
-                      refused: "act", rename: "act", telegram: "tg", new_device: "new"})[x.type];
+const tlType = x => ({incident: "out", wan: "wan", security: "sec", check: "sec", config: "sec", configs: "sec", owl: "owl", action: "act",
+                      story: "act", refused: "act", rename: "act", telegram: "tg", new_device: "new"})[x.type];
 // Everything is everything (the owner, 10-08): routine rows are drawn quiet, never left out.
 // Only a message that sits under its own event is not drawn twice; the Messages filter has them all.
 const quietIt = x => (x.type === "incident" && x.cat !== "down") || (x.type === "check" && !x.problem)
   || (x.type === "config" && ["low", "none"].includes(x.risk)) || (x.type === "owl" && x.health === "ok")
   || x.type === "telegram" || x.type === "refused";
-const shownIn = (x, f) => f === "all" ? !(x.type === "telegram" && x.attached) : tlType(x) === f;
+// One event, one row: a row drawn inside another (`in`: the owner's work, an action's
+// repeats, one configuration read, the security item a log check raised) is drawn there, and
+// on its own only where that row is not shown (an outage of the work under Outages).
+function tlIndex(j) {
+  TL.idx = new Map(); TL.kids = new Map();
+  for (const x of j.items) { const k = tlId(x); if (k != null) TL.idx.set(k, x); }
+  for (const x of j.items) if (x.in) { if (!TL.kids.has(x.in)) TL.kids.set(x.in, []); TL.kids.get(x.in).push(x); }
+  for (const v of TL.kids.values()) v.sort((a, b) => a.ts - b.ts);
+}
+const tlHost = x => x && x.in && TL.idx ? TL.idx.get(x.in) || null : null;
+const tlKids = x => (TL.kids && TL.kids.get(tlId(x))) || [];
+// `inView`: the rows the site picked keeps — a host that is not one of them hides nothing
+const shownIn = (x, f, inView = () => true) => {
+  if (f === "all" ? x.type === "telegram" && x.attached : tlType(x) !== f) return false;
+  for (let h = tlHost(x); h; h = tlHost(h)) if ((f === "all" || tlType(h) === f) && inView(h)) return false;
+  return true;
+};
+// the row a jump to `id` lands on: its own, or the row it is drawn in
+function tlFind(root, id) {
+  for (let k = id, x = TL.idx && TL.idx.get(id); k != null; x = tlHost(x), k = x ? tlId(x) : null) {
+    const el = root.querySelector(`[data-tid="${CSS.escape(k)}"]`);
+    if (el) return el;
+    if (!x) break;
+  }
+  return null;
+}
 // The sites a text names: the devices in it by their address (a label is "Name (ip)") or by
 // their name. An address counts when it is a watched device, on a site's network, or private:
 // an outside one (an attacker's, in a log line) is no site's. A router log is the router's.
@@ -2270,6 +2296,8 @@ const rowSites = (d, x) => {
 };
 function tlSite(d, x) {
   if (S.site === "all") return true;
+  // a row that holds others is on a site when one of them is
+  if (x.type === "story" || x.type === "configs") return tlKids(x).some(k => tlSite(d, k));
   if (x.type === "telegram" || x.type === "owl") return rowSites(d, x).has(S.site);
   if (x.type === "incident") return x.members.some(m => siteOf(d, m.ip) === S.site);
   if (x.type === "rename" && x.site) return x.site === S.site;
@@ -2285,9 +2313,78 @@ const causeText = c => `after #${c.id} ${c.title}${c.label ? " on " + c.label.sp
 // a time beside another: the day only when it differs
 const hmd = (ts, ref) => sameDay(ts, ref) ? hm(ts) : `${wd(ts)} ${hm(ts)}`;
 const RISKW = {critical: "critical", high: "high", low: "low", none: "no real change"};
-const tgLine = (m, ref) => `<div class="tlt">${ic("send")}<span>${esc(hmd(m.ts, ref))} ${esc(sentTo(m))}: ${esc(m.text)}</span></div>` +
+// a message under its event says what it said, not only its title ("🔴 CRITICAL" alone said nothing)
+const tgLine = (m, ref) => `<div class="tlt">${ic("send")}<span>${esc(hmd(m.ts, ref))} ${esc(sentTo(m))}: ${esc(m.text)}${m.gist ? ` · ${esc(noCall(m.gist))}` : ""}</span></div>` +
   (m.full ? `<details class="pkl" data-how="${esc("tgm:" + m.ts)}"${CH.how.has("tgm:" + m.ts) ? " open" : ""}><summary>The whole message${ic("chev")}</summary><div class="bub" style="margin-top:6px"><div class="t">${tg(m.full)}</div></div></details>` : "");
-const partOf = (x) => x.part_of ? `<button class="tlp" type="button" data-act="tlgo" data-id="${esc(x.part_of.id)}">${ic("link")}part of the story of ${esc(x.part_of.name)}, ${esc(hmd(x.part_of.ts, x.ts))} · ${esc(x.part_of.why)}</button>` : "";
+// what a row is part of: a new device's story, or the owner's work that ran on it before
+const poText = (p, ref) => p.kind === "work"
+  ? (p.b ? `after your work of ${hmd(p.ts, ref)}–${hm(p.b)}` : `after ${p.name}, ${hmd(p.ts, ref)}`)
+  : `part of the story of ${p.name}, ${hmd(p.ts, ref)}`;
+const partOf = (x) => x.part_of ? `<button class="tlp" type="button" data-act="tlgo" data-id="${esc(x.part_of.id)}">${ic("link")}${esc(poText(x.part_of, x.ts))} · ${esc(x.part_of.why)}</button>` : "";
+// a row of the owner's work drawn on its own (under its filter, on its device's sheet): back to it
+function inWork(x) {
+  let s = tlHost(x);
+  while (s && s.type !== "story") s = tlHost(s);
+  return s ? `<button class="tlp" type="button" data-act="tlgo" data-id="${esc(s.id)}">${ic("link")}part of your work of ${esc(hmd(s.a, x.ts))}–${esc(hm(s.b))}</button>` : "";
+}
+const RANST = ["done", "failed", "running"];
+const pstw = k => (PST[k.status] || [k.status])[0].toLowerCase();
+// "approved on the dashboard at 10:20 and RUN: <what ran>": what came of it
+const outcome = w => { w = String(w || ""); const i = w.indexOf(": "); return i >= 0 ? w.slice(i + 2) : w; };
+const srcName = x => String(x.source || "").replace(/^(device|host) log /, "").replace(/^router log$/, "the router");
+// the work's actions, by what they were: "Reboot on 3: 2 done, 1 failed", each device's last run
+function workSum(all) {
+  const by = new Map();
+  for (const k of [...all].sort((a, b) => a.asked - b.asked)) {
+    if (!RANST.includes(k.status)) continue;
+    const t = k.title || k.action;
+    if (!by.has(t)) by.set(t, new Map());
+    by.get(t).set(k.ip, k.status);
+  }
+  const out = [...by].map(([t, m]) => {
+    const v = [...m.values()], c = s => v.filter(x => x === s).length;
+    return `${t} on ${v.length}: ` + (new Set(v).size === 1 ? v[0] : RANST.filter(c).map(s => `${c(s)} ${s}`).join(", "));
+  });
+  const nr = all.filter(k => !RANST.includes(k.status)).length;
+  if (nr) out.push(`${nr} not run`);
+  return out;
+}
+// an action and its repeats, in a line of the work's list
+function actLine(a, ref) {
+  const rest = tlKids(a).filter(k => k.type === "action");
+  return `<button class="tls" type="button" data-act="openprop" data-pid="${esc(a.id)}">${ic("bolt")}<span class="t">${esc(hmd(a.asked, ref))} #${esc(a.id)} ${esc(a.title || a.action)}${a.label ? " — " + esc(a.label.split(" (")[0]) : ""}: ${esc(pstw(a))}${rest.length ? esc(", then " + rest.map(k => `#${k.id} ${pstw(k)}`).join(", ")) : ""}</span></button>`;
+}
+// what happened around the work, one line each, said as "after", never "because"
+function storyPart(d, k, s) {
+  let i = "list", t = "", why = "", hot = false, attr = "";
+  if (k.type === "incident") {
+    const ms = k.members, n = ms.length;
+    i = "down";
+    t = `${n === 1 ? devName(d, ms[0].ip, ms[0].name) + " went down" : n + " devices went down together"}, ${k.open ? "still down" : n === 1 ? "back after " + dur(k.b - k.a) : "all back within " + dur(k.b - k.a)}`;
+    attr = n === 1 ? ` data-ip="${esc(ms[0].ip)}" data-focus="${esc(tlId(k))}"` : ` data-act="tlgo" data-id="${esc(tlId(k))}" data-tlf="out"`;
+  } else if (k.type === "wan") {
+    i = "globe"; t = `${wanw(k.kind)} — ${wanLen(k)}${k.why ? ": " + k.why : ""}`;
+    attr = ` data-wan="${esc(k.ts)}"`;
+  } else if (k.type === "check" || k.type === "security") {
+    const lvl = k.type === "check" ? k.severity : k.sev, ip = k.type === "check" ? logIp(d, k) : k.ip;
+    i = k.type === "check" ? "warn" : "shield"; hot = SEV[lvl] === "red";
+    t = `${srcName(k)}, ${lvl || "warning"}: ${owlFirst(k.summary || k.title)}`;
+    // its security state, as on its own row: folded in the work, never decided by it
+    const sd = k.type === "check" ? k.sec : k;
+    if (sd && (k.type === "security" || k.sec)) t += sd.handled ? ` · handled ${clock(sd.handled.ts)}` : " · to decide, on Security";
+    attr = ip && (d.devices || []).some(v => v.ip === ip) ? ` data-ip="${esc(ip)}" data-focus="${esc(tlId(k))}"`
+      : ` data-act="tlgo" data-id="${esc(tlId(k))}" data-tlf="sec"`;
+  } else if (k.type === "owl") {
+    i = "owl"; t = `The owl: ${k.health || "no verdict"}${owlFirst(k.summary) ? " — " + owlFirst(k.summary) : ""}`;
+    attr = ` data-act="tlgo" data-id="${esc(tlId(k))}" data-tlf="owl"`;
+  }
+  const c = k.cause || k.after;
+  if (c) why = `after #${c.id}`;
+  // and what was said about it: its messages are not drawn anywhere else under Everything
+  const told = (k.told || []).map(m => tgLine(m, s.a)).join("");
+  return `<button class="tls${hot ? " hot" : ""}" type="button"${attr}>${ic(i)}<span class="t">${esc(hmd(k.ts, s.a))} ${esc(t)}</span>${why ? `<span class="why">${esc(why)}</span>` : ""}</button>`
+    + (told ? `<div class="tlsm">${told}</div>` : "");
+}
 const STORYIC = {check: "check", config: "cfg"};
 function storyHtml(x) {
   const st = x.story || [];
@@ -2318,6 +2415,10 @@ function tlRow(d, x, inSheet) {
     t = `${wanw(x.kind)} — ${wanLen(x)}`;
     m.push(x.cause ? `${causeText(x.cause)}: expected, not a fault` : "",
       x.cause && x.where === "unknown" ? "" : x.why || "");
+    // the same drop seen twice (a blip while the router switched links): one row
+    for (const a of x.also || []) m.push(a.kind === "blip" ? `no internet for ${wanLen(a)} of it`
+      : a.kind === "main-outage" ? `the ${LK().main} down for ${dur(a.s)} of it` : `${wanw(a.kind).toLowerCase()} for ${wanLen(a)} of it`);
+    for (const msg of x.told || []) more += tgLine(msg, x.ts);
     attr = ` data-wan="${esc(x.ts)}"`;
   } else if (x.type === "telegram") {
     ico = "blue"; i = "send"; t = x.text; m.push(sentTo(x), x.attached ? "also under the event it is about" : "");
@@ -2346,12 +2447,45 @@ function tlRow(d, x, inSheet) {
     if (noCall(x.summary).length > first.length + 2) { const id = "owl:" + x.ts; more += `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>All it said${ic("chev")}</summary><div class="rs" style="margin-top:4px">${linkify(d, noCall(x.summary))}</div></details>`; }
   } else if (x.type === "action") {
     const st = PST[x.status] || [x.status, "gray"];
-    ico = x.status === "done" ? "green" : x.status === "failed" ? "red" : st[1]; i = "bolt";
+    const ks = [x, ...tlKids(x).filter(k => k.type === "action")].sort((a, b) => a.asked - b.asked);
     t = x.label ? `${x.title} — ${x.label.split(" (")[0]}` : x.title;
-    m.push(`#${x.id} · ${st[0].toLowerCase()}`, `from ${fromWho(x)}`, fromWhere(x));
-    for (const msg of x.told || []) more += tgLine(msg, x.ts);
+    i = "bolt";
+    if (ks.length > 1) {
+      // asked again on the same device soon after: one row, each run inside
+      const ran = ks.filter(k => RANST.includes(k.status)), best = ran.some(k => k.status === "done") ? "done" : ran.length ? ran[ran.length - 1].status : x.status;
+      ico = best === "done" ? "green" : best === "failed" ? "red" : (PST[best] || [0, "gray"])[1];
+      const c = new Map(); [...ks].sort((a, b) => RANST.includes(b.status) - RANST.includes(a.status)).forEach(k => c.set(pstw(k), (c.get(pstw(k)) || 0) + 1));
+      t += ` · ${ks.length} times`;
+      m.push(`#${ks.map(k => k.id).join(", #")}`, [...c].map(([w, n]) => `${n} ${w}`).join(", "), `from ${fromWho(x)}`);
+      more += `<div class="tlstory"><div class="lab">One by one · ${ks.length}</div>` + ks.map(k => `<button class="tls" type="button" data-act="openprop" data-pid="${esc(k.id)}">${ic("bolt")}<span class="t">${esc(hmd(k.ts, x.ts))} #${esc(k.id)} ${esc(pstw(k))}${k.words ? ": " + esc(outcome(k.words)) : ""}</span>${(k.told || []).length ? `<span class="why">${esc(sentTo(k.told[0]))}</span>` : ""}</button>`).join("") + `</div>`;
+    } else {
+      ico = x.status === "done" ? "green" : x.status === "failed" ? "red" : st[1];
+      m.push(`#${x.id} · ${st[0].toLowerCase()}`, `from ${fromWho(x)}`, fromWhere(x));
+      for (const msg of x.told || []) more += tgLine(msg, x.ts);
+    }
     // tapped: the action itself — its steps, what it found — not the device (10-08)
     attr = ` data-act="openprop" data-pid="${esc(x.id)}" role="button" tabindex="0"`;
+  } else if (x.type === "story") {
+    // the owner's work, one story: its actions, and what came right after them
+    const ks = tlKids(x), acts = ks.filter(k => k.type === "action").sort((a, b) => a.asked - b.asked), parts = ks.filter(k => k.type !== "action");
+    const all = acts.flatMap(a => [a, ...tlKids(a).filter(k => k.type === "action")]);
+    ico = parts.some(k => SEV[k.type === "check" ? k.severity : k.sev] === "red") ? "red" : "indigo"; i = "bolt";
+    const nd = new Set(all.map(k => k.ip).filter(Boolean)).size;
+    t = `Your work, ${hm(x.a)}–${hmd(x.b, x.a)}: ${all.length} action${all.length === 1 ? "" : "s"} on ${nd} device${nd === 1 ? "" : "s"}`;
+    m.push(...workSum(all));
+    if (parts.length) more += `<div class="tlstory"><div class="lab">Around it · ${parts.length}</div>${parts.map(k => storyPart(d, k, x)).join("")}</div>`;
+    const id = "wk:" + x.id;
+    more += `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>The ${all.length} action${all.length === 1 ? "" : "s"}, one by one${ic("chev")}</summary><div class="tlstory">${acts.map(a => actLine(a, x.a)).join("")}</div></details>`;
+  } else if (x.type === "configs") {
+    // what one configuration read found, one row: each change a line, opening its device
+    const ks = tlKids(x), names = [...new Set(ks.map(k => k.name))];
+    const RK = {critical: 0, high: 1, low: 2, none: 3}, top = ks.reduce((b, k) => (RK[k.risk] ?? 2) < (RK[b] ?? 2) ? k.risk : b, "none");
+    const open = ks.filter(k => k.sid && !k.handled).length, hd = ks.filter(k => k.sid && k.handled).length;
+    ico = open ? (top === "critical" ? "red" : "orange") : "gray"; i = "cfg";
+    t = names.length > 1 ? `${names.length} configurations changed: ${names.join(", ")}` : `${names[0]}: its configuration changed`;
+    m.push(`the highest: ${RISKW[top] || top}`, open ? `${open} to decide, on Security` : "", hd ? `${hd} handled` : "", "compared with the day before");
+    more += `<div class="tlstory"><div class="lab">Each change · ${ks.length}</div>` + ks.map(k => `<button class="tls${["critical", "high"].includes(k.risk) && k.sid && !k.handled ? " hot" : ""}" type="button" data-ip="${esc(k.ip)}" data-focus="${esc(k.id)}">${ic("cfg")}<span class="t">${esc(k.name)}, ${esc(RISKW[k.risk] || k.risk || "")}${k.sid ? (k.handled ? " · handled" : " · to decide") : ""}${k.by === "rule" ? " · the rule" : ""}: ${esc(k.what)}</span></button>`).join("") + `</div>`;
+    more += partOf(x);
   } else if (x.type === "rename") {
     i = "compose";
     t = x.to ? `Renamed ${x.from ? `“${x.from}”` : x.mac} → “${x.to}”` : `Name taken back: “${x.from}”`;
@@ -2373,12 +2507,17 @@ function tlRow(d, x, inSheet) {
   } else if (x.type === "check") {
     ico = x.problem ? (SEV[x.severity] === "red" ? "red" : "orange") : "gray"; i = x.problem ? "warn" : "check";
     t = noCall(x.summary); m.push(x.source || "", x.problem ? x.severity : "fine", fKind(x), fDoor(x));
+    // the security item it raised is this row: its state here, under Security to decide
+    if (x.sec) m.push(x.sec.handled ? `handled ${clock(x.sec.handled.ts)}` : "to decide, on Security");
+    if (x.after) m.push(`after #${x.after.id} ${x.after.title || ""} at ${hmd(x.after.ts, x.ts)}`);
     const lip = logIp(d, x);
     if (lip && (d.devices || []).some(v => v.ip === lip)) attr = ` data-ip="${esc(lip)}"`;   // its log's machine
     if (x.problem && x.detail) more = `<div class="rs clamp" data-act="more">${esc(x.detail)}</div>`;
+    for (const msg of x.told || []) more += tgLine(msg, x.ts);
     if ((x.log || []).length) { const id = "chl:" + x.id; more += `<details class="pkl" data-how="${esc(id)}"${CH.how.has(id) ? " open" : ""}><summary>The ${x.log.length} line${x.log.length > 1 ? "s" : ""} it read${ic("chev")}</summary><div class="wlog">${esc(x.log.join("\n"))}</div></details>`; }
     more += partOf(x);
   }
+  more += inWork(x);
   const tid = tlId(x);
   // in a device's own sheet a row is already about it: no row reopens the sheet; elsewhere a
   // row opens its device's sheet AT that row (10-08)
@@ -2439,16 +2578,19 @@ function renderLog(d) {
   }
   if (S.tab === "log" && !TL.busy && Date.now() - TL.at > 60000) loadTimeline();
   const its = TL.d.items.filter(x => tlSite(d, x));
-  const cnt = k => its.filter(x => shownIn(x, k)).length;
+  const inV = new Set(its), inView = h => inV.has(h);
+  const cnt = k => its.filter(x => shownIn(x, k, inView)).length;
   put("tl-filters", TLF.map(([k, t]) => `<button class="chip" type="button" data-tlf="${k}" aria-pressed="${S.tlf === k}">${t} <span class="cnt">${cnt(k)}</span></button>`).join(""));
   put("tl-lanes", tlLanes(d));
-  const shown = its.filter(x => shownIn(x, S.tlf));
+  const shown = its.filter(x => shownIn(x, S.tlf, inView));
   // Today open, every other day one line with its count; inside a day its routine log reads are
   // one line too. A jump to a row opens what holds it.
   const days = new Map();
   for (const x of shown) { const k = dayName(x.ts); if (!days.has(k)) days.set(k, []); days.get(k).push(x); }
   if (S.tlGo) {
-    const x = shown.find(v => tlId(v) === S.tlGo);
+    // a row drawn inside another (the owner's work, one configuration read): that row's day
+    let x = shown.find(v => tlId(v) === S.tlGo);
+    for (let h = x ? null : tlHost(TL.idx && TL.idx.get(S.tlGo)); h && !x; h = tlHost(h)) if (shown.includes(h)) x = h;
     if (x) { const k = dayName(x.ts); if (!tlDayOpen(k)) TLD.flip.has(k) ? TLD.flip.delete(k) : TLD.flip.add(k); if (routineIt(x)) TLD.logs.add(k); }
   }
   let h = "";
@@ -2498,7 +2640,7 @@ function tlGo(id, f = "all") {
   if (!TL.d) toast("Finding it on the Timeline…");
 }
 function tlGoNow() {
-  const el = document.querySelector(`#tl-body [data-tid="${CSS.escape(S.tlGo)}"]`);
+  const el = tlFind($("tl-body"), S.tlGo);
   if (!el) { if (TL.d) S.tlGo = null; return; }
   S.tlGo = null;
   el.scrollIntoView({behavior: "auto", block: "center"});
@@ -4243,11 +4385,15 @@ function whatHtml(d, ip, lbx) {
   if (!TL.d) return `<div class="sh">What happened <span class="r">7 days</span></div><div class="list"><div class="empty">Reading the week…</div></div>`;
   const named = (x, rx) => rx.test([x.summary, x.detail, ...(x.log || [])].join(" "));
   const rx = new RegExp("(^|[^\\d.])" + ip.replace(/\./g, "\\.") + "(?!\\d)");
-  const mine = TL.d.items.filter(x =>
+  const own = TL.d.items.filter(x =>
     x.type === "incident" ? x.members.some(m => m.ip === ip)
     : x.type === "check" ? logIp(d, x) === ip || named(x, rx)
     : x.type === "owl" ? (x.issues || []).some(v => rx.test(String(v.device || "")))
     : ["security", "config", "action", "new_device"].includes(x.type) ? x.ip === ip : false);
+  // a row drawn inside another that is on this sheet too (a repeat in its action, the security
+  // item in its log check) is drawn there, once
+  const has = new Set(own);
+  const mine = own.filter(x => { for (let h = tlHost(x); h; h = tlHost(h)) if (has.has(h)) return false; return true; });
   if (!mine.length) return `<div class="sh">What happened <span class="r">7 days</span></div><div class="list"><div class="empty">${lbx.length ? "Nothing but what the week's bar shows." : "Nothing in seven days."}</div></div>`;
   // opened at a row the fold holds (a tap elsewhere on an item about it): the whole week
   let F = foldWhat(mine, S.whatAll === ip, quietIt);
@@ -4276,7 +4422,7 @@ function sheetFocusNow() {
   if (!f) return;
   // a tab to open at (Maintenance, Security): the tab is the place, nothing to scroll to
   if (f === "manage" || f === "sec") { S.sheetFocus = null; return; }
-  const el = document.querySelector(`#sheet [data-tid="${CSS.escape(f)}"]`);
+  const el = tlFind($("sheet"), f);
   if (!el) { if (TL.d) S.sheetFocus = null; return; }
   S.sheetFocus = null;
   el.scrollIntoView({behavior: "auto", block: "center"});
@@ -4461,7 +4607,8 @@ function cfgRow(c) {
     ${c.sid ? `<div class="fine" style="margin-top:6px">${hd ? `Handled ${esc(clock(hd.ts))}` : "To decide, under Open"}</div>` : ""}</div>`;
 }
 // the changes of one story (timeline.story_index: a route that names a new device, the peer for
-// its network) as one card, its worst first; the rest one by one, the worst first (10-08)
+// its network; or the owner's work that ran on them before the read) as one card, its
+// worst first; the rest one by one, the worst first (10-08)
 const RISKN = {critical: 0, high: 1, low: 2, none: 3};
 function cfgGroups(d, ch) {
   const idx = ((d.stories || {}).cfg) || {}, groups = new Map(), lone = [];
@@ -4478,9 +4625,10 @@ function cfgGroups(d, ch) {
 function cfgStory(x) {
   const g = x.g, cs = [...g.cs].sort((a, b) => (RISKN[a.risk] ?? 2) - (RISKN[b.risk] ?? 2)), top = RISK[cs[0].risk] || RISK.low;
   const open = cs.filter(c => c.sid && !c.handled);
-  return `<div class="nit c-${open.length ? top[0] : "gray"}"><div class="k">The story of ${esc(g.po.name)}, which joined ${esc(hmd(g.po.ts, NOW))} · ${cs.length} change${cs.length > 1 ? "s" : ""}</div>
+  return `<div class="nit c-${open.length ? top[0] : "gray"}"><div class="k">${g.po.kind === "work" ? esc(cap(poText(g.po, NOW))) : `The story of ${esc(g.po.name)}, which joined ${esc(hmd(g.po.ts, NOW))}`} · ${cs.length} change${cs.length > 1 ? "s" : ""}</div>
     ${cs.map(c => `<div class="t" style="font-weight:${c.risk === "critical" || c.risk === "high" ? 600 : 450}"><span class="tagx c-${(RISK[c.risk] || RISK.low)[0]}">${esc((RISK[c.risk] || RISK.low)[1])}</span> ${esc(c.name)}: ${esc(c.what)}</div>`).join("")}
     ${cs[0].why ? `<div class="m">${esc(cs[0].why)}</div>` : ""}
+    <details class="pkl" data-how="${esc("cfgst:" + g.po.id)}"${CH.how.has("cfgst:" + g.po.id) ? " open" : ""}><summary>Each change, line by line${ic("chev")}</summary><div class="nbox" style="margin-top:6px">${cs.map(cfgRow).join("")}</div></details>
     <div class="ibtns">${open.length ? `<span class="fine" style="align-self:center">${open.length} to decide, under Open</span>` : ""}<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(g.po.id)}">${ic("link")}Open the story</button></div></div>`;
 }
 // One comparison's many changes (3 or more on a morning) as one card: the owl's summary above says
@@ -4599,7 +4747,8 @@ document.addEventListener("click", async e => {
   if (t.matches("a[href^='#']")) { e.preventDefault(); setTab(t.getAttribute("href").slice(1)); return; }
   if (t.dataset.filter) { S.filter = S.filter === t.dataset.filter && t.dataset.filter !== "all" ? "all" : t.dataset.filter; renderDevices(S.d); return; }
   if (t.dataset.sort) { S.sort = t.dataset.sort; save("dsort", S.sort); renderDevices(S.d); return; }
-  if (t.dataset.tlf) { S.tlf = t.dataset.tlf; save("tlf", S.tlf); renderLog(S.d); return; }
+  // a filter chip; a story's line with data-tlf is a jump (data-act="tlgo"), handled below
+  if (t.dataset.tlf && !t.dataset.act) { S.tlf = t.dataset.tlf; save("tlf", S.tlf); renderLog(S.d); return; }
   if (t.dataset.pane) { S.pane = t.dataset.pane; save("pane", S.pane); renderLog(S.d); return; }
   if (t.dataset.suggest) { $("askq").value = t.dataset.suggest; autosize(); $("askq").focus(); return; }
   if (t.dataset.ip) { openSheet(t.dataset.ip, t.dataset.focus); return; }
@@ -4612,7 +4761,7 @@ document.addEventListener("click", async e => {
   else if (act === "clrgroup") { S.group = null; renderDevices(S.d); }
   else if (act === "seenall") { SEEN.open = true; renderLog(S.d); }
   else if (act === "lanes") { S.lanes = !S.lanes; save("lanes", S.lanes); renderLog(S.d); }
-  else if (act === "tlgo") tlGo(t.dataset.id);
+  else if (act === "tlgo") tlGo(t.dataset.id, TLF.some(([k]) => k === t.dataset.tlf) ? t.dataset.tlf : "all");
   else if (act === "tlday" || act === "tllogs") {
     const k = t.dataset.day, set = act === "tlday" ? TLD.flip : TLD.logs;
     keepFold(`#tl-body [data-act="${act}"][data-day="${CSS.escape(k)}"]`, null, () => { set.has(k) ? set.delete(k) : set.add(k); renderLog(S.d); });

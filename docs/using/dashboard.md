@@ -116,8 +116,23 @@ of it: the routine rows are drawn quiet, never left out. Today is open; every ot
 line with its count, and a tap opens it. Inside a day the routine log reads, where nothing
 needed you, are one line of their own that opens them all.
 
-Each event carries what was said about it: the message about it sits under it, not apart,
-and says where it went: Telegram, Webhook, both, or Not sent. A new device
+One event is one row. A blip and the main link's drop that overlap are one drop ("no internet
+for ~30s of it"). A log check and the security item it raised are one row, with the item's
+state (to decide, handled). The changes one configuration read found are one row, each change a
+line that opens its device. An action asked again on the same device soon after is one row with
+each run inside.
+
+Your own work is one story. Actions that ran on two devices or more, one after the other, are
+one row, **Your work, 10:12–10:31**: what ran on how many devices and how it ended. Then **Around
+it**, every outage and internet drop that came right after one of its actions, every log check that
+found something on one of its machines in the three hours after an action ran there, and what the
+owl said meanwhile. Each line is said as *after #41*, never as caused by it. **The actions, one by
+one** opens the list. The next configuration read's changes on those machines say they came
+after your work, and Security says it too. A row of the story still shows on its own under its
+filter (an outage under Outages) and on its device's sheet, with a link back to the story.
+
+Each event carries what was said about it: the message about it sits under it, not apart, with
+what it said (not only its title), and says where it went: Telegram, Webhook, both, or Not sent. A new device
 carries what the owl said and **the same story**, the log checks and configuration changes that
 name its address, MAC or name within a day, or a network those name, each saying why it is
 there. A log check opens to the lines it read. An approval says
@@ -150,7 +165,8 @@ What could let someone in. One card, **How exposed the network is**:
 
 Under the card: **What changed** (the configurations' changes of the last 48 hours with the
 owl's reading of each; a morning's many changes are one card, the older ones one line away; a
-story's changes, such as a route that names a new device, are one card; **Compare now** runs
+story's changes, such as a route that names a new device or the changes after your own updates
+of those machines, are one card; **Compare now** runs
 it), **Logs** (how many log checks of the last 48 hours found something, each on the Timeline
 with the lines it read, and each host whose auth log lanowl reads: its connections, its failed
 logins, the ssh scanners counted), and **Handled this week** (the security events you marked
