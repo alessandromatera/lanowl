@@ -198,7 +198,7 @@ its chip next to **All sites**, its devices, and its router's DHCP list with **W
 **Known** ([Remote sites](../setup/sites.md)).
 
 **Make it a site**, on the page of a router in the inventory (kind `mikrotik` or `openwrt`,
-not on the main network): on its dashboard sheet under Manage, and in Settings → Devices.
+not on the main network): on its dashboard sheet's Overview, and in Settings → Devices.
 It opens the site's page, filled in from the router:
 
 - **Name**: the router's group, when it has one of its own; or its name.

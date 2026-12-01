@@ -5,7 +5,7 @@ unplugged) should not page you. Taking it out of the inventory loses the way bac
 `expect_offline` is for gear that sleeps every day, not for a holiday. So pause it.
 
 - **Telegram:** `/pause tv`, or several at once: `/pause tv, boiler, garage door`.
-- **Dashboard:** the device's sheet, Manage, the **Alerts** switch.
+- **Dashboard:** the device's sheet, Overview, the **Alerts** switch.
 
 A paused device is still pinged and graphed, so its history stays true, but nothing about it
 alerts you: no alert, no problem in the digest, no finding from the owl, no share of a group's

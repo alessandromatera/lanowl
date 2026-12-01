@@ -23,7 +23,8 @@ It is closed until you log in: see [Logging in](#logging-in). The **gear** in th
 
 ## Now
 
-What needs you, first.
+What needs you, first: the headline, then **Needs you** right under it. On a computer the
+internet, the owl and the sites sit beside them.
 
 - **The headline** says the state of the network in one line: "Cam Garage is down", "All
   clear", or "All answering · 2 to decide" when every device answers but something waits for
@@ -39,17 +40,20 @@ What needs you, first.
 - **Dropped this week**: under the headline, one grey line, "3 devices dropped at least once
   this week", with **See them on Devices** (the Devices tab, filtered to those devices). It is
   not drawn when none dropped. Scheduled sleep and paused devices do not count.
-- **Groups**: one tile per group, with what is down. A device that is down now and has already
-  dropped earlier in the week says so under its name ("2nd time this week").
+- **Groups**: a tile for each group with something down, saying what. A device that is down now
+  and has already dropped earlier in the week says so under its name ("2nd time this week"). The
+  groups where nothing is down are one line ("11 groups, all answering"); a tap opens their tiles.
 - **Needs you**: proposals waiting for your approval, a device whose ssh host key changed (the
   key lanowl knew, the one it offers now, and **Accept the new key**), the security findings
   that matter (each saying what story it is part of, with **Open the story**), the machines
-  Maintenance has something for (each name opens its sheet at its update), and each device on a
+  Maintenance has something for (each name opens its sheet at its Maintenance tab), and each device on a
   network for the first time by name, with what the owl said of it.
   Buttons that change something are blue with a tick; the ones that only open something end
   with an arrow.
-- **Internet**: online, on the backup line, or down, through which link, the targets' answers,
-  drops and blips in 24 hours, and seven days as a bar. Tap an event to see where it broke.
+- **Internet**: online, on the backup line, or down, through which link, and the day's latest
+  event in one line (tap it to see where it broke). The targets' answers, drops and blips in 24
+  hours, seven days as a bar and the recent events are one tap away, open by themselves while the
+  internet is not fine.
 - **Sites**: each site with its devices answering and its unnamed devices.
 - **The owl**: what it says now (its last audit), what is getting worse this week (its own
   look at the week and the monitor's numbers: the same list the digest carries; gear asleep on
@@ -67,25 +71,32 @@ What needs you, first.
 Every watched device, grouped, with its state now, its latency over 24 hours and seven days
 of answers. **New on your networks** comes first while anything is new: each with what the owl
 said of it, the message that went out, and a note when its name looks like a device you
-watch (the name only: lanowl does not decide they are one device). Filter by site, by what is down, by what went down this week, by what is asleep,
-or sort the least stable first. Under the list: each site's DHCP devices that nobody watches,
-with **Watch** and **Known**, and every named service. **Watch** writes the device into
+watch (the name only: lanowl does not decide they are one device). Each device says under its
+name what waits for you on it: **To approve**, **Host key**, **Security**, **Update** or **Not
+read**. Filter by site, by what waits for you, by what is down, by what went down this week, by
+what is asleep, or sort the least stable first. Under the list: each site's DHCP devices that
+nobody watches, with **Watch** and **Known**, and the named services (one line that opens them,
+open by itself while one fails). **Watch** writes the device into
 `inventory.yaml` (after a sheet that names the change) and pings it at once: it is on the page
 when the sheet closes, no restart needed. **Known** only stops it counting as unknown.
 
-Tap a device for its sheet (centered on a computer, rising from the bottom on a phone). Tap
-a warning, a log check or a configuration change anywhere, and its machine's sheet opens at that
-item, under **What happened**; tap an update, and it opens at **Manage**, the list of what the
-update would install already open:
+Tap a device for its sheet (centered on a computer, rising from the bottom on a phone). On top,
+whichever tab is open, **Waiting on you**: what it is waiting for, with its buttons (an
+approval, a changed host key, its findings not accepted, an update). Then five tabs, and the
+sheet opens at what you tapped: an update at Maintenance, a security finding at Security, a
+warning, a log check or a configuration change at History, on that item.
 
 - **Overview**: down since when, the share of answers in 24 hours and seven days, its
-  outages, a latency chart with lost probes, seven days as a bar.
-- **What happened**: its own seven days, by day: outages, the messages about them, the log checks
+  outages, a latency chart with lost probes, seven days as a bar, and its **Alerts** switch, to
+  pause it (still pinged and graphed, no alerts: [Pausing a device](pausing.md); Telegram is
+  told).
+- **History**: its own seven days, by day: outages, the messages about them, the log checks
   that name it, its configuration's changes, actions, and the owl's verdicts that named it. A
   long week shows the newest five that matter; **Show all** opens the whole week in place.
-- **Manage**: its **Alerts** switch, to pause it (still pinged and graphed, no alerts:
-  [Pausing a device](pausing.md); Telegram is told), and the actions its kind allows, such as
-  Reboot or Update, each confirmed in a sheet that says what runs.
+- **Maintenance**: its updates (the list of what an update would install, its containers, how
+  to update it by hand), its reboot and its backup, each confirmed in a sheet that says what runs.
+- **Security**: the review's findings on it and the update check's, the accepted ones with
+  their **Undo**, and its matches in the monthly scan.
 - **Details**: its checks, its kind, its login type, and what lanowl may do with it and why
   not.
 - The pencil renames it. The inventory's name stays underneath.
@@ -155,7 +166,7 @@ Updates, reboots, backups and the monthly scan, what needs you first.
 
 - **To update**: each machine with something to install (updates, a newer RouterOS, ESXi or
   firmware, a container, package lists too old to say) or a reboot pending, with **Update**,
-  **Approve** or **Reboot** where they apply. A tap opens its sheet at Manage.
+  **Approve** or **Reboot** where they apply. A tap opens its sheet at its Maintenance tab.
 - **Not read**: a machine the check could not read, and why.
 - **Everything else**, folded: the machines up to date, and those not checked (no update feed
   for them, or backed up only).

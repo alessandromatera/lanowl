@@ -175,6 +175,10 @@ button.row:active,a.row:active{background:var(--fill)}
 .ssum{margin:8px 0 0;color:var(--ink2);font-size:15px;max-width:66ch}
 .gtiles{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px}
 .status .gtiles{border-top:1px solid var(--sep);padding-top:16px}
+/* the groups that all answer, folded in the headline's card */
+.status details.gfold{margin:14px -16px -16px}
+.status details.gfold>summary{min-height:46px}
+.status details.gfold .gtiles{border-top:0;margin:0;padding:0 16px 16px}
 .gt{border:1px solid var(--sep);border-radius:10px;padding:9px 11px;background:var(--bg);cursor:pointer;min-width:0}
 @media (hover:hover){.gt:hover{border-color:var(--ink3)}}
 .gt.c-red,.gt.c-orange{border-color:color-mix(in srgb,var(--c) 45%,var(--sep));background:color-mix(in srgb,var(--c) 8%,var(--card))}
@@ -271,6 +275,7 @@ button.lrow{cursor:pointer}
 .dn .dnm,.dn .dip{display:block}
 .dn .dnm{font-size:15.5px;font-weight:550;overflow-wrap:anywhere}
 .dn .dip{font-size:12.5px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dn .dwait{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
 .dsite{grid-area:site;display:none;font-size:13px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dnow{grid-area:now;text-align:right;font-size:14px;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
 .dnow small{color:var(--ink2);font-weight:500}
@@ -299,6 +304,13 @@ button.lrow{cursor:pointer}
 .shchip{display:inline-flex;align-items:center;height:24px;padding:0 8px;border-radius:6px;background:var(--fill);font-size:12.5px;font-weight:600;color:var(--ink2);white-space:nowrap}
 .shchip.warn{background:color-mix(in srgb,var(--orange) 14%,transparent);color:var(--orange-t)}
 .shchip.mono{font-weight:500}
+/* the device sheet's tabs, in its sticky header */
+.stabs{display:flex;gap:2px;overflow-x:auto;margin:8px -6px -10px;scrollbar-width:none}
+.stabs::-webkit-scrollbar{display:none}
+.stabs button{border:0;background:none;padding:8px 8px 10px;font-size:14px;font-weight:600;color:var(--ink2);border-bottom:2px solid transparent;white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.stabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--ink)}
+.stabs .sd{width:7px;height:7px;box-shadow:none}
+@media (hover:hover){.stabs button:hover{color:var(--ink)}}
 .jumps{display:flex;gap:16px;margin-top:10px;font-size:13.5px;font-weight:600}
 .jumps button{border:0;background:none;padding:4px 0;color:var(--ink2)}
 @media (hover:hover){.jumps button:hover{color:var(--ink)}}
@@ -511,6 +523,11 @@ details.lf>.lfin{border-top:1px solid var(--sep)}
 
 /* ---- internet ---- */
 .nhead{display:flex;align-items:center;gap:12px}
+/* the internet on Now: its state and its latest event of the day in sight, the rest folded */
+.wline{display:flex;align-items:center;gap:10px;width:100%;margin-top:12px;padding:0;border:0;background:none;text-align:left;color:inherit;font:inherit;font-size:14px;cursor:pointer}
+.wline .sd{width:10px;height:10px;box-shadow:none}
+.card details.nfold{margin:14px -16px -16px}
+.card details.nfold>.lfin{padding:2px 16px 16px}
 .nico{width:44px;height:44px;border-radius:13px;display:grid;place-items:center;flex:none;background:color-mix(in srgb,var(--c) 16%,transparent);color:var(--ct)}
 .nico .ic{width:25px;height:25px}
 .nbig{font-size:21px;font-weight:750;letter-spacing:-.015em;line-height:1.15}
@@ -1117,16 +1134,18 @@ html.modal{overflow:hidden}
        from 1280px two columns, the status, the internet and the network on the left, what
        needs you on the right. The internet right under the status. -->
   <section class="view" id="v-home" role="tabpanel" aria-label="Now">
+    <!-- what needs you right under the headline, on a phone and on a computer; the
+         internet, the owl and the sites beside it (from 1280px) or after it -->
     <div class="gnow">
       <div class="ncol">
         <div id="status" class="o1"></div>
-        <div id="net" class="o2"></div>
-        <div id="model" class="o5"></div>
+        <div id="inbox" class="o2"></div>
+        <!-- paused devices are a choice, not news, but never forgotten -->
+        <div id="pausedlist" class="o3"></div>
       </div>
       <div class="ncol">
-        <div id="inbox" class="o3"></div>
-        <!-- paused devices are a choice, not news, but never forgotten -->
-        <div id="pausedlist" class="o4"></div>
+        <div id="net" class="o4"></div>
+        <div id="model" class="o5"></div>
         <div id="sitescard" class="o6"></div>
       </div>
     </div>
@@ -1148,7 +1167,7 @@ html.modal{overflow:hidden}
     <div id="devlist"></div>
     <div id="sitedhcp"></div>
     <!-- the named services on the network's servers -->
-    <div class="sh">Services</div><div id="services"></div>
+    <div id="services"></div>
   </section>
 
   <!-- the Timeline: the Logbook's four panes and the actions
@@ -1725,9 +1744,17 @@ function weekLine(d) {
   const n = weekDown(d, outages(d), "all").length;
   return n ? `<p class="week"><span>${n} ${n === 1 ? "device" : "devices"} dropped at least once this week.</span><button class="wk-go" type="button" data-act="weekdown">See them on Devices ›</button></p>` : "";
 }
+// The groups: a tile for each group with something not answering; the groups where every device
+// answers are one line, opened in place, never a tile each that says "all answering"
 function tilesHtml(d) {
-  const sh = d.shadowed || {}, O = outages(d), devs = d.devices || [], st = x => devState(x, sh);
+  const sh = d.shadowed || {}, devs = d.devices || [], st = x => devState(x, sh);
   const groups = [...new Set(devs.map(x => x.group))].sort((a, b) => grank(a) - grank(b) || String(a).localeCompare(b));
+  const odd = groups.filter(g => devs.some(x => x.group === g && ["down", "shadow"].includes(st(x)))), fine = groups.filter(g => !odd.includes(g));
+  const sleep = devs.filter(x => fine.includes(x.group) && st(x) !== "up").length;
+  return (odd.length ? groupTiles(d, odd) : "") + (fine.length ? `<details class="lf gfold" data-keep="nowGroups"${load("nowGroups", false) ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">${odd.length ? `${fine.length} more group${fine.length > 1 ? "s" : ""}` : `${fine.length} group${fine.length > 1 ? "s" : ""}`}, ${sleep ? "nothing down" : "all answering"}</span>${sleep ? `<span class="fb">${sleep} asleep on schedule or paused</span>` : ""}</span></summary>${groupTiles(d, fine)}</details>` : "");
+}
+function groupTiles(d, groups) {
+  const sh = d.shadowed || {}, O = outages(d), devs = d.devices || [], st = x => devState(x, sh);
   return `<div class="gtiles">` + groups.map(g => {
     const xs = devs.filter(x => x.group === g), odd = xs.filter(x => st(x) !== "up").sort((a, b) => SORD[st(a)] - SORD[st(b)]);
     const upN = xs.filter(x => st(x) === "up").length;
@@ -1818,7 +1845,8 @@ function nitHtml(x) {
   const po = storyOf(x);
   const cf = x.sid ? ((((S.d || {}).configwatch || {}).changes) || []).find(c => c.sid === x.sid) : null;
   // an update opens its device at Maintenance, its list open
-  const foc = cf ? cf.tid : x.sid ? String(x.sid) : upd && x.area === "maint" || /^(esxi|ros|rlk|secupd|upd|lists|ha|fw|reboot):/.test(x.key || "") ? "manage" : "";
+  const foc = cf ? cf.tid : x.sid ? String(x.sid) : upd && x.area === "maint" || /^(esxi|ros|rlk|secupd|upd|lists|ha|fw|reboot):/.test(x.key || "") ? "manage"
+    : x.from === "the owl's review" || /^(port|cve):/.test(x.key || "") ? "sec" : "";
   return `<div class="nit c-${c}"${x.ip ? ` data-ip="${esc(x.ip)}"${foc ? ` data-focus="${esc(foc)}"` : ""}` : ""}><div class="k">${kind}</div><div class="t">${esc(x.text)}</div><div class="m">${esc(x.from)}</div>
     ${storyLine(po)}${x.sub ? `<div class="rs clamp" data-act="more">${esc(x.sub)}</div>` : ""}
     <div class="ibtns">${x.sid ? `<button class="sbtn chg" type="button" data-act="handle" data-sid="${esc(x.sid)}">${ic("check")}Handled</button>` : ""}${x.can ? `<button class="sbtn chg" type="button" data-act="dismiss" data-fk="${esc(x.also ? x.key + "|" + x.also : x.key)}">${ic("check")}Accept</button>` : ""}${x.fx ? `<button class="sbtn" type="button" data-act="fix" data-fk="${esc(x.fxKey || x.key)}">${ic("compose")}How to fix it</button>` : ""}${po ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(po.id)}">${ic("link")}Open the story</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc("Tell me more about this: " + x.text)}">Ask</button></div></div>`;
@@ -1903,6 +1931,11 @@ function renderNet(d) {
   let h = `<div class="card c-${V[3]}"><div class="nhead"><span class="nico">${ic(V[2])}</span>
     <div style="min-width:0"><div class="nbig">${esc(V[0])}</div><div class="nsub">${esc(V[1])}${ww.state_since && st !== "down" ? " · since " + esc(clock(ww.state_since)) : ""}</div></div>
     ${link && L.failover ? `<span class="route">${esc(link)}</span>` : ""}</div>`;
+  // the day's latest event in one line, one tap from what happened; the targets, the counts, the
+  // week and the recent events folded, open while the internet is not fine
+  const evs = w.events || [], last = evs.slice(-1)[0];
+  if (last && NOW - last.ts < 86400) h += `<button class="wline" type="button" data-wan="${esc(last.ts)}"><span class="sd c-${last.kind === "blackout" ? "red" : last.kind === "blip" ? "yellow" : "orange"}"></span><span class="rt"><b>${esc(wanw(last.kind))} — ${esc(wanLen(last))}</b> · ${esc(clock(last.ts))}${last.why ? " · " + esc(last.why) : ""}</span>${ic("chev", "chev")}</button>`;
+  h += `<details class="lf nfold" data-keep="nowNet"${st === "backup" || st === "down" || load("nowNet", false) ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">The targets, 24 hours, seven days</span></span></summary><div class="lfin">`;
   const t = ww.targets || {};
   if (Object.keys(t).length) h += `<div class="probes">` + Object.entries(t).map(([k, v]) =>
     `<span class="probe c-${v ? "green" : "red"}"><i></i>${esc(k)}${v ? "" : " · no answer"}</span>`).join("") + `</div>`;
@@ -1912,7 +1945,7 @@ function renderNet(d) {
     : !A.on ? "uplink off" : "uplink on" + (A.link ? ", connected" + (A.signal != null ? ` (${A.signal} dBm)` : "") : A.link === false ? ", not connected" : "")
       + (A.net ? ", internet through it" : ", no internet through it"))}${A.story ? `<br>${esc(A.story)}` : ""}</div>`;
   const tile =(v, sub, l1, l2, wts) => `<div class="tile"${wts ? ` data-wan="${esc(wts)}"` : ""}><div class="tv">${v}${sub ? ` <small>${esc(sub)}</small>` : ""}</div><div class="tl">${esc(l1)}<br>${esc(l2)}</div></div>`;
-  const evs = w.events || [], lastB = evs.filter(e => e.kind !== "main-outage").slice(-1)[0];
+  const lastB = evs.filter(e => e.kind !== "main-outage").slice(-1)[0];
   h += `<div class="tiles">` +
     (L.failover ? tile(ww.flaps_24h ?? "—", ww.flaps_24h && ww.last_flap_s != null ? "last " + dur(ww.last_flap_s) : "", cap(L.main) + " drops", "last 24h") : "") +
     tile(ww.blips_24h ?? "—", ww.longest_blip_s ? "≤ " + dur(ww.longest_blip_s) : "", "Short blips", "last 24h") +
@@ -1933,7 +1966,7 @@ function renderNet(d) {
   const rec = evs.slice(-3).reverse();
   if (rec.length) h += `<div class="vizh">Recent<span class="r">tap one for what happened</span></div>` + rec.map(e =>
     `<div class="wrow" data-wan="${esc(e.ts)}"><span class="sd c-${e.kind === "blackout" ? "red" : e.kind === "blip" ? "yellow" : "orange"}"></span><span class="rt"><span class="rn">${esc(wanw(e.kind))} — ${esc(wanLen(e))}</span><span class="rs wrap">${esc(clock(e.ts))}${e.why ? " · " + esc(e.why) : ""}</span></span>${ic("chev", "chev")}</div>`).join("");
-  put("net", `<div class="sh">Internet</div>` + h + `</div>`);
+  put("net", `<div class="sh">Internet</div>` + h + `</div></details></div>`);
 }
 
 // The local model's switch: on Ask's model side. Off: no audits, diagnoses, answers or reviews;
@@ -2104,24 +2137,35 @@ function newDevHtml(d) {
       </span><span class="rbtns">${r.routed === false ? "" : `<button class="rowbtn" type="button" data-act="watch" data-sk="${esc(r.site.key)}" data-mac="${esc(r.mac)}" data-nm="${esc(r.name || "")}">Watch</button><button class="rowbtn" type="button" data-act="known" data-sk="${esc(r.site.key)}" data-mac="${esc(r.mac)}">Known</button>`}${st.id ? `<button class="rowbtn ghost" type="button" data-act="tlgo" data-id="${esc(st.id)}">Story</button>` : ""}</span></div>`;
   }).join("") + `</div>`;
 }
+// What waits for you on each machine, as tags: the Devices row says it, its sheet holds it
+function waitTags(d) {
+  const m = {}, add = (ip, t, c) => { if (ip && !(m[ip] = m[ip] || []).some(v => v[0] === t)) m[ip].push([t, c]); };
+  for (const p of (d.actions || {}).pending || []) if (p.status === "pending") add(p.ip, "To approve", "blue");
+  for (const h of d.hostkeys || []) add(h.ip, "Host key", "orange");
+  for (const x of secItems(d, true)) if (!x.dis && x.ip && x.area !== "dev")
+    x.area === "sec" ? add(x.ip, "Security", x.top ? "red" : "orange") : /^err:/.test(x.key || "") ? add(x.ip, "Not read", "gray") : add(x.ip, "Update", "blue");
+  for (const h of (d.updates || {}).hosts || []) if (maintNeed(h)) add(h.ip, "Update", "blue");
+  return m;
+}
 function renderDevices(d) {
   put("devnew", newDevHtml(d));
-  const sh = d.shadowed || {}, devs = (d.devices || []).filter(x => S.site === "all" || x.site === S.site), O = outages(d);
+  const sh = d.shadowed || {}, devs = (d.devices || []).filter(x => S.site === "all" || x.site === S.site), O = outages(d), W = waitTags(d);
   const flaps = ip => flapsIn(O, ip);
-  const count = {all: devs.length, down: 0, unstable: 0, asleep: 0, paused: 0};
+  const count = {all: devs.length, wait: devs.filter(x => W[x.ip]).length, down: 0, unstable: 0, asleep: 0, paused: 0};
   devs.forEach(x => { const v = devState(x, sh); if (v === "down" || v === "shadow") count.down++; if (v === "asleep") count.asleep++; if (v === "paused") count.paused++; });
   count.unstable = weekDown(d, O, S.site).length;
   const up = devs.filter(x => x.up && !x.paused).length;
   put("dev-sub", devs.length ? `${devs.length} watched · ${up} answering${count.asleep ? ` · ${count.asleep} asleep on schedule` : ""}${count.paused ? ` · ${count.paused} paused` : ""}` : "No sweep yet.");
   put("dev-filters", (S.group ? `<button class="chip" data-act="clrgroup" aria-pressed="true">${esc(GN(S.group))} ${ic("x")}</button>` : "") +
-    [["all", "All"], ["down", "Down"], ["unstable", "Went down this week"], ["asleep", "Asleep"], ["paused", "Paused"]]
-    .filter(([k]) => k !== "paused" || count.paused || S.filter === "paused")
+    [["all", "All"], ["wait", "Waiting on you"], ["down", "Down"], ["unstable", "Went down this week"], ["asleep", "Asleep"], ["paused", "Paused"]]
+    .filter(([k]) => !["paused", "wait"].includes(k) || count[k] || S.filter === k)
     .map(([k, t]) => `<button class="chip" data-filter="${k}" aria-pressed="${S.filter === k}">${t} <span class="cnt">${count[k]}</span></button>`).join("") +
     `<button class="chip" data-sort="${S.sort === "flaky" ? "group" : "flaky"}" aria-pressed="${S.sort === "flaky"}">${ic("list")}Least stable first</button>`);
   const q = S.q.trim().toLowerCase();
   const keep = x => {
     const v = devState(x, sh);
     if (S.group && x.group !== S.group) return false;
+    if (S.filter === "wait" && !W[x.ip]) return false;
     if (S.filter === "down" && !(v === "down" || v === "shadow")) return false;
     if (S.filter === "asleep" && v !== "asleep") return false;
     if (S.filter === "paused" && v !== "paused") return false;
@@ -2137,7 +2181,7 @@ function renderDevices(d) {
       : openDown[x.ip] ? "down " + esc(dur(NOW - openDown[x.ip])) : "down";
     const cls = v === "down" ? " bad" : v === "shadow" ? " warn" : v === "up" ? "" : " dim";
     return `<div class="drow" role="button" tabindex="0" data-ip="${esc(x.ip)}"><span class="sd c-${DSTATE[v][1]}${v === "down" ? " blink" : ""}"></span>
-      <span class="dn"><span class="dnm">${esc(x.name)}</span><span class="dip">${esc(x.ip)}${f ? ` · <span class="flap">↓${f} this week</span>` : ""}</span></span>
+      <span class="dn"><span class="dnm">${esc(x.name)}</span><span class="dip">${esc(x.ip)}${f ? ` · <span class="flap">↓${f} this week</span>` : ""}</span>${W[x.ip] ? `<span class="dwait">${W[x.ip].map(([t, c]) => `<span class="tagx c-${c}">${esc(t)}</span>`).join("")}</span>` : ""}</span>
       <span class="dsite">${esc(siteName(d, x.site))} · ${esc(x.criticality)}</span><span class="dnow${cls}">${val}</span>
       <span class="dspk">${hh ? spark(hh.b) : ""}</span><span class="dstr">${strip(O.m[x.ip] || [], O.t0, O.t1, recFrom(O.rec0, hh ? hh.f7 : HA.d ? null : undefined), "thin")}</span>
       <span class="dpct">${hh && hh.u7 != null ? (hh.u7 >= 99.95 ? "100" : hh.u7.toFixed(1)) + "%" : "—"}</span><span class="dchev">${ic("chev")}</span></div>`;
@@ -3167,11 +3211,12 @@ function renderShell(d) {
 const svcInSite = (d, x) => x.ip ? inSite(d, x.ip) : S.site === "all";
 // svc-site-end
 function renderMore(d) {
-  const s = (d.services || []).filter(x => svcInSite(d, x));
-  put("services", s.length ? `<div class="list">` + s.map(x => `<div class="row"><span class="sd c-${x.ok ? "green" : "red"}"></span>
+  // the named services, one line that opens them all, open by itself while one fails
+  const s = (d.services || []).filter(x => svcInSite(d, x)), bad = s.filter(x => !x.ok);
+  put("services", s.length ? `<div class="sh">Services</div><div class="list"><details class="lf" data-keep="devSvc"${bad.length || load("devSvc", false) ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">${s.length} service${s.length > 1 ? "s" : ""}, ${bad.length ? `${bad.length} failing` : "all answering"}</span></span></summary><div class="lfin">` + s.map(x => `<div class="row"><span class="sd c-${x.ok ? "green" : "red"}"></span>
     <span class="rt"><span class="rn">${esc(x.name)}${x.port ? ` <span class="muted" style="font-weight:400">:${esc(x.port)}</span>` : ""}</span>
-    <span class="rs${x.ok ? "" : " wrap"}">${esc(x.host)}${x.ok ? "" : " · " + esc(x.detail)}</span></span><span class="rv">${esc(x.ok ? x.detail : "failing")}</span></div>`).join("") + `</div>`
-    : `<div class="list"><div class="empty">No named services${S.site === "all" ? "" : " at this site"}.</div></div>`);
+    <span class="rs${x.ok ? "" : " wrap"}">${esc(x.host)}${x.ok ? "" : " · " + esc(x.detail)}</span></span><span class="rv">${esc(x.ok ? x.detail : "failing")}</span></div>`).join("") + `</div></details></div>`
+    : `<div class="sh">Services</div><div class="list"><div class="empty">No named services${S.site === "all" ? "" : " at this site"}.</div></div>`);
 
   const sw = d.sweep || {}, l = d.llm || {};
   const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><span>${esc(v)}</span></div>`;
@@ -3779,7 +3824,7 @@ function manageHtml(d, ip, lead = "") {
   // device has left the DHCP list
   const ws = (d.sites || []).find(s => (s.watched || []).some(w => w.ip === ip));
   if (!x && !bk && !canReboot && !ws && !lead) return "";
-  let h = `<div class="sh">Manage</div><div class="list">` + lead;
+  let h = `<div class="sh">Maintenance</div><div class="list">` + lead;
   if (ws) h += `<div class="row"><span class="sd c-gray"></span><span class="rt"><span class="rn">Watched</span><span class="rs wrap">picked from ${esc(ws.name)}'s DHCP — pinged from here, behind its router</span></span>
     <button class="rowbtn" type="button" data-act="unwatch" data-wip="${esc(ip)}">Stop watching</button></div>`;
   if (x) {
@@ -4001,7 +4046,9 @@ function openSheet(ip, focus) {
     CH.how.add("pk:" + ip);
     if (x && x.ctr_waiting) CH.how.add("ct:" + ip);
   }
-  S.keepAt = 0;
+  const tab = focus === "manage" ? "maint" : focus === "sec" ? "sec" : focus ? "history" : "overview";
+  if (S.sheet === ip && $("sheet").open) { S.stab = tab; S.sheetFocus = focus || null; S.sheetProp = null; renderSheet(); $("sheet").scrollTop = 0; return; }
+  S.stab = tab;
   S.sheet = ip; S.wan = null; S.hist = null; S.histAt = 0; S.histTries = 0; S.sheetProp = null; S.sheetFocus = focus || null;
   if (S.whatAll !== ip) S.whatAll = null;        // another device: its week folded again
   devSetLeave();
@@ -4056,6 +4103,19 @@ async function loadHist() {
 // The sheet's order: what it is
 // doing and its four numbers, the 24h chart, the week and its ups & downs, then Manage (the
 // Monitoring switch first), Security, Ask, and Details at the very end.
+// What waits for you on one machine, on top of its sheet whatever the tab: an approval, a
+// changed ssh host key, its findings not accepted, an update when no finding says it already
+function waitHtml(d, ip) {
+  const items = secItems(d, true).filter(v => v.ip === ip && !v.dis);
+  const hk = (d.hostkeys || []).filter(v => v.ip === ip), ps = ((d.actions || {}).pending || []).filter(p => p.ip === ip && p.status === "pending");
+  const x = ((d.updates || {}).hosts || []).find(v => v.ip === ip);
+  const parts = ps.map(propHtml).concat(hk.map(hkHtml), items.map(nitHtml));
+  if (x && maintNeed(x) && !items.some(v => v.area === "maint" || /^(esxi|ros|rlk|secupd):/.test(v.key || ""))) {
+    const m = machineState(d, x);
+    parts.push(`<div class="nit c-blue" data-ip="${esc(ip)}" data-focus="manage"><div class="k">Maintenance</div><div class="t">${esc(cap(updWord(x)[1]))}</div><div class="m">${esc(m.bits.join(" · "))}</div>${m.res}${m.btn ? `<div class="ibtns">${m.btn}</div>` : ""}</div>`);
+  }
+  return parts.length ? `<div class="sh">Waiting on you <span class="r">${parts.length}</span></div><div class="card nbox">${parts.join("")}</div>` : "";
+}
 function renderSheet() {
   if (S.sheetSet) return;          // the gear's settings are open in it: setDevice draws them
   if (ST.restarting) return;       // as it was until lanowl is back (waitBack)
@@ -4076,59 +4136,71 @@ function renderSheet() {
   const secH = secHtml(d, ip);
   const chips = x ? `<span class="shchip mono">${esc(ip)}</span><span class="shchip">${esc(GN(x.group))}</span><span class="shchip">${esc(siteName(d, x.site))}</span><span class="shchip">${esc(x.criticality)}</span>${x.listed ? `<span class="shchip">in the list: ${esc(x.listed)}</span>` : ""}${unsched ? `<span class="shchip warn">↓${unsched} this week</span>` : ""}`
     : `<span class="shchip mono">${esc(ip)}</span><span class="shchip">${known ? "not a watched device" : "no longer monitored"}</span>`;
-  const jumps = [["Overview", "sx-top"], ["What happened", "sx-what"], ["Manage", "sx-manage"], secH ? ["Security", "sx-sec"] : null, ["Details", "sx-details"]].filter(Boolean);
+  // what waits for you on it first, on every tab; then five tabs instead of one long scroll,
+  // opened at what was tapped (an update: Maintenance; a finding: Security; a Timeline row: History)
+  const T = S.stab || "overview", wait = waitHtml(d, ip);
+  const hasMaint = (((d.updates || {}).hosts || []).find(h => h.ip === ip) || {}), secOpen = secItems(d, true).some(v => v.ip === ip && !v.dis && v.area === "sec");
+  const tabs = [["overview", "Overview", ""], ["history", "History", ""], ["maint", "Maintenance", maintNeed(hasMaint) ? "orange" : ""],
+    ["sec", "Security", secOpen ? "red" : ""], ["details", "Details", ""]];
   let h = `<div class="shd" id="shd"><div class="grab"></div><div class="shd-row">${s ? `<span class="sd c-${DSTATE[s][1]}"></span>` : ""}
     <h2 id="sh-title">${esc(name)}</h2>${x ? `<button class="ren" type="button" data-act="rename" data-rip="${esc(ip)}" aria-label="Rename" title="Rename">${ic("compose")}</button>` : ""}<button class="ren" type="button" data-act="devset" aria-label="Its settings" title="Its settings">${ic("gear")}</button><button class="x" data-act="close" aria-label="Close">${ic("x")}</button></div>
-    <div class="shchips">${chips}</div><div class="jumps">${jumps.map(j => `<button type="button" data-act="jump" data-to="${j[1]}">${j[0]}</button>`).join("")}</div></div><div id="sx-top"></div>`;
-  if (S.sheetSaved === ip && ST.data) h += pendHtml(ST.data);
-  const live = runningNow(d, ip);
-  if (live) h += `<div class="card" style="margin-top:4px"><div style="font-weight:650">#${esc(live.id)} ${esc(live.title)}</div>${liveHtml(live)}</div>`;
+    <div class="shchips">${chips}</div><div class="stabs" role="tablist" aria-label="Sections">${tabs.map(([k, l, c]) => `<button type="button" role="tab" data-act="stab" data-st="${k}" aria-selected="${k === T}">${l}${c ? `<span class="sd c-${c}"></span>` : ""}</button>`).join("")}</div></div><div id="sx-top"></div>`;
+  h += wait;
   let monRow = "";
-  if (s) {
-    const answering = s === "up" || (s === "paused" && x.up);
-    const nowV = answering ? (x.latency_ms != null ? fmtMs(x.latency_ms) + "<small> ms</small>" : "up") : s === "asleep" ? "asleep" : s === "paused" ? "off" : s === "held" ? "rebooting" : "down";
-    const H = S.hist && S.hist.ok ? S.hist : null;
-    const n = H ? H.buckets.reduce((t, b) => t + b[1], 0) : 0, u = H ? H.buckets.reduce((t, b) => t + b[2], 0) : 0;
-    const pct = v => v == null ? "—" : (v >= 99.95 ? "100" : v.toFixed(1)) + "<small>%</small>";
-    const extra = [nSch ? `+${nSch} sched.` : "", nPaus ? `+${nPaus} paused` : ""].filter(Boolean).join(" ");
-    h += `<div class="fine" style="margin:6px 2px 8px;font-size:14px;font-weight:600;color:var(--${DSTATE[s][1]}-t)">${esc(DSTATE[s][0])}${openDown ? (s === "paused" ? " · off since " : " · since ") + esc(clock(openDown.ts)) + " (" + esc(dur(NOW - openDown.ts)) + ")" : ""}</div>
-      <div class="four"><div class="${s === "down" ? "bad" : ""}"><b>${nowV}</b><span>right now</span></div><div><b>${H ? pct(n ? 100 * u / n : null) : "…"}</b><span>answered · 24 h</span></div>
-        <div><b>${H ? pct(H.uptime_7d) : "…"}</b><span>answered · 7 days</span></div><div><b>${unsched}${extra ? `<small> ${esc(extra)}</small>` : ""}</b><span>outages · 7 days</span></div></div>
-      <div class="card"><div class="vizh" style="margin-top:0">Latency · last 24 hours<span class="r">per 15 min</span></div><div class="chart" id="chart">${S.hist ? "" : '<div class="skel"></div>'}</div>
-        <div class="keys" style="margin-top:6px"><span><i style="background:var(--blue);height:3px"></i>average</span><span><i style="background:color-mix(in srgb,var(--blue) 22%,transparent)"></i>up to the worst</span><span><i class="k-warn"></i>probes lost</span><span><i class="k-bad"></i>none answered</span></div></div>`;
-    // The switch: its alerts. Every pause and resume made here is also said on Telegram: a
-    // pause nobody hears about would quietly blind the monitor, logged-in page or not.
-    const P = d.pause || {}, p = (d.paused || []).find(v => v.ip === ip), self = P.self_ip === ip;
-    const expl = self ? "This is lanowl itself — it cannot be paused."
-      : p ? `Paused since ${clock(p.ts)}${p.by ? " from " + (BY[p.by] || p.by) : ""}. Still pinged and graphed, never an alert; the digest only reminds you it is paused. ${cap(pauseNote(p))}.`
-      : `Switched it off on purpose? Pause it: it stays on the graphs, but nothing about it alerts you until you switch this back on.${x.criticality === "critical" ? " It is critical: nothing about it will page you while paused." : ""} Telegram is told either way.`;
-    monRow = `<label class="row mon"><span class="sd c-${p ? "indigo" : "green"}"></span><span class="rt"><span class="rn">Alerts</span><span class="rs wrap">${esc(expl)}</span></span>
-      <span class="sw"><input type="checkbox" id="mon" data-mon="${esc(ip)}" aria-label="Alerts for this device"${p ? "" : " checked"}${self || S.monBusy ? " disabled" : ""}><span></span></span></label>`;
+  if (T === "overview") {
+    if (S.sheetSaved === ip && ST.data) h += pendHtml(ST.data);
+    const live = runningNow(d, ip);
+    if (live) h += `<div class="card" style="margin-top:4px"><div style="font-weight:650">#${esc(live.id)} ${esc(live.title)}</div>${liveHtml(live)}</div>`;
+    if (s) {
+      const answering = s === "up" || (s === "paused" && x.up);
+      const nowV = answering ? (x.latency_ms != null ? fmtMs(x.latency_ms) + "<small> ms</small>" : "up") : s === "asleep" ? "asleep" : s === "paused" ? "off" : s === "held" ? "rebooting" : "down";
+      const H = S.hist && S.hist.ok ? S.hist : null;
+      const n = H ? H.buckets.reduce((t, b) => t + b[1], 0) : 0, u = H ? H.buckets.reduce((t, b) => t + b[2], 0) : 0;
+      const pct = v => v == null ? "—" : (v >= 99.95 ? "100" : v.toFixed(1)) + "<small>%</small>";
+      const extra = [nSch ? `+${nSch} sched.` : "", nPaus ? `+${nPaus} paused` : ""].filter(Boolean).join(" ");
+      h += `<div class="fine" style="margin:6px 2px 8px;font-size:14px;font-weight:600;color:var(--${DSTATE[s][1]}-t)">${esc(DSTATE[s][0])}${openDown ? (s === "paused" ? " · off since " : " · since ") + esc(clock(openDown.ts)) + " (" + esc(dur(NOW - openDown.ts)) + ")" : ""}</div>
+        <div class="four"><div class="${s === "down" ? "bad" : ""}"><b>${nowV}</b><span>right now</span></div><div><b>${H ? pct(n ? 100 * u / n : null) : "…"}</b><span>answered · 24 h</span></div>
+          <div><b>${H ? pct(H.uptime_7d) : "…"}</b><span>answered · 7 days</span></div><div><b>${unsched}${extra ? `<small> ${esc(extra)}</small>` : ""}</b><span>outages · 7 days</span></div></div>
+        <div class="card"><div class="vizh" style="margin-top:0">Latency · last 24 hours<span class="r">per 15 min</span></div><div class="chart" id="chart">${S.hist ? "" : '<div class="skel"></div>'}</div>
+          <div class="keys" style="margin-top:6px"><span><i style="background:var(--blue);height:3px"></i>average</span><span><i style="background:color-mix(in srgb,var(--blue) 22%,transparent)"></i>up to the worst</span><span><i class="k-warn"></i>probes lost</span><span><i class="k-bad"></i>none answered</span></div></div>`;
+      // The switch: its alerts. Every pause and resume made here is also said on Telegram: a
+      // pause nobody hears about would quietly blind the monitor, logged-in page or not.
+      const P = d.pause || {}, p = (d.paused || []).find(v => v.ip === ip), self = P.self_ip === ip;
+      const expl = self ? "This is lanowl itself — it cannot be paused."
+        : p ? `Paused since ${clock(p.ts)}${p.by ? " from " + (BY[p.by] || p.by) : ""}. Still pinged and graphed, never an alert; the digest only reminds you it is paused. ${cap(pauseNote(p))}.`
+        : `Switched it off on purpose? Pause it: it stays on the graphs, but nothing about it alerts you until you switch this back on.${x.criticality === "critical" ? " It is critical: nothing about it will page you while paused." : ""} Telegram is told either way.`;
+      monRow = `<label class="row mon"><span class="sd c-${p ? "indigo" : "green"}"></span><span class="rt"><span class="rn">Alerts</span><span class="rs wrap">${esc(expl)}</span></span>
+        <span class="sw"><input type="checkbox" id="mon" data-mon="${esc(ip)}" aria-label="Alerts for this device"${p ? "" : " checked"}${self || S.monBusy ? " disabled" : ""}><span></span></span></label>`;
+    }
+    const rec7 = recFrom(O.rec0, S.hist && S.hist.ok ? S.hist.first_7d : undefined);
+    h += `<div class="card"><div class="vizh" style="margin-top:0">Last 7 days</div>${strip(segs, O.t0, O.t1, rec7, "thin")}${dayAxis(O.t0, O.t1)}
+      <div class="keys"><span><i class="k-ok"></i>up</span><span><i class="k-bad"></i>down</span><span><i class="k-sched"></i>asleep on schedule</span>${segs.some(v => v.cls === "paus") ? `<span><i class="k-paus"></i>paused</span>` : ""}${rec7 > O.t0 ? `<span><i class="k-nodata"></i>no record</span>` : ""}</div></div>`;
+    const siteRow = x && x.can_site ? `<div class="row"><span class="sd c-gray"></span><span class="rt"><span class="rn">Another network</span><span class="rs wrap">behind this router? Make it a site: its own chip, its devices, its DHCP list</span></span>
+      <button class="rowbtn" type="button" data-act="mksite">Make it a site</button></div>` : "";
+    if (monRow || siteRow) h += `<div class="list">${monRow}${siteRow}</div>`;
+    if ((d.model_switch || {}).on !== false) h += `<button class="btn ghost" data-act="askdev">${ic("chat")}Ask the owl about it</button>`;
+  } else if (T === "history") {
+    // What happened: its own seven days from the Timeline — outages, messages, log checks that
+    // name it, its configuration's changes, actions, the owl's words (10-08: "a click on a
+    // warning, logs, etc. opens the device sheet but with also everything happened")
+    h += `<div id="sx-what"></div>` + whatHtml(d, ip, lbx);
+  } else if (T === "maint") {
+    h += `<div id="sx-manage" data-tid="manage"></div>` + (manageHtml(d, ip, "") || `<div class="sh">Maintenance</div><div class="list"><div class="empty">Its updates are not checked, it is not backed up, and lanowl does not reboot it.</div></div>`);
+  } else if (T === "sec") {
+    h += `<div id="sx-sec"></div>` + (secH || `<div class="sh">Security</div><div class="list"><div class="empty">Nothing found on it.</div></div>`);
+  } else {
+    h += `<div id="sx-details"></div>` + detailsHtml();
   }
-  const rec7 = recFrom(O.rec0, S.hist && S.hist.ok ? S.hist.first_7d : undefined);
-  h += `<div class="card"><div class="vizh" style="margin-top:0">Last 7 days</div>${strip(segs, O.t0, O.t1, rec7, "thin")}${dayAxis(O.t0, O.t1)}
-    <div class="keys"><span><i class="k-ok"></i>up</span><span><i class="k-bad"></i>down</span><span><i class="k-sched"></i>asleep on schedule</span>${segs.some(v => v.cls === "paus") ? `<span><i class="k-paus"></i>paused</span>` : ""}${rec7 > O.t0 ? `<span><i class="k-nodata"></i>no record</span>` : ""}</div></div>`;
-  // What happened: its own seven days from the Timeline — outages, messages, log checks that
-  // name it, its configuration's changes, actions, the owl's words (10-08: "a click on a
-  // warning, logs, etc. opens the device sheet but with also everything happened")
-  h += `<div id="sx-what"></div>` + whatHtml(d, ip, lbx);
-  const siteRow = x && x.can_site ? `<div class="row"><span class="sd c-gray"></span><span class="rt"><span class="rn">Another network</span><span class="rs wrap">behind this router? Make it a site: its own chip, its devices, its DHCP list</span></span>
-    <button class="rowbtn" type="button" data-act="mksite">Make it a site</button></div>` : "";
-  h += `<div id="sx-manage" data-tid="manage"></div>` + manageHtml(d, ip, monRow + siteRow) + `<div id="sx-sec"></div>` + secH;
-  if ((d.model_switch || {}).on !== false) h += `<button class="btn ghost" data-act="askdev">${ic("chat")}Ask the owl about it</button>`;
-  h += `<div id="sx-details"></div>` + detailsHtml();
   const keepY = $("sheet").scrollTop;
   const rebuilt = put("sheet-in", h);
   $("sheet-in").__ip = ip;
   $("sheet").scrollTop = keepY;
   sheetFocusNow();
-  // opened at Manage: it stays in view while the chart and the week arrive above it
-  if (S.keepAt && Date.now() < S.keepAt) { const m = $("sx-manage"); if (m) m.scrollIntoView({behavior: "auto", block: "start"}); }
   // the row just opened at stays in view while what is above it grows (the chart arriving)
   if (LIT.id && Date.now() < LIT.until) { const el = document.querySelector(`#sheet [data-tid="${CSS.escape(LIT.id)}"]`); if (el) el.scrollIntoView({block: "center"}); }
   // Redraw only when the sheet was rebuilt or new history came in — not on every poll, which
   // would drop the tooltip from under a finger.
-  if (s && S.hist && (rebuilt || S.drawn !== S.histAt)) { drawChart(segs); S.drawn = S.histAt; }
+  if (s && T === "overview" && S.hist && (rebuilt || S.drawn !== S.histAt)) { drawChart(segs); S.drawn = S.histAt; }
 }
 
 
@@ -4202,11 +4274,11 @@ function whatHtml(d, ip, lbx) {
 function sheetFocusNow() {
   const f = S.sheetFocus;
   if (!f) return;
+  // a tab to open at (Maintenance, Security): the tab is the place, nothing to scroll to
+  if (f === "manage" || f === "sec") { S.sheetFocus = null; return; }
   const el = document.querySelector(`#sheet [data-tid="${CSS.escape(f)}"]`);
   if (!el) { if (TL.d) S.sheetFocus = null; return; }
   S.sheetFocus = null;
-  // Manage: its title under the sheet's header, the Updates row and its list below it
-  if (f === "manage") { el.scrollIntoView({behavior: "auto", block: "start"}); S.keepAt = Date.now() + 3000; return; }
   el.scrollIntoView({behavior: "auto", block: "center"});
   lightUp(el, el.dataset.tid);
 }
@@ -4556,7 +4628,7 @@ document.addEventListener("click", async e => {
   else if (act === "rnreset") saveRename("");
   else if (act === "modelon") setModel(true);
   else if (act === "askabout") askChat(t.dataset.q || "");
-  else if (act === "jump") { const el = $(t.dataset.to); if (el) el.scrollIntoView({behavior: "smooth", block: "start"}); }
+  else if (act === "stab") { S.stab = t.dataset.st; S.sheetFocus = null; renderSheet(); $("sheet").scrollTop = 0; }
   else if (act === "expand") { S.expanded = !S.expanded; renderModel(S.d); }
   else if (act === "check") {
     // spin at once: the audit only starts after the sweep that runs first

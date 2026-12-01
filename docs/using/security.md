@@ -114,7 +114,7 @@ VM hub (192.168.10.5): container flows-ui (myhome/node-red:latest)
   in node-red-contrib-example; reached from the internet by POST /hook/:id
 ```
 
-Everything else is on the container's row (Manage → Show the containers): "npm packages: 23
+Everything else is on the container's row (its sheet's Maintenance tab → Show the containers): "npm packages: 23
 with known advisories (2 critical, 14 high, 7 medium; 21 with a fix)", and the list, worst
 first, each with what fixes it ("within the ranges already asked for", "update the module
 itself", "its newest version still asks for ws ^7.0.0"), the modules it comes in with, and the
@@ -127,7 +127,7 @@ lanowl changes no package: an update of a palette module can change how your flo
 
 A container whose app has a newer version (a moving tag such as `latest` or `stable-alpine`), run
 by Docker Compose from a public registry, on a machine you let lanowl update (`upgrade` in its
-`manage`, as for apt), gets an **Update** button in the machine's sheet (Manage → Show the
+`manage`, as for apt), gets an **Update** button in the machine's sheet (Maintenance → Show the
 containers), and the owl may propose it too. A pinned tag (`2025.3.1`) is not offered: its tag
 is in your compose file, which lanowl never edits (the hint says what to change). A container
 you built yourself is not offered either: rebuild it.
