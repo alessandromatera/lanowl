@@ -216,15 +216,19 @@ conversation is more than a day old the tab opens on a new, empty chat, with a f
 made from what is happening now (a device that is down, the last internet drop, an open
 security finding); the old conversation is still first in the list.
 
-Beside it, the model's side:
+Beside it (on a phone, one tap away: **The model**), the model's side. First its row: the
+switch that puts the owl to sleep and wakes it, the model's name, when it audits, when it last
+did, and the weekly review. Then four lines, each opening in place:
 
-- **Local model**: the switch that puts the owl to sleep and wakes it, the model's name, when
-  it audits, and when it last did.
 - **Memory**: the notes it keeps. Add, edit or forget them.
-- **Proposed and run**: everything it proposed, what you decided, and what happened.
+- **Proposed and run**: the last five things it proposed, what you decided and what happened,
+  and the rest behind **more**. It opens by itself while one waits for you or is running.
 - **Track record**: each diagnosis, checked with hindsight once the problem was over.
 - **The model's shell**: its two sandboxes' daily check (fenced off from your network; only a
-  failed check reaches Needs you) and every command they ran.
+  failed check reaches Needs you, and opens this line) and every command they ran.
+
+On a phone the side also says how long lanowl has been running and when it last swept the
+network, which a wider screen shows in the sidebar.
 
 ![Ask the owl](../img/ask-wide.png)
 

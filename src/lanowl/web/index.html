@@ -804,7 +804,12 @@ div.row[data-ip]>.chev{margin-left:6px}
 .tq.open .tqx .ic{transform:rotate(-90deg)}
 .ask-empty{margin:2px 0 16px}
 .ask-empty .chips{flex-wrap:wrap;overflow:visible;margin:0;padding:10px 0 0}
-.ask-hint{font-size:14px;color:var(--ink2);margin:0 2px}
+/* Ask's model side: one list, its blocks drawn by separate functions but laid out as its rows */
+.mside{margin-top:14px}
+.mside>div{display:contents}
+details.lf .fa .fx{font-weight:400;color:var(--ink2)}
+/* lanowl's own vitals are the sidebar's; below 900px there is no sidebar, so the model side says them */
+@media (min-width:900px){.lanline{display:none}}
 .dock{padding-top:2px}
 .askfoot{min-height:18px;margin:8px 6px 0;font-size:12.5px;color:var(--ink2)}
 .askfoot .kb{display:none}
@@ -1214,9 +1219,8 @@ html.modal{overflow:hidden}
       <button class="ibtn askc" type="button" data-act="newchat" id="newchat" aria-label="New chat" title="New chat" data-ic="compose" disabled></button>
     </div>
     <div class="segc askseg" id="askseg" role="group" aria-label="Show"><button type="button" data-askp="chat">Chat</button><button type="button" data-askp="model">The model</button></div>
-    <p class="sub askc">The local model, with the same tools as the Telegram bot. Diagnostics you ask for run straight away; anything that changes something is only proposed and runs when you approve it. It remembers what you tell it to (The model → Memory).</p>
+    <p class="sub askc">The local model, with the same tools as the Telegram bot. What changes something is only proposed, and runs when you approve it.</p>
     <div id="ask-empty" class="ask-empty askc">
-      <p class="ask-hint">It remembers the conversation, so you can follow up (“and yesterday?”). An answer takes 1–3 minutes; you can watch it work and stop it.</p>
       <div class="chips" id="suggest"></div>
     </div>
     <div id="thread" class="thread askc" aria-live="polite"></div>
@@ -1231,12 +1235,10 @@ html.modal{overflow:hidden}
     </div>
     <aside class="askside" id="askside" aria-label="The model">
       <h2 class="asidettl">The model</h2>
-      <div class="sh">lanowl</div><div id="about"></div>
-      <div class="sh">Memory <span class="r" id="mem-n"></span></div><div id="mem"></div>
-      <div class="sh">Proposed and run <span class="r" id="act-n"></span></div><div id="acts"></div>
-      <!-- each cause the model named, checked once the problem was over (scorecard.py) -->
-      <div class="sh">Track record <span class="r" id="sc-n"></span></div><div id="score"></div>
-      <div class="sh">The model's shell <span class="r" id="sh-n"></span></div><div id="shellv"></div>
+      <!-- its row (switch, name, when it audits), then four lines that open in place:
+           Memory, Proposed and run, Track record (each cause the model named, checked once the
+           problem was over: scorecard.py), The model's shell -->
+      <div class="list mside"><div id="about"></div><div id="mem"></div><div id="acts"></div><div id="score"></div><div id="shellv"></div></div>
     </aside>
     </div>
   </section>
@@ -2021,17 +2023,32 @@ function renderNet(d) {
   put("net", `<div class="sh">Internet</div>` + h + `</div></details></div>`);
 }
 
-// The local model's switch: on Ask's model side. Off: no audits, diagnoses, answers or reviews;
-// the alerts and the digests go on. Every switch made here is said on Telegram, like a pause.
+// The local model's switch: the first row of Ask's model side, with its name and when it audits.
+// Off: no audits, diagnoses, answers or reviews; the alerts and the digests go on. Every switch
+// made here is said on Telegram, like a pause.
 function modelSwHtml(d) {
-  const m = d.model_switch || {};
+  const m = d.model_switch || {}, A = d.about || {}, l = d.llm || {};
+  const times = A.llm_times || [];
+  const when = (A.llm_mode === "times" ? `Audits at ${times.length > 1 ? times.slice(0, -1).join(", ") + " and " + times[times.length - 1] : times[0] || "the times set"}` : `Audits every ${dur(A.llm_every_s || 3600)}`)
+    + (A.llm_incident === false ? "" : " and on every incident") + (l.running ? ", one running now" : l.at ? `, the last ${ago(l.at)}` : "")
+    + ` · weekly review ${d.weekly_last ? clock(d.weekly_last) : "not yet"}`;
   const expl = m.cli ? "Off for this run — lanowl was started with --no-llm."
-    : m.unset ? "No model set yet: Settings → The model says where Ollama runs."
-    : m.on ? `${m.name ? m.name + ": audits" : "Audits"}, diagnoses, answers and reviews. Off stops them and frees its memory; alerts and digests go on.`
+    : m.unset ? "Settings → The model says where Ollama runs."
+    : m.on ? when
     : `Off since ${clock(m.since)}${m.by ? " from " + (BY[m.by] || m.by) : ""}: no audits, diagnoses, answers or reviews. Alerts and digests go on without it.`;
-  return `<div class="list"><label class="row mon"><span class="sd c-${m.on ? "green" : "gray"}"></span><span class="rt"><span class="rn">Local model</span><span class="rs wrap">${esc(expl)}</span></span>
-    <span class="sw"><input type="checkbox" data-model="1" aria-label="Local model"${m.on ? " checked" : ""}${m.cli || m.unset || S.modelBusy ? " disabled" : ""}><span></span></span></label></div>`;
+  return `<label class="row mon"><span class="sd c-${m.on ? "green" : "gray"}"></span><span class="rt"><span class="rn wrap">${esc(m.unset ? "No model set" : A.model || m.name || "Local model")}</span><span class="rs wrap">${esc(expl)}</span>
+    ${m.on && !m.cli ? `<span class="rs wrap">Off stops its audits, diagnoses, answers and reviews and frees its memory; alerts and digests go on.</span>` : ""}</span>
+    <span class="sw"><input type="checkbox" data-model="1" aria-label="Local model"${m.on ? " checked" : ""}${m.cli || m.unset || S.modelBusy ? " disabled" : ""}><span></span></span></label>`;
 }
+// lanowl's own vitals, the sidebar's: on the model side only below 900px, where there is no sidebar
+function lanLine(d) {
+  const sw = d.sweep || {}, fresh = sw.ts && NOW - sw.ts < 180;
+  return `<div class="row lanline"><span class="sd c-${fresh ? "green" : "red"}"></span><span class="rt"><span class="rn">lanowl</span>
+    <span class="rs wrap">${sw.started ? `running for ${esc(dur(NOW - sw.started))}, since ${esc(clock(sw.started))}` : "starting"} · last sweep ${sw.ts ? esc(ago(sw.ts)) : "none yet"}</span></span></div>`;
+}
+// one of the model side's four lines: what it holds in a few words, opened in place and
+// remembered in this browser; `open` opens it by itself while something there waits on the owner
+const mFold = (key, name, note, body, open) => `<details class="lf" data-keep="${key}"${open || load(key, false) ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">${name}${note ? `<span class="fx"> · ${esc(note)}</span>` : ""}</span></span></summary><div class="lfin">${body}</div></details>`;
 
 function renderModel(d) {
   const l = d.llm || {}, m = d.model_switch || {};
@@ -3106,11 +3123,17 @@ function renderActs(d) {
   // the model's own requests the rules refused are its noise, not the owner's business: one
   // line for them — Ask can still list each
   const r = all.filter(p => !(p.status === "refused" && !p.owner)), hid = all.length - r.length;
-  put("act-n", !A.enabled ? "off" : (A.mode === "live" ? "live" : "dry run"));
-  put("acts", !A.enabled ? `<div class="list"><div class="empty">Actions are off (actions.enabled).</div></div>` :
-    (r.length ? `<div class="card props">` + [...(S.propGo != null && !r.slice(0, 15).some(p => p.id === S.propGo) ? r.filter(p => p.id === S.propGo) : []), ...r.slice(0, 15)].map(propHtml).join("") + `</div>` :
-    `<div class="list"><div class="empty">The model has not proposed anything yet.</div></div>`) +
-    (hid ? `<div class="fine" style="margin:6px 4px 0">${hid} of the model's own request${hid > 1 ? "s" : ""} refused by the rules, not shown — ask about them in Ask if you want to know.</div>` : ""));
+  // the latest five, and every one still waiting on the owner or running, wherever it is
+  const live = p => p.status === "pending" || p.status === "running";
+  const wait = r.filter(p => p.status === "pending").length, run = r.filter(p => p.status === "running").length;
+  const shown = r.slice(0, 15).filter((p, i) => i < (S.actAll ? 15 : 5) || live(p)), more = Math.min(r.length, 15) - shown.length;
+  put("acts", mFold("askActs", "Proposed and run", !A.enabled ? "off" : wait ? `${wait} waiting on you` : run ? `${run} running` : A.mode === "live" ? "live" : "dry run",
+    !A.enabled ? `<div class="empty">Actions are off (actions.enabled).</div>` :
+    (r.length ? `<div class="props">` + shown.map(propHtml).join("") + `</div>` +
+      (more > 0 ? `<button class="more" type="button" data-act="actall" style="margin:0 16px 6px">${more} more</button>` : "") :
+    `<div class="empty">The model has not proposed anything yet.</div>`) +
+    (hid ? `<div class="fine" style="margin:6px 16px 12px">${hid} of the model's own request${hid > 1 ? "s" : ""} refused by the rules, not shown — ask about them if you want to know.</div>` : ""),
+    wait + run > 0));
 }
 async function decideProp(id, approve) {
   PBUSY[id] = true; renderAll();
@@ -3341,12 +3364,11 @@ $("rnf").addEventListener("submit", e => {
 // reads them. Tap one to change or forget it.
 function renderMemory(d) {
   const ns = d.memory || [];
-  put("mem-n", ns.length ? String(ns.length) : "");
-  put("mem", `<div class="list">` + (ns.length ? ns.map(n => `<button class="row" type="button" data-act="memedit" data-mid="${n.id}">
+  put("mem", mFold("askMem", "Memory", ns.length ? `${ns.length} note${ns.length > 1 ? "s" : ""}` : "nothing yet", (ns.length ? ns.map(n => `<button class="row" type="button" data-act="memedit" data-mid="${n.id}">
     <span class="rt"><span class="rn wrap"><b>#${n.id}</b> ${esc(n.text)}</span>
     <span class="rs wrap">${n.by === "owner" ? "you" : "the model" + (n.q ? ` · asked “${esc(n.q.length > 60 ? n.q.slice(0, 60) + "…" : n.q)}”` : "")} · ${esc(clock(n.upd || n.ts))}</span></span></button>`).join("")
     : `<div class="empty">Nothing yet. Tell the owl “remember that …” in Ask or on Telegram, or add a note here.</div>`)
-    + `<button class="row" type="button" data-act="memadd"><span class="rn" style="color:var(--blue-t)">Add a note</span></button></div>`);
+    + `<button class="row" type="button" data-act="memadd"><span class="rn" style="color:var(--blue-t)">Add a note</span></button>`));
 }
 function openMem(id) {
   const n = (S.d.memory || []).find(x => x.id === id), dlg = $("memdlg");
@@ -3387,14 +3409,16 @@ async function forgetMem(btn) {
 // lanowl has proven it cannot reach what it must not.
 function renderShell(d) {
   const x = d.shell || {}, y = d.shell_audit || {};
-  if (!x.enabled && !y.enabled) { put("sh-n", "off"); put("shellv", `<div class="list"><div class="empty">The shell is off (shell.enabled).</div></div>`); return; }
-  put("sh-n", [x, y].filter(z => z.enabled).every(z => z.ok) ? "fenced off" : [x, y].some(z => z.ok === false) ? "off" : "checking");
+  if (!x.enabled && !y.enabled) { put("shellv", mFold("askShell", "The model's shell", "off", `<div class="empty">The shell is off (shell.enabled).</div>`)); return; }
+  // a failed check opens it by itself: Needs you's card for it leads here
+  const bad = [x, y].some(z => z.enabled && z.ok === false);
   const head = (x.enabled ? boxRow(x, "For your questions") : "") + (y.enabled ? boxRow(y, "For the hourly audit") : "");
   const WHO = {telegram: "Telegram", dashboard: "dashboard", audit: "the audit"};
   const cmds = [...(x.recent || []), ...(y.recent || [])].sort((a, b) => b.ts - a.ts).slice(0, 15);
   const rows = cmds.map(c => `<div class="row"><span class="rt"><span class="rn wrap mono" style="font-size:13.5px">$ ${esc(c.cmd)}</span>
     <span class="rs">${esc(clock(c.ts))} · ${esc(WHO[c.via] || c.via)} · ${c.error ? esc(c.error) : c.timed_out ? "killed at the time limit" : "exit " + esc(c.rc)}${c.secs != null ? " · " + esc(c.secs) + "s" : ""}</span></span></div>`).join("");
-  put("shellv", `<div class="list">` + head + (rows || `<div class="empty">No command run yet.</div>`) + `</div>`);
+  put("shellv", mFold("askShell", "The model's shell", bad ? "failed its check" : [x, y].filter(z => z.enabled).every(z => z.ok) ? "fenced off" : "checking",
+    head + (rows || `<div class="empty">No command run yet.</div>`), bad));
 }
 
 // ---------------------------------------------------------------- more
@@ -3410,14 +3434,7 @@ function renderMore(d) {
     <span class="rs${x.ok ? "" : " wrap"}">${esc(x.host)}${x.ok ? "" : " · " + esc(x.detail)}</span></span><span class="rv">${esc(x.ok ? x.detail : "failing")}</span></div>`).join("") + `</div></details></div>`
     : `<div class="sh">Services</div><div class="list"><div class="empty">No named services${S.site === "all" ? "" : " at this site"}.</div></div>`);
 
-  const sw = d.sweep || {}, l = d.llm || {};
-  const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><span>${esc(v)}</span></div>`;
-  const A = d.about || {};
-  put("about", modelSwHtml(d) + `<div class="list">` + ((d.model_switch || {}).unset ? kv("Model", "none set") : A.model ? kv("Model", A.model) : "") +
-    kv("Audits", (d.model_switch || {}).on === false ? "switched off" : A.llm_mode === "times" ? `at ${(A.llm_times || []).join(", ")}, and on every incident` : `every ${dur(A.llm_every_s || 3600)}, and on every incident`) + kv("Running since", sw.started ? clock(sw.started) + " · " + dur(NOW - sw.started) : "—") +
-    kv("Sweeps since then", sw.sweeps ?? "—") + kv("Last sweep", sw.ts ? ago(sw.ts) : "—") +
-    kv("Last model audit", l.at ? ago(l.at) : "—") + kv("Weekly review", d.weekly_last ? clock(d.weekly_last) : "not yet") +
-    `</div>`);
+  put("about", modelSwHtml(d) + lanLine(d));
 }
 
 // The login (login.py): where the password came from, how long this browser stays in — a
@@ -4776,16 +4793,15 @@ function scRow(c, kinds) {
 }
 function renderScore(d) {
   const C = d.scorecard || {};
-  if (!C.enabled) { put("score", ""); $("sc-n").textContent = ""; return; }
+  if (!C.enabled) { put("score", ""); return; }
   const T = (C.totals || {}).all || {}, cs = C.claims || [], kinds = C.kinds || {};
-  $("sc-n").textContent = T.graded ? `${T.right || 0} of ${T.graded} right` : "";
   const byKind = Object.entries(C.totals || {}).filter(([k]) => k !== "all");
-  let h = `<div class="list"><div class="row"><span class="rt"><span class="rn wrap">${T.graded ? `${T.graded} checked: ${T.right} right · ${T.partly} partly · ${T.wrong} wrong · ${T.cant_tell} can't tell` : "No diagnosis checked yet."}</span>
+  let h = `<div class="row"><span class="rt"><span class="rn wrap">${T.graded ? `${T.graded} checked: ${T.right} right · ${T.partly} partly · ${T.wrong} wrong · ${T.cant_tell} can't tell` : "No diagnosis checked yet."}</span>
     <span class="rs wrap">Each cause the model gives for a problem is checked once the problem is over — by the model, with what happened since, and by you: your tap counts over its own.${T.owner ? ` You judged ${T.owner}${T.owner_disagreed ? `, ${T.owner_disagreed} differently from it` : ""}.` : ""}</span></span></div>` +
-    byKind.map(([k, t]) => `<div class="row"><span class="rt"><span class="rn">${esc(kinds[k] || k)}</span><span class="rs">${t.claims} problem${t.claims > 1 ? "s" : ""}, ${t.graded} checked</span></span><span class="rv">${t.graded ? `${t.right}/${t.graded} right` : "—"}</span></div>`).join("") + `</div>`;
-  if (cs.length) h += `<div class="list" style="margin-top:10px">` + cs.slice(0, S.scAll ? 40 : 8).map(c => scRow(c, kinds)).join("") + `</div>`
-    + (cs.length > 8 && !S.scAll ? `<button class="more" type="button" data-act="scall" style="margin-left:16px">${cs.length - 8} more</button>` : "");
-  put("score", h);
+    byKind.map(([k, t]) => `<div class="row"><span class="rt"><span class="rn">${esc(kinds[k] || k)}</span><span class="rs">${t.claims} problem${t.claims > 1 ? "s" : ""}, ${t.graded} checked</span></span><span class="rv">${t.graded ? `${t.right}/${t.graded} right` : "—"}</span></div>`).join("");
+  if (cs.length) h += cs.slice(0, S.scAll ? 40 : 8).map(c => scRow(c, kinds)).join("")
+    + (cs.length > 8 && !S.scAll ? `<button class="more" type="button" data-act="scall" style="margin:0 16px 6px">${Math.min(cs.length, 40) - 8} more</button>` : "");
+  put("score", mFold("askScore", "Track record", T.graded ? `${T.right || 0} of ${T.graded} right` : "nothing checked yet", h));
 }
 
 // ---------------------------------------------------------------- events
@@ -4988,6 +5004,7 @@ document.addEventListener("click", async e => {
   }
   else if (act === "cfgall") { S.cfgAll = true; renderSec(S.d); }
   else if (act === "scall") { S.scAll = true; renderScore(S.d); }
+  else if (act === "actall") { S.actAll = true; renderActs(S.d); }
   else if (act === "fix") openFix(t.dataset.fk);
   else if (act === "fixclose") closeFix();
   else if (act === "fixwrite") {
