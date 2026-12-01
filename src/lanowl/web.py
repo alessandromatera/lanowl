@@ -241,10 +241,20 @@ def wan_moments(a, now: float) -> tuple:
     events, since = [], None
     try:
         since = a.state.first_event_ts()
-        events = wanexplain.moments(a.state, now - 7 * 86400)
+        # one per drop, as on the Timeline: a blip and the main link's drop that overlap are one
+        # drop seen twice, the blip riding on it as `also`, never two rows for one drop
+        events = timeline.one_drop(wanexplain.moments(a.state, now - 7 * 86400))
     except Exception:
         log.debug("wan events unavailable", exc_info=True)
         return events, since
+    # lanowl's own gaps (timeline.story_index "wan"): its view of the internet dropped, or the
+    # router was restarting for the owner's action. Drawn, never counted as the internet's drops.
+    st = getattr(a, "stories", None)
+    own = (st.get("wan") if isinstance(st, dict) else None) or []
+    for e in events:
+        o = next((w for w in own if w["ts"] <= timeline._end(e) and e["ts"] <= w["end"]), None)
+        if o:
+            e["own"] = {k: o[k] for k in ("id", "title", "label", "where") if o.get(k) is not None}
     try:
         last = events[-3:]
         evs = wanexplain.evidence(a.state, last[0]["ts"] - 60) if last else {}

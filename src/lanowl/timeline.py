@@ -51,9 +51,14 @@ READ_S = 600.0        # the changes one configuration read found are written thi
 REPEAT_S = 1200.0     # the same action on the same device asked again this soon: one row
 RUN_GAP_S = 900.0     # actions asked this soon after the last one ended are one piece of work
 AFTER_S = 3 * 3600.0  # a log check on a machine this long after the work on it is in its story
+WORK_AFTER_S = 120.0  # an outage this soon after an action on the device (or in front of it) ended is its work
+# the actions that can take a device down; a scan or an investigation reads, it never does
+WORK_KINDS = ("reboot", "shelly_reboot", "restart_service", "apt_upgrade", "routeros_upgrade",
+              "container_update", "device_command")
 GIST_MAX = 220        # what a message said after its title, in one line
 WAN_KEY = "wan-incident:"                 # the WAN watcher's issue key (wanwatch.WAN_KEY)
 LOGSRC = ("device log", "router log", "host log")
+OWN_VIEW = ("lanowl", "lanowl-path")     # a gap in lanowl's own view of the internet (wanexplain)
 _CIDR = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})(?![\d])")
 # a title's own clock ("🔴 CRITICAL 10:12:05 — 3 issues"): the row already says when
 _CLOCK = re.compile(r"^(\S+\s+[A-Z][A-Z0-9 &/'-]*?)\s+\d{1,2}:\d{2}(?::\d{2})?(?=\s*(?:—|·|$))")
@@ -196,6 +201,35 @@ def _cause(actions: list, t: float, ips: set, network: set) -> Optional[dict]:
     return best
 
 
+def _work(actions: list, ip: str, t: float, now: float, router: str, lan: tuple, upstream: dict) -> Optional[dict]:
+    """The owner's action an outage of `ip` beginning at `t` is the work of — counted apart
+    from the device going down: a router's update must not count every device behind it.
+    Stricter than `_cause`, which only says what came before: the outage began while the
+    action ran, or within WORK_AFTER_S of its end, and the action ran on the device itself, on
+    a device it is reached through (the inventory's `depends_on`, up the chain), or on the main
+    router for a device of the home LAN; and it really ran there (live, started, not a dry run)
+    and is one that can take a device down (WORK_KINDS: never a scan or an investigation). A
+    device behind an access point nobody declared, or an outage ten minutes after a short update,
+    stays a drop. `ip` "wan": the internet, whose only device in front is the main router."""
+    front, x = {ip}, ip
+    while x in upstream and upstream[x] not in front:
+        x = upstream[x]
+        front.add(x)
+    if router and (ip == "wan" or (any(_holds(n, ip) for n in lan) if lan else ip not in upstream)):
+        front.add(router)
+    for p in actions:
+        if p.get("status") not in RAN or p.get("ip") not in front or p.get("action") not in WORK_KINDS:
+            continue
+        # it really ran on the device: live, not a dry run, started (a queued one has not)
+        if p.get("mode") != "live" or (p.get("outcome") or {}).get("dry_run") or not p.get("started_ts") or p.get("queued"):
+            continue
+        ran = p["started_ts"]
+        end = max(ran, p.get("done_ts") or (now if p.get("status") == "running" else ran))
+        if ran - 60 <= t <= end + WORK_AFTER_S:
+            return {"id": p.get("id"), "title": p.get("title"), "label": p.get("label")}
+    return None
+
+
 def _ip_rx(ip: str):
     """This address and not a longer one (.11 is not .117)."""
     return re.compile(r"(?<![\d.])" + re.escape(ip) + r"(?![\d])")
@@ -280,9 +314,44 @@ def owl_items(audits: list, telegram: list, since: float) -> list:
     return out
 
 
+_JOIN = re.compile(r"(?:and|but|while|whereas)\s", re.I)
+# a clause that goes on about several things named before it ("both look like a visitor's phone")
+_BACKREF = re.compile(r"(?:both|they|all of them|each|neither|none of them|the two|the three|these|those)\b", re.I)
+
+
+def _clauses(sent: str) -> list:
+    """One sentence's clauses: split after a semicolon, or at a comma before and / but / while /
+    whereas — never inside brackets, where the owl puts a device's address and kind."""
+    out, depth, i0, i = [], 0, 0, 0
+    while i < len(sent):
+        ch = sent[i]
+        depth += ch == "("
+        depth -= ch == ")" and depth > 0
+        if not depth and ch == ";" or not depth and ch == "," and _JOIN.match(sent, i + 1 + (sent[i + 1:i + 2] == " ")):
+            out.append(sent[i0:i])
+            i0 = i + 1
+        i += 1
+    return [c.strip() for c in out + [sent[i0:]] if c.strip()]
+
+
+def about_it(sent: str, rxs: list) -> str:
+    """The part of one of the owl's sentences that is about this device: the clauses that name
+    it, when the sentence also speaks of the network or of other devices (the network's health,
+    then this device, then another one). The sentence whole when another clause goes on about several
+    devices at once ("…; both look like a visitor's phone"), or when nothing can be cut."""
+    parts = _clauses(sent)
+    keep = [p for p in parts if any(rx.search(p) for rx in rxs)]
+    rest = [_JOIN.sub("", p, count=1) if _JOIN.match(p) else p for p in parts if p not in keep]
+    if len(parts) < 2 or not keep or any(_BACKREF.match(p) for p in rest):
+        return sent.strip()
+    out = "; ".join(_JOIN.sub("", p, count=1) if _JOIN.match(p) else p for p in keep).rstrip(" ,;:")
+    return out[:1].upper() + out[1:] + ("" if out.endswith((".", "!", "?")) else ".")
+
+
 def owl_words(d: dict, audits: list) -> dict:
-    """What the owl said about one new device: the last sentence of its summaries naming it,
-    and how many audits raised it as an issue."""
+    """What the owl said about one new device, from the last audit that spoke of it: its note
+    when the audit raised it (the words of its Telegram message), else the part of a summary
+    sentence about it (about_it); and how many audits raised it as an issue."""
     rxs = [_ip_rx(d["ip"])] if d.get("ip") else []
     nm = str(d.get("name") or "")
     if len(nm) >= 6 and nm.lower() not in _GENERIC:
@@ -291,11 +360,14 @@ def owl_words(d: dict, audits: list) -> dict:
     for a in sorted(audits, key=lambda x: x["ts"]):
         if a["ts"] < d["ts"]:
             continue
-        if any(rx.search(str(i.get("device") or "")) for i in a.get("issues") or [] for rx in rxs):
-            raised += 1
+        mine = [i for i in a.get("issues") or [] if any(rx.search(str(i.get("device") or "")) for rx in rxs)]
+        raised += bool(mine)
         for sent in re.split(r"(?<=[.!?])\s+", str(a.get("summary") or "")):
             if any(rx.search(sent) for rx in rxs):
-                said, at = sent.strip(), a["ts"]
+                said, at = about_it(sent, rxs), a["ts"]
+        note = next((str(i["note"]).strip() for i in mine if str(i.get("note") or "").strip()), "")
+        if note:
+            said, at = note, a["ts"]
     return {k: v for k, v in (("said", said), ("said_ts", at), ("raised", raised)) if v}
 
 
@@ -437,7 +509,8 @@ def work(items: list, router: str = "") -> list:
 def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict, seen: list,
              findings: list, groups: dict, now: float, days: float = 7.0,
              wan_since: Optional[float] = None, renames: tuple = (), why=None,
-             audits: tuple = (), configs: tuple = (), lan: tuple = (), router: str = "") -> dict:
+             audits: tuple = (), configs: tuple = (), lan: tuple = (), router: str = "",
+             upstream: Optional[dict] = None) -> dict:
     """rows: logbook entries; wan: [{ts, kind, s}]; telegram: [{ts, channel, text, keys?, to?}];
     actions: public proposals; seclog: SecLog.view(); seen: Sites.seen(); findings: the log
     checks' verdicts; groups: {ip: inventory group}; why: {ts, kind, s} -> the code's reading
@@ -506,19 +579,31 @@ def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict,
             told = sorted(told, key=lambda m: m["ts"])[:4]
             attached.update(id(m) for m in told)
             told = [_told(m) for m in told]
+        cause = _cause(actions, a, ips, network) if cat == "down" else None
+        for o in ms if cat == "down" else ():
+            # each outage on its own: its lane draws the owner's work, the counts leave it out
+            wk = _work(actions, o["ip"], o["a"], now, router, lan, upstream or {})
+            if wk:
+                o["work"] = wk["id"]
         items.append({"type": "incident", "ts": a, "a": a, "b": b, "cat": cat,
                       "open": any(o["open"] for o in ms),
                       "members": sorted(({"ip": o["ip"], "name": o["name"], "a": o["a"], "b": o["b"],
-                                          "open": o["open"]} for o in ms), key=lambda o: o["a"]),
+                                          "open": o["open"], **({"work": o["work"]} if o.get("work") else {})}
+                                         for o in ms), key=lambda o: o["a"]),
                       "told": told,
                       "wan": [w for w in wev if abs(w["ts"] - a) <= WAN_NEAR_S] if cat == "down" else [],
-                      "cause": _cause(actions, a, ips, network) if cat == "down" else None})
+                      "cause": cause})
     for i, w in enumerate(wev):
         v = why(w) if why is not None else None
         told = wmsg.get(i, [])[:4]                   # the rest keep their own rows
         attached.update(id(m) for m in told)
+        # lanowl's own gap: the main router restarting for the owner's action (while it ran, or
+        # just after), or a gap in lanowl's own view of the internet (wanexplain)
+        own = _work(actions, "wan", w["ts"], now, router, lan, {}) or (
+            {"where": v["where"]} if v and v.get("where") in OWN_VIEW else None)
         items.append({"type": "wan", **w, "cause": _cause(actions, w["ts"], set(), network),
                       **({"where": v["where"], "why": v["short"]} if v else {}),
+                      **({"own": own} if own else {}),
                       **({"told": [_told(m) for m in told]} if told else {})})
     # what the owl said, each time its verdict changed or it sent a digest
     for o in owl_items(list(audits), telegram, since):
@@ -626,7 +711,7 @@ def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict,
     lanes: dict = {}
     for o in outs:
         ln = lanes.setdefault(o["ip"], {"name": o["name"], "group": groups.get(o["ip"], ""), "segs": []})
-        ln["segs"].append([o["a"], o["b"], o["cat"]])
+        ln["segs"].append([o["a"], o["b"], "work" if o.get("work") else o["cat"]])
     return {"now": now, "since": since, "wan_since": wan_since, "items": items, "lanes": lanes}
 
 
@@ -692,8 +777,10 @@ def build(a, now: Optional[float] = None, days: float = 7.0) -> dict:
         router = router_host(a.cfg) or ""
     except Exception:
         router = ""
+    # what each device is reached through (the inventory's depends_on): an action there is in front of it
+    upstream = {d.ip: str(d.attrs.get("depends_on")) for d in a.inv.devices if (d.attrs or {}).get("depends_on")}
     out = assemble(rows, wan, tg, acts, a.seclog.view(now), seen, fs, groups, now, days, wan_since,
-                   renames, why=why, audits=audits, configs=configs, lan=lan, router=router)
+                   renames, why=why, audits=audits, configs=configs, lan=lan, router=router, upstream=upstream)
     a.stories = story_index(out["items"], now)
     return out
 
@@ -701,9 +788,22 @@ def build(a, now: Optional[float] = None, days: float = 7.0) -> dict:
 def story_index(items: list, now: float) -> dict:
     """What each config change and security item is part of, for the cards that show them on
     Now and Security ("part of the access point you set up Tue 15:40"): {"cfg": {sid or id: part},
-    "dev": {MAC: the new device's story, the owl's words, its messages}, "ts"}."""
-    cfg, dev = {}, {}
+    "dev": {MAC: the new device's story, the owl's words, its messages}, "work", "wan", "ts"}.
+
+    "work": {ip: [[a, b, action id]]}, the outages that were the owner's own work (`_work`: they
+    began while the owner's action ran on that device or on one in front of it, or just after).
+    "wan": the internet gaps that were lanowl's own: its view of the internet dropped
+    (wanexplain's "lanowl", "lanowl-path"), or the main router was restarting for the owner's action.
+    Both are drawn where they are, and left out of the counts: "went down this week", the
+    internet's drops: a router's update must not count every device behind it as gone down."""
+    cfg, dev, work, wan = {}, {}, {}, []
     for x in items:
+        if x["type"] == "incident" and x.get("cat") == "down":
+            for m in x.get("members") or []:
+                if m.get("work"):
+                    work.setdefault(m["ip"], []).append([m["a"], m["b"], m["work"]])
+        if x["type"] == "wan" and x.get("own"):
+            wan.append({"ts": x["ts"], "end": _end(x), **x["own"]})
         if x["type"] == "new_device" and (x.get("story") or now - x["ts"] < 3 * 86400):
             # keyed by MAC: Now and Devices find a new device's verdict and message by it
             to = to_all(x.get("told") or [])         # where they went; left out for old records
@@ -716,4 +816,4 @@ def story_index(items: list, now: float) -> dict:
             for k in (x.get("sid"), x["id"]):
                 if k:
                     cfg[k] = x["part_of"]
-    return {"cfg": cfg, "dev": dev, "ts": now}
+    return {"cfg": cfg, "dev": dev, "work": work, "wan": wan, "ts": now}

@@ -556,6 +556,8 @@ details.lf>.lfin{border-top:1px solid var(--sep)}
 .strip i.sched{background:var(--gray)}.strip i.ok{background:var(--ok-bar)}
 .strip i.paus{background:color-mix(in srgb,var(--indigo) 60%,var(--card))}
 .strip i.nodata{min-width:0;background:var(--hatch),var(--card)}
+.strip i.work{background:color-mix(in srgb,var(--blue) 55%,var(--card))}
+.strip i.own{background:var(--hatch),var(--card);box-shadow:inset 0 0 0 .5px var(--ink3)}
 .strip b{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--card)}
 .axis{position:relative;height:18px;font-size:11px;color:var(--ink2);margin-top:3px}
 .axis span{position:absolute;top:2px;transform:translateX(-50%);white-space:nowrap}
@@ -563,7 +565,7 @@ details.lf>.lfin{border-top:1px solid var(--sep)}
 .keys span{display:inline-flex;align-items:center;gap:5px}
 .keys i{width:10px;height:10px;border-radius:3px;display:inline-block}
 .k-ok{background:var(--ok-bar)}.k-bad{background:var(--red)}.k-warn{background:var(--orange)}.k-blip{background:var(--yellow)}
-.k-sched{background:var(--gray)}.k-paus{background:color-mix(in srgb,var(--indigo) 60%,var(--card))}.k-nodata{background:var(--hatch),var(--card);box-shadow:inset 0 0 0 .5px var(--ink3)}
+.k-work{background:color-mix(in srgb,var(--blue) 55%,var(--card))}.k-sched{background:var(--gray)}.k-paus{background:color-mix(in srgb,var(--indigo) 60%,var(--card))}.k-nodata,.k-own{background:var(--hatch),var(--card);box-shadow:inset 0 0 0 .5px var(--ink3)}
 
 /* ---- model ---- */
 .mh{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -1483,19 +1485,23 @@ function tlDayOpen(k) { return (k === "Today") !== TLD.flip.has(k); }
 // ---------------------------------------------------------------- derived data
 // Outages per device from the logbook: an `up` carries how long it was down, an open `down`
 // runs until now. The payload holds at most 200 entries; when it is full, the time before
-// the oldest one is "no record", never "was up".
+// the oldest one is "no record", never "was up". An outage that began right after the owner's own
+// action ran on it or on the network in front of it (timeline.story_index "work") is `work`: drawn,
+// never counted as the device going down: a router's update must not count every device behind it.
 function outages(d) {
   const lb = d.logbook || [], t1 = NOW, t0 = t1 - 7 * 86400;
   const rec0 = lb.length >= 200 ? Math.max(t0, lb[lb.length - 1].ts) : t0;
-  const m = {};
+  const W = ((d.stories || {}).work) || {}, m = {};
   for (const e of lb) {
     let a, b, open = false;
     if (e.kind === "up") { a = e.down_for != null ? e.ts - e.down_for : t0; b = e.ts; }
     else if (e.open) { a = e.ts; b = t1; open = true; }
     else continue;
     if (b < t0) continue;
-    (m[e.ip] = m[e.ip] || []).push({a: Math.max(a, t0), b, sched: !!(e.by_design || e.paused), open,
-      cls: e.paused ? "paus" : e.by_design ? "sched" : "bad"});
+    a = Math.max(a, t0);
+    const wk = e.by_design || e.paused ? null : (W[e.ip] || []).find(w => a <= w[1] && b >= w[0]);
+    (m[e.ip] = m[e.ip] || []).push({a, b, sched: !!(e.by_design || e.paused), open, work: wk ? wk[2] ?? true : null,
+      cls: e.paused ? "paus" : e.by_design ? "sched" : wk ? "work" : "bad"});
   }
   return {m, t0, t1, rec0};
 }
@@ -1532,7 +1538,7 @@ function dayAxis(t0, t1, short) {
 function renderHeader(d) {
   let h = d.sweep.ts && !(d.devices || []).length ? HEALTH.empty : HEALTH[d.health] || HEALTH.unknown;
   // every device answers, but a decision waits: "All good" only says reachability
-  if (h === HEALTH.ok && decideCount(d)) h = ["All answering", "check", "green"];
+  if (h === HEALTH.ok && needCount(d)) h = ["All answering", "check", "green"];
   const chip = $("hchip");
   chip.className = "hchip c-" + h[2];
   put(chip, ic(h[1]) + esc(h[0]));
@@ -1554,7 +1560,8 @@ function renderHeader(d) {
   if ($("favicon").getAttribute("href") !== href) $("favicon").setAttribute("href", href);
 
   const nIss = (d.issues || []).filter(i => i.severity !== "info").length;
-  const nProp = ((d.actions || {}).pending || []).filter(p => p.status === "pending").length;
+  // the problems on Now and what Needs you counts: the same numbers the page shows there
+  const nProp = needCount(d);
   const nDown = (d.devices || []).filter(isDown).length;
   for (const [id, n] of [["b-home", nIss + nProp], ["b-devices", nDown]]) { $(id).hidden = !n; $(id).textContent = n || ""; }
   $("b-run").hidden = !runningNow(d);
@@ -1689,7 +1696,35 @@ function renderSites(d) {
 // that problem: what happened, from what lanowl already holds (the issue, Telegram's copy,
 // the model's diagnosis, a proposal).
 const GN = g => GROUP_NAME[g] || cap(g);
-const WDRAW = {blip: 0, warn: 1, bad: 2};    // the internet's strips: the worst drawn last, on top
+const WDRAW = {own: 0, work: 0, blip: 1, warn: 2, bad: 3};    // the internet's strips: the worst drawn last, on top
+const nWord = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+// The internet's events (the state's, one per drop: web.wan_moments). lanowl's own gaps (`own`:
+// its view of the internet dropped, or the router was restarting for the owner's action) are
+// drawn, never counted as the internet's drops. The headline, the card's line, its tiles and
+// its week all count with wanCount, so no two of them can disagree.
+const wanCls = (e, own) => own ? (own.id != null ? "work" : "own") : e.kind === "blackout" ? "bad" : e.kind === "blip" ? "blip" : "warn";
+function wanSegs(evs) {
+  const segs = [];
+  for (const e of evs || []) for (const p of [e, ...(e.also || [])])
+    segs.push({a: p.ts, b: p.ts + Math.max(p.s || 0, p.kind === "blip" ? 120 : 0), cls: wanCls(p, e.own)});
+  return segs.sort((a, b) => (WDRAW[a.cls] ?? 0) - (WDRAW[b.cls] ?? 0));
+}
+function wanCount(evs, from) {
+  const c = {"main-outage": 0, blackout: 0, blip: 0};
+  for (const e of evs || []) if (!e.own && e.ts >= from && e.kind in c) c[e.kind]++;
+  return c;
+}
+// what rode on a drop: "no internet for ~30s of it"
+const wanAlso = e => (e.also || []).map(a => a.kind === "blip" ? `no internet for ${wanLen(a)} of it`
+  : a.kind === "main-outage" ? `the ${LK().main} down for ${dur(a.s)} of it` : `${wanw(a.kind).toLowerCase()} for ${wanLen(a)} of it`);
+// why a gap was lanowl's own
+const ownWhy = e => e.own.id != null ? `the router restarting for #${e.own.id} ${e.own.title || ""}`.trim()
+  : ({lanowl: "lanowl's own link dropped", "lanowl-path": "only lanowl's view of the internet dropped"})[e.own.where] || "lanowl's own view dropped";
+const wanKeys = segs => (segs.some(v => v.cls === "work") ? `<span><i class="k-work"></i>right after your action</span>` : "")
+  + (segs.some(v => v.cls === "own") ? `<span><i class="k-own"></i>lanowl's own gap</span>` : "");
+// "1 main link drop, 2 blips" (the link's own name) — "" when there was none
+const wanList = c => [c["main-outage"] ? nWord(c["main-outage"], `${LK().main} drop`) : "", c.blackout ? nWord(c.blackout, "blackout") : "",
+  c.blip ? nWord(c.blip, "blip") : ""].filter(Boolean).join(", ");
 const grank = g => { const i = GROUP_ORDER.indexOf(g); return i < 0 ? 99 : i; };
 const TONE = {critical: "red", high: "orange", warning: "orange", info: "gray"};
 const plainTg = t => String(t || "").replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
@@ -1718,7 +1753,8 @@ function linkify(d, text) {
 function wanWords(d) {
   const w = d.wan || {}, ww = w.watch || {}, st = w.state || (w.ok === false ? "down" : w.ok ? "ok" : "unknown");
   const link = ww.link || (w.path || {}).link || "", L = LK();
-  const blips = `${ww.blips_24h ? ww.blips_24h + " blip" + (ww.blips_24h > 1 ? "s" : "") : "no blips"} in 24 hours`;
+  // from the record, as the Internet card counts (the watcher's own counters start at zero on a restart)
+  const blips = `${wanList(wanCount(w.events, NOW - 86400)) || "no drops"} in 24 hours`;
   if (st === "ok") return L.failover ? `Internet on the ${link || L.main}, ${blips}.` : `Internet OK, ${blips}.`;
   if (st === "backup") return `The ${L.main} is down: the internet is on ${link || "the " + L.backup}.`;
   if (st === "down") return `No internet${ww.down_since ? " since " + clock(ww.down_since) : ""}.`;
@@ -1731,19 +1767,21 @@ function sitesWords(d) {
 }
 const SWORD = {down: "down", shadow: "behind a down link", held: "rebooting", asleep: "asleep", paused: "paused"};
 const SORD = {down: 0, shadow: 1, held: 2, asleep: 3, paused: 4, up: 5};
-// "Went down this week": a device with at least one unscheduled outage in the 7 days. The Devices
-// chip and the Now line both count with this, so the two numbers cannot differ.
-const flapsIn = (O, ip) => (O.m[ip] || []).filter(v => !v.sched).length;
+// "Went down this week": a device with at least one outage in the 7 days that was neither on
+// schedule nor right after the owner's own action (`work`). The Devices chip, the Now line, a
+// device's row and its sheet all count with this, so the numbers cannot differ.
+const dropped = v => !v.sched && !v.work;
+const flapsIn = (O, ip) => (O.m[ip] || []).filter(dropped).length;
 const weekDown = (d, O, site) => (d.devices || []).filter(x => (site === "all" || x.site === site) && flapsIn(O, x.ip));
 const ordinal = n => n + (n % 100 >= 11 && n % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][n % 10] || "th");
 // a device down now: which drop of the week this one is ("2nd time this week"); none on the first
 function repeatLine(O, ip) {
-  const l = (O.m[ip] || []).filter(v => !v.sched), n = l.length + (l.some(v => v.open) ? 0 : 1);
+  const l = (O.m[ip] || []).filter(dropped), n = l.length + (l.some(v => v.open) ? 0 : 1);
   return n >= 2 ? `<div class="gt-w">${ordinal(n)} time this week</div>` : "";
 }
 function weekLine(d) {
-  const n = weekDown(d, outages(d), "all").length;
-  return n ? `<p class="week"><span>${n} ${n === 1 ? "device" : "devices"} dropped at least once this week.</span><button class="wk-go" type="button" data-act="weekdown">See them on Devices ›</button></p>` : "";
+  const O = outages(d), n = weekDown(d, O, "all").length, mine = Object.values(O.m).some(l => l.some(v => v.work));
+  return n ? `<p class="week"><span>${n} ${n === 1 ? "device" : "devices"} dropped at least once this week${mine ? ", your own actions aside" : ""}.</span><button class="wk-go" type="button" data-act="weekdown">See them on Devices ›</button></p>` : "";
 }
 // The groups: a tile for each group with something not answering; the groups where every device
 // answers are one line, opened in place, never a tile each that says "all answering"
@@ -1791,16 +1829,10 @@ function newDevRows(d) {
   const phoneish = r => (r.vendor || "").startsWith("private") || r.guest;
   return {nrows, phoneish, named: nrows.filter(r => !phoneish(r)), phones: nrows.filter(phoneish)};
 }
-// How many Needs-you items ask the owner for a decision (the headline and the pill say so):
-// a proposal waiting for Approve/Reject, a security item (Handled / Accept), a new device with
-// Watch / Known. The cards that only point elsewhere (updates -> Security, more new devices ->
-// Devices, lanowl's own check -> Ask) ask for nothing, and neither does a proposal already
-// decided or a new device on a site whose router cannot take Watch/Known (routed === false).
-function decideCount(d) {
-  const ps = ((d.actions || {}).pending || []).filter(p => p.status === "pending");
-  const sec = secItems(d, true).filter(x => x.top && !x.dis);
-  return ps.length + sec.length + (d.hostkeys || []).length + newDevRows(d).named.slice(0, 3).filter(r => r.routed !== false).length;
-}
+// One count of what needs the owner: the headline's "N need you", the header's pill, the Now
+// tab's badge and the number beside Needs you are all the cards of that list (needList) that
+// wait on the owner; a proposal already decided and running is shown there, not counted
+const needCount = d => needList(d).filter(x => x.need).length;
 // The owl's stock "Nothing needs you." cannot sit on a page whose Needs-you column holds something
 // waiting for a decision. Dashboard only, at render time: the model is not asked again, the
 // Timeline keeps what was said word for word. Only a whole-network statement goes (alone, or
@@ -1822,13 +1854,13 @@ function renderStatus(d) {
   const missed = devs.filter(x => devState(x, sh) === "down" && ["critical", "high", "warning"].includes(x.criticality)
                                   && !all.some(i => i.ip === x.ip));
   const tone = !d.sweep.ts ? "gray" : worst ? TONE[worst] || "orange" : missed.length ? "gray" : "green";
-  const nDec = !d.sweep.ts || !devs.length || iss.length || missed.length ? 0 : decideCount(d);
+  const nDec = !d.sweep.ts || !devs.length || iss.length || missed.length ? 0 : needCount(d);
   const title = !d.sweep.ts ? "Waiting for the first sweep" : !devs.length ? "Nothing watched yet" : iss.length > 1 ? `${iss.length} problems` : iss.length ? issueTitle(iss[0])
     : missed.length === 1 ? `${missed[0].name} missed a check` : missed.length ? `${missed.length} devices missed a check` : nDec ? "All answering" : "All clear";
   // one count everywhere (the digest's "58/60 up · 1 asleep · 1 paused"): answering of every device
   const said = !d.sweep.ts ? "" : [`${n.up} of ${devs.length} devices answering${n.asleep ? `, ${n.asleep} asleep on schedule` : ""}${n.held ? `, ${n.held} rebooting` : ""}${n.paused ? `, ${n.paused} paused` : ""}.`,
     wanWords(d), sitesWords(d)].filter(Boolean).join(" ");
-  put("status", `<div class="card status c-${tone}"><div class="shl"><span class="beacon"></span><h1>${esc(title)}${nDec ? ` · <button class="more" type="button" data-act="goinbox" style="font:inherit;letter-spacing:inherit;padding:0">${nDec} to decide</button>` : ""}</h1></div>
+  put("status", `<div class="card status c-${tone}"><div class="shl"><span class="beacon"></span><h1>${esc(title)}${nDec ? ` · <button class="more" type="button" data-act="goinbox" style="font:inherit;letter-spacing:inherit;padding:0">${nDec} need${nDec === 1 ? "s" : ""} you</button>` : ""}</h1></div>
     ${said ? `<p class="ssum">${esc(said)}</p>` : ""}${devs.length ? weekLine(d) : ""}${iss.map(i => incHtml(d, i)).join("")}
     ${info.length ? `<div class="fine" style="margin-top:12px">Also: ${esc(info.map(i => `${i.label || i.device} — ${i.detail}`).join(" · "))}</div>` : ""}
     ${devs.length ? tilesHtml(d) : ""}</div>`);
@@ -1862,14 +1894,17 @@ function hkHtml(x) {
     ${x.why ? `<div class="m">${esc(x.why)}</div>` : ""}
     <div class="ibtns">${x.can ? `<button class="sbtn chg" type="button" data-act="hkaccept" data-hk="${esc(x.ip)}">${ic("check")}Accept the new key</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc(`Tell me more about this: ${x.name} (${x.ip}): its ssh host key changed`)}">Ask</button></div></div>`;
 }
-function renderInbox(d) {
+// Needs you's cards, each {h: its html, need: whether it waits on the owner (needCount)}
+function needList(d) {
   const ps = (d.actions || {}).pending || [], sec = secItems(d, true).filter(x => x.top && !x.dis), hk = d.hostkeys || [];
   // the machines Maintenance has something for, less those already an item of their own above
   // (an update that is an item of its own is not said again here); each name opens its device at its update
   const own = new Set(sec.map(x => x.ip).filter(Boolean));
   const upd = ((d.updates || {}).hosts || []).filter(h => maintNeed(h) && !own.has(h.ip)), reb = upd.filter(h => h.reboot_since).length;
-  const parts = ps.map(propHtml).concat(hk.map(hkHtml), sec.map(nitHtml));
-  if (upd.length) parts.push(`<div class="nit c-blue"><div class="k">Maintenance</div><div class="t">${esc(`Something to update on ${upd.length} machine${upd.length > 1 ? "s" : ""}` + (reb ? ` · ${reb} reboot${reb > 1 ? "s" : ""} pending` : ""))}</div>
+  const parts = [], push = (h, need = true) => parts.push({h, need});
+  for (const p of ps) push(propHtml(p), p.status === "pending");
+  hk.map(hkHtml).concat(sec.map(nitHtml)).forEach(h => push(h));
+  if (upd.length) push(`<div class="nit c-blue"><div class="k">Maintenance</div><div class="t">${esc(`Something to update on ${upd.length} machine${upd.length > 1 ? "s" : ""}` + (reb ? ` · ${reb} reboot${reb > 1 ? "s" : ""} pending` : ""))}</div>
     <div class="m">${upd.map(h => `<button class="lnk" type="button" data-ip="${esc(h.ip)}" data-focus="manage" style="background:none;border:0;padding:0;font:inherit;margin-right:12px">${esc(h.name)} · ${esc(updWord(h)[1])}</button>`).join("")}</div>
     <div class="ibtns"><a class="sbtn" href="#maint">See them in Maintenance${ic("chev")}</a></div></div>`);
   // each new device by name, with what the owl said of it and the way to its story; phones and
@@ -1877,23 +1912,25 @@ function renderInbox(d) {
   const {nrows, phoneish, named, phones} = newDevRows(d);
   for (const r of named.slice(0, 3)) {
     const st = ((d.stories || {}).dev || {})[String(r.mac || "").toLowerCase()] || {}, o = st.owl || {};
-    parts.push(`<div class="nit c-blue"><div class="k">New device · ${esc(r.site.name)}</div><div class="t">${esc(r.name || r.vendor || r.ip)}</div>
+    push(`<div class="nit c-blue"><div class="k">New device · ${esc(r.site.name)}</div><div class="t">${esc(r.name || r.vendor || r.ip)}</div>
       <div class="m">${esc([r.ip, r.mac, r.name && r.vendor ? r.vendor : "", "first seen " + hmd(r.first_seen, NOW), r.here ? "here now" : r.heard ? "last heard " + hmd(r.heard, NOW) : ""].filter(Boolean).join(" · "))}</div>
       ${o.said ? `<div class="m">${ic("owl")} ${linkify(d, noCall(o.said))}</div>` : ""}
       <div class="ibtns">${r.routed === false ? "" : `<button class="sbtn chg" type="button" data-act="watch" data-sk="${esc(r.site.key)}" data-mac="${esc(r.mac)}" data-nm="${esc(r.name || "")}">Watch</button><button class="sbtn chg" type="button" data-act="known" data-sk="${esc(r.site.key)}" data-mac="${esc(r.mac)}">Known</button>`}${st.id ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(st.id)}">${ic("link")}Open the story</button>` : ""}</div></div>`);
   }
   const rest = [...named.slice(3), ...phones];
-  if (rest.length) parts.push(`<div class="nit c-blue"><div class="k">New devices · ${rest.length}${named.length ? " more" : ""}</div><div class="t">${esc(rest.slice(0, 4).map(r => r.name || (phoneish(r) ? "a phone" : r.vendor || r.ip)).join(", "))}${rest.length > 4 ? ` and ${rest.length - 4} more` : ""}</div>
+  if (rest.length) push(`<div class="nit c-blue"><div class="k">New devices · ${rest.length}${named.length ? " more" : ""}</div><div class="t">${esc(rest.slice(0, 4).map(r => r.name || (phoneish(r) ? "a phone" : r.vendor || r.ip)).join(", "))}${rest.length > 4 ? ` and ${rest.length - 4} more` : ""}</div>
       <div class="m">${esc([...new Set(rest.map(r => r.site.name))].join(" · "))}${phones.length ? " · phones and guests: the owl names them in its summary" : ""}</div>
       <div class="ibtns"><button class="sbtn" type="button" data-act="gosite" data-sk="${esc(new Set(rest.map(r => r.site.key)).size === 1 ? rest[0].site.key : "all")}">See them on Devices${ic("chev")}</button></div></div>`);
   // lanowl's own isolation self-check reaches you only when it fails (10-08)
   for (const [x, who] of [[d.shell || {}, "your questions"], [d.shell_audit || {}, "the hourly audit"]])
-    if (x.enabled && x.ok === false) parts.push(`<div class="nit c-red"><div class="k">lanowl itself</div><div class="t">The model's shell for ${who} failed its check</div><div class="m">${esc(x.why || "")}</div>
+    if (x.enabled && x.ok === false) push(`<div class="nit c-red"><div class="k">lanowl itself</div><div class="t">The model's shell for ${who} failed its check</div><div class="m">${esc(x.why || "")}</div>
       <div class="ibtns"><a class="sbtn" href="#more">See it in Ask → The model${ic("chev")}</a></div></div>`);
-  const n = ps.filter(p => p.status === "pending").length + hk.length + sec.length + (upd.length ? 1 : 0) + Math.min(named.length, 3) + (rest.length ? 1 : 0)
-    + [d.shell || {}, d.shell_audit || {}].filter(x => x.enabled && x.ok === false).length;
+  return parts;
+}
+function renderInbox(d) {
+  const parts = needList(d), n = parts.filter(x => x.need).length;
   put("inbox", `<div class="sh">Needs you${n ? ` <span class="r">${n}</span>` : ""}</div><div class="card nbox">` +
-    (parts.length ? parts.join("") : `<div class="nzero">${ic("check")}Nothing needs you.</div>`) + `</div>`);
+    (parts.length ? parts.map(x => x.h).join("") : `<div class="nzero">${ic("check")}Nothing needs you.</div>`) + `</div>`);
 }
 
 // lanowl's own vitals, under the sections in the sidebar (desktop)
@@ -1932,10 +1969,16 @@ function renderNet(d) {
   let h = `<div class="card c-${V[3]}"><div class="nhead"><span class="nico">${ic(V[2])}</span>
     <div style="min-width:0"><div class="nbig">${esc(V[0])}</div><div class="nsub">${esc(V[1])}${ww.state_since && st !== "down" ? " · since " + esc(clock(ww.state_since)) : ""}</div></div>
     ${link && L.failover ? `<span class="route">${esc(link)}</span>` : ""}</div>`;
-  // the day's latest event in one line, one tap from what happened; the targets, the counts, the
-  // week and the recent events folded, open while the internet is not fine
-  const evs = w.events || [], last = evs.slice(-1)[0];
-  if (last && NOW - last.ts < 86400) h += `<button class="wline" type="button" data-wan="${esc(last.ts)}"><span class="sd c-${last.kind === "blackout" ? "red" : last.kind === "blip" ? "yellow" : "orange"}"></span><span class="rt"><b>${esc(wanw(last.kind))} — ${esc(wanLen(last))}</b> · ${esc(clock(last.ts))}${last.why ? " · " + esc(last.why) : ""}</span>${ic("chev", "chev")}</button>`;
+  // the day's latest drop in one line, one tap from what happened; the targets, the counts, the
+  // week and the recent events folded, open while the internet is not fine. One drop is
+  // one event: the blip inside the main link's drop rides on it (`also`). lanowl's own gaps are
+  // never "the day's drop": they are said in the fold, as not counted.
+  const evs = w.events || [], mine = evs.filter(e => !e.own), last = mine.slice(-1)[0];
+  // a gap the owner's own action made says so, not the code's reading ("lanowl's own link dropped":
+  // the router it reaches the internet through was restarting)
+  const evText = e => [clock(e.ts), e.own && (e.own.id != null || !e.why) ? ownWhy(e) : e.why || "", ...wanAlso(e)].filter(Boolean).join(" · ");
+  const dot = e => e.own ? "gray" : e.kind === "blackout" ? "red" : e.kind === "blip" ? "yellow" : "orange";
+  if (last && NOW - last.ts < 86400) h += `<button class="wline" type="button" data-wan="${esc(last.ts)}"><span class="sd c-${dot(last)}"></span><span class="rt"><b>${esc(wanw(last.kind))} — ${esc(wanLen(last))}</b> · ${esc(evText(last))}</span>${ic("chev", "chev")}</button>`;
   h += `<details class="lf nfold" data-keep="nowNet"${st === "backup" || st === "down" || load("nowNet", false) ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">The targets, 24 hours, seven days</span></span></summary><div class="lfin">`;
   const t = ww.targets || {};
   if (Object.keys(t).length) h += `<div class="probes">` + Object.entries(t).map(([k, v]) =>
@@ -1946,27 +1989,35 @@ function renderNet(d) {
     : !A.on ? "uplink off" : "uplink on" + (A.link ? ", connected" + (A.signal != null ? ` (${A.signal} dBm)` : "") : A.link === false ? ", not connected" : "")
       + (A.net ? ", internet through it" : ", no internet through it"))}${A.story ? `<br>${esc(A.story)}` : ""}</div>`;
   const tile =(v, sub, l1, l2, wts) => `<div class="tile"${wts ? ` data-wan="${esc(wts)}"` : ""}><div class="tv">${v}${sub ? ` <small>${esc(sub)}</small>` : ""}</div><div class="tl">${esc(l1)}<br>${esc(l2)}</div></div>`;
-  const lastB = evs.filter(e => e.kind !== "main-outage").slice(-1)[0];
+  // the tiles count from the record, as the headline does (the watcher's own counters started at
+  // zero on a restart: no drop counted beside the drop of the same day)
+  const day = mine.filter(e => e.ts >= NOW - 86400), c24 = wanCount(evs, NOW - 86400);
+  const lastM = day.filter(e => e.kind === "main-outage").slice(-1)[0], longB = Math.max(0, ...day.filter(e => e.kind === "blip").map(e => e.s || 0));
+  const lastB = mine.filter(e => e.kind !== "main-outage").slice(-1)[0];
   h += `<div class="tiles">` +
-    (L.failover ? tile(ww.flaps_24h ?? "—", ww.flaps_24h && ww.last_flap_s != null ? "last " + dur(ww.last_flap_s) : "", cap(L.main) + " drops", "last 24h") : "") +
-    tile(ww.blips_24h ?? "—", ww.longest_blip_s ? "≤ " + dur(ww.longest_blip_s) : "", "Short blips", "last 24h") +
+    (L.failover ? tile(c24["main-outage"], lastM ? "last " + dur(lastM.s) : "", cap(L.main) + " drops", "last 24h", lastM ? lastM.ts : 0) : "") +
+    tile(c24.blip, longB ? "≤ " + dur(longB) : "", "Short blips", "last 24h") +
     (lastB ? tile(esc(hm(lastB.ts)), sameDay(lastB.ts, NOW) ? "" : wd(lastB.ts), lastB.kind === "blip" ? "Last blip" : "Last blackout", "tap for why", lastB.ts)
       : tile("none", "", "No blackout", "in 7 days")) + `</div>`;
   // Seven days of the WAN, from the events table. It only exists since the events began, so
   // the time before that is drawn as "no record", not as a clean week.
   const t1 = NOW, t0 = t1 - 7 * 86400, since = w.events_since, rec0 = since ? Math.max(t0, since) : t1;
-  const segs = (w.events || []).map(e => ({a: e.ts, b: e.ts + Math.max(e.s || 0, e.kind === "blip" ? 120 : 0),
-    cls: e.kind === "blackout" ? "bad" : e.kind === "blip" ? "blip" : "warn"}));
-  segs.sort((a, b) => WDRAW[a.cls] - WDRAW[b.cls]);
+  const segs = wanSegs(evs);
   if (st === "backup" || st === "down") segs.push({a: ww.state_since || ww.down_since || t1 - 60, b: t1, cls: st === "down" ? "bad" : "warn"});
-  const cnt = k => (w.events || []).filter(e => e.kind === k).length;
-  h += `<div class="vizh">Last 7 days<span class="r">${since && since > t0 ? "recorded since " + esc(clock(since)) : `${cnt("main-outage")} drops · ${cnt("blackout")} blackouts`}</span></div>` +
+  const own = evs.filter(e => e.own && e.ts >= t0);
+  h += `<div class="vizh">Last 7 days<span class="r">${since && since > t0 ? "recorded since " + esc(clock(since)) : esc(wanList(wanCount(evs, t0)) || "no drops")}</span></div>` +
     strip(segs, t0, t1, rec0) + dayAxis(t0, t1) +
-    `<div class="keys"><span><i class="k-ok"></i>${esc(L.failover ? L.main : "online")}</span>${L.failover ? `<span><i class="k-warn"></i>on backup</span>` : ""}<span><i class="k-bad"></i>no internet</span><span><i class="k-blip"></i>blip</span>${rec0 > t0 ? `<span><i class="k-nodata"></i>no record</span>` : ""}</div>`;
+    `<div class="keys"><span><i class="k-ok"></i>${esc(L.failover ? L.main : "online")}</span>${L.failover ? `<span><i class="k-warn"></i>on backup</span>` : ""}<span><i class="k-bad"></i>no internet</span><span><i class="k-blip"></i>blip</span>${wanKeys(segs)}${rec0 > t0 ? `<span><i class="k-nodata"></i>no record</span>` : ""}</div>`;
+  // lanowl's own gaps, said once: when they were and why, and that they are not counted
+  // (the gaps of one reason together: "Sun 10:05 for ~30s and 10:06 for ~40s, the router restarting for #12")
+  const byWhy = new Map();
+  for (const e of own) byWhy.set(ownWhy(e), [...(byWhy.get(ownWhy(e)) || []), e]);
+  if (own.length) h += `<div class="fine" style="padding:6px 16px 0">${own.length === 1 ? "One gap was" : own.length + " gaps were"} lanowl's own, not counted as drops: ${esc([...byWhy].map(([why, es]) =>
+    es.map((e, i) => `${i && sameDay(e.ts, es[i - 1].ts) ? hm(e.ts) : hmd(e.ts, NOW)} for ${wanLen(e)}`).join(" and ") + ", " + why).join("; "))}.</div>`;
   // the last three, each one tap from what happened
   const rec = evs.slice(-3).reverse();
   if (rec.length) h += `<div class="vizh">Recent<span class="r">tap one for what happened</span></div>` + rec.map(e =>
-    `<div class="wrow" data-wan="${esc(e.ts)}"><span class="sd c-${e.kind === "blackout" ? "red" : e.kind === "blip" ? "yellow" : "orange"}"></span><span class="rt"><span class="rn">${esc(wanw(e.kind))} — ${esc(wanLen(e))}</span><span class="rs wrap">${esc(clock(e.ts))}${e.why ? " · " + esc(e.why) : ""}</span></span>${ic("chev", "chev")}</div>`).join("");
+    `<div class="wrow" data-wan="${esc(e.ts)}"><span class="sd c-${dot(e)}"></span><span class="rt"><span class="rn">${esc(wanw(e.kind))} — ${esc(wanLen(e))}${e.own ? " · lanowl's own, not counted" : ""}</span><span class="rs wrap">${esc(evText(e))}</span></span>${ic("chev", "chev")}</div>`).join("");
   put("net", `<div class="sh">Internet</div>` + h + `</div></details></div>`);
 }
 
@@ -2007,7 +2058,7 @@ function renderModel(d) {
   if (l.health) { const hh = HEALTH[l.health] || HEALTH.unknown; h += `<span class="tagx c-${hh[2]}">${esc(l.health)}</span>`; }
   h += `<span class="fine" style="margin-left:auto">${l.at ? esc(ago(l.at)) + (l.fresh ? "" : " · stale") : ""}</span></div>`;
   if (l.running) h += `<div class="running"><span class="spin"></span>${l.queued ? "Starting — a fresh sweep first, then the owl…" : "The owl is reading the network…"}</div>`;
-  const said = owlSaidFor(noCall(l.summary), decideCount(d));
+  const said = owlSaidFor(noCall(l.summary), needCount(d));
   if (said) {
     const long = said.length > 240;
     h += `<p class="mtext${long && !S.expanded ? " clamp" : ""}">${linkify(d, said)}</p>`;
@@ -2416,8 +2467,7 @@ function tlRow(d, x, inSheet) {
     m.push(x.cause ? `${causeText(x.cause)}: expected, not a fault` : "",
       x.cause && x.where === "unknown" ? "" : x.why || "");
     // the same drop seen twice (a blip while the router switched links): one row
-    for (const a of x.also || []) m.push(a.kind === "blip" ? `no internet for ${wanLen(a)} of it`
-      : a.kind === "main-outage" ? `the ${LK().main} down for ${dur(a.s)} of it` : `${wanw(a.kind).toLowerCase()} for ${wanLen(a)} of it`);
+    m.push(...wanAlso(x));
     for (const msg of x.told || []) more += tgLine(msg, x.ts);
     attr = ` data-wan="${esc(x.ts)}"`;
   } else if (x.type === "telegram") {
@@ -2530,18 +2580,17 @@ function tlLanes(d) {
   const T = TL.d;
   // folded to one line by default: the events come first (the stranger scrolled 1.5 screens to the first one)
   if (!S.lanes) {
-    const nb = T.items.filter(x => x.type === "incident" && x.cat === "down" && x.members.length > 1 && x.members.some(v => inSite(d, v.ip))).length;
-    const nd = T.items.filter(x => x.type === "incident" && x.cat === "down" && x.members.some(v => inSite(d, v.ip))).length;
-    return `<div class="card tlfold"><span class="rs"><b>Seven days at a glance</b> · ${nd} outage${nd === 1 ? "" : "s"}${nb ? `, ${nb} time${nb > 1 ? "s" : ""} several went down together` : ""}</span><button class="sbtn" type="button" data-act="lanes">Show the lanes</button></div>`;
+    // the outages right after the owner's own actions are counted apart, as on Now and Devices
+    const outs = T.items.filter(x => x.type === "incident" && x.cat === "down" && x.members.some(v => inSite(d, v.ip)));
+    const nd = outs.filter(x => !x.cause).length, nw = outs.length - nd, nb = outs.filter(x => !x.cause && x.members.length > 1).length;
+    return `<div class="card tlfold"><span class="rs"><b>Seven days at a glance</b> · ${nWord(nd, "outage")}${nb ? `, ${nb} time${nb > 1 ? "s" : ""} several went down together` : ""}${nw ? `, ${nw} more right after your own actions` : ""}</span><button class="sbtn" type="button" data-act="lanes">Show the lanes</button></div>`;
   }
   const t1 = T.now, t0 = T.since, w = d.wan || {}, ww = w.watch || {};
   const st = w.state || (w.ok === false ? "down" : w.ok ? "ok" : "unknown");
-  const ws = S.site === "all" || S.site === "home" ? (w.events || []).map(e => ({a: e.ts, b: e.ts + Math.max(e.s || 0, e.kind === "blip" ? 120 : 0),
-    cls: e.kind === "blackout" ? "bad" : e.kind === "blip" ? "blip" : "warn"})) : null;
-  if (ws) ws.sort((a, b) => WDRAW[a.cls] - WDRAW[b.cls]);
+  const ws = S.site === "all" || S.site === "home" ? wanSegs(w.events) : null;
   if (ws && (st === "backup" || st === "down")) ws.push({a: ww.state_since || ww.down_since || t1 - 60, b: t1, cls: st === "down" ? "bad" : "warn"});
   const wrec = T.wan_since ? Math.max(t0, T.wan_since) : t1;
-  const CLS = {down: "bad", sched: "sched", paused: "paus"};
+  const CLS = {down: "bad", sched: "sched", paused: "paus", work: "work"};
   // every watched device, grouped as on the Devices tab: one with no trouble is a plain bar;
   // one no longer watched shows only for what it went through
   const watched = new Map((d.devices || []).map(x => [x.ip, x]));
@@ -2550,7 +2599,7 @@ function tlLanes(d) {
                  // green only from its first sample: no history for it yet (just added, or the
                  // history not loaded) is "not recorded yet", never a week of answers
                  return {ip, name: devName(d, ip, l.name || x.name), group: x.group || l.group || "", rec: recFrom(t0, firstOf(ip) ?? null),
-                         segs: l.segs.filter(v => S.sched || v[2] === "down").map(v => ({a: v[0], b: v[1], cls: CLS[v[2]] || "bad"}))}; })
+                         segs: l.segs.filter(v => S.sched || v[2] === "down" || v[2] === "work").map(v => ({a: v[0], b: v[1], cls: CLS[v[2]] || "bad"}))}; })
     .filter(l => l.segs.length || watched.has(l.ip))
     .sort((a, b) => grank(a.group) - grank(b.group) || String(a.group).localeCompare(String(b.group)) || String(a.name).localeCompare(b.name));
   const moved = lanes.some(l => l.segs.some(v => v.cls === "bad"));
@@ -2561,12 +2610,13 @@ function tlLanes(d) {
     : `<div class="lrow${wan ? " wan" : ""}"><span class="ll">${esc(label)}</span>${strip(segs, t0, t1, rec0, "lanebar")}</div>`;
   let lastGroup = null;
   const laneRows = lanes.map(l => (l.group !== lastGroup ? `<div class="lgrp">${esc((lastGroup = l.group) || "other")}</div>` : "") + lane(l.name, l.segs, l.rec, l.ip)).join("");
-  const nq = Object.entries(T.lanes || {}).filter(([ip]) => inSite(d, ip)).reduce((t, [, l]) => t + l.segs.filter(v => v[2] !== "down").length, 0);
-  return `<div class="card"><div class="vizh" style="margin-top:0">Seven days at a glance<span class="r">${bands.length ? `${bands.length} time${bands.length > 1 ? "s" : ""} several went down together: shaded · ` : ""}<button class="flnk" type="button" data-act="lanes">Fold</button></span></div>
+  const nq = Object.entries(T.lanes || {}).filter(([ip]) => inSite(d, ip)).reduce((t, [, l]) => t + l.segs.filter(v => v[2] === "sched" || v[2] === "paused").length, 0);
+  const nwb = bands.filter(x => x.cause).length;
+  return `<div class="card"><div class="vizh" style="margin-top:0">Seven days at a glance<span class="r">${bands.length ? `${bands.length} time${bands.length > 1 ? "s" : ""} several went down together${nwb ? `, ${nwb} of them right after your own actions` : ""}: shaded · ` : ""}<button class="flnk" type="button" data-act="lanes">Fold</button></span></div>
     <div class="lanes"><div class="lrow"><span></span>${dayAxis(t0, t1, innerWidth < 700)}</div>${ws ? lane("Internet", ws, wrec, null, true) : ""}
-    <div class="lbody">${laneRows || `<div class="fine">No device watched yet.</div>`}${lanes.length && !moved ? `<div class="fine">Nothing went down in 7 days${S.sched ? "" : ", schedules and pauses aside"}.</div>` : ""}
+    <div class="lbody">${laneRows || `<div class="fine">No device watched yet.</div>`}${lanes.length && !moved ? `<div class="fine">Nothing went down in 7 days${[lanes.some(l => l.segs.some(v => v.cls === "work")) ? "your own actions" : "", S.sched ? "" : "schedules and pauses"].filter(Boolean).map((x, i, a) => (i ? " and " : ", ") + x + (i === a.length - 1 ? " aside" : "")).join("")}.</div>` : ""}
     <div class="lbands">${bands.map(x => `<i class="tlband" style="left:${pc(x.a).toFixed(3)}%;width:${(pc(x.b) - pc(x.a)).toFixed(3)}%"></i>`).join("")}</div></div></div>
-    <div class="keys" style="margin-top:10px"><span><i class="k-ok"></i>answering</span><span><i class="k-bad"></i>down</span>${S.sched ? `<span><i class="k-sched"></i>asleep on schedule</span><span><i class="k-paus"></i>paused</span>` : ""}${ws && ws.some(v => v.cls === "blip") ? `<span><i class="k-blip"></i>blip</span>` : ""}${(ws && wrec > t0) || lanes.some(l => l.rec > t0) ? `<span><i class="k-nodata"></i>not recorded yet</span>` : ""}</div>
+    <div class="keys" style="margin-top:10px"><span><i class="k-ok"></i>answering</span><span><i class="k-bad"></i>down</span>${S.sched ? `<span><i class="k-sched"></i>asleep on schedule</span><span><i class="k-paus"></i>paused</span>` : ""}${ws && ws.some(v => v.cls === "blip") ? `<span><i class="k-blip"></i>blip</span>` : ""}${wanKeys([...(ws || []), ...lanes.flatMap(l => l.segs)])}${(ws && wrec > t0) || lanes.some(l => l.rec > t0) ? `<span><i class="k-nodata"></i>not recorded yet</span>` : ""}</div>
     <label class="toggle tltog"><span>Show devices asleep on schedule or paused <span class="fine">(${nq})</span></span><span class="sw"><input type="checkbox" id="sched"${S.sched ? " checked" : ""}><span></span></span></label></div>`;
 }
 function renderLog(d) {
@@ -3585,7 +3635,10 @@ function updWord(x) {
   let w = x.kind === "routeros" ? (x.ros_behind ? ["orange", `${x.latest} out`] : ["green", "up to date"])
     : ex ? (ex.latest ? ["orange", `${ex.latest.short} out`] : ["green", "up to date"])
     : rl ? (rl.latest ? ["orange", `${rlShort(rl.latest.version)} out`] : ["green", "up to date"])
-    : ({esxi: 1, openwrt: 1, unifi: 1, reolink: 1})[x.kind] ? ["gray", "not checked"] : stale ? ["orange", "lists old"]
+    // old package lists and what they already list, said together: never "1 update waiting" in
+    // one place and "updates unknown" in another for the same machine
+    : ({esxi: 1, openwrt: 1, unifi: 1, reolink: 1})[x.kind] ? ["gray", "not checked"]
+    : stale ? ["orange", `lists ${dur(x.lists_age)} old${x.updates ? ` · ${nWord(x.updates, "update")} known` : ""}`]
     : x.updates ? ["orange", `${x.updates} waiting${x.security ? `, ${x.security} security` : ""}`]
     : x.ctr_waiting ? ["orange", `${x.ctr_waiting} container${x.ctr_waiting > 1 ? "s" : ""} to update`] : ["green", "up to date"];
   if (x.reboot_since) w = ["orange", w[1] + " · reboot pending"];
@@ -3709,7 +3762,8 @@ function hostRows(d) {
 // Updates, backups and the scan are Maintenance's.
 function renderSec(d) {
   const U = d.updates || {}, X = d.exposure || {}, b = $("b-sec"), R = U.running || {};
-  const top = secItems(d, true).filter(x => x.top && !x.dis && x.area === "sec").length;      // the badge: every site
+  // the badge: what is open here, on every site — the number beside Open when All sites is chosen
+  const top = secItems(d, true).filter(x => !x.dis && x.area === "sec").length;
   b.hidden = !top; b.textContent = top || "";
   const noModel = (d.model_switch || {}).on === false;
   $("sec-when").textContent = U.enabled === false ? "The morning check is off until you switch it on: Settings → Updates."
@@ -3778,7 +3832,9 @@ function machineState(d, x) {
     : [ros && !x.ros_behind ? `${x.os}, up to date` : x.os,
     ros ? [x.ros_behind ? `${x.latest} available${x.security ? " — a security release" : ""}` : "",
            x.fw_new && x.fw && x.fw !== x.fw_new ? `firmware ${x.fw} → ${x.fw_new}${x.ros_behind ? "" : " (one reboot)"}` : ""].filter(Boolean).join(" · ")
-        : stale ? `package lists ${dur(x.lists_age)} old — updates unknown`
+        : stale ? `package lists ${dur(x.lists_age)} old: it has not looked for updates since` + (x.updates
+          ? `; known so far: ${(x.packages || []).slice(0, 2).map(p => `${p.pkg} ${p.from} → ${p.to}`).join(", ") || nWord(x.updates, "update")}${x.updates > 2 && (x.packages || []).length ? ` and ${x.updates - 2} more` : ""}`
+          : ", so its updates are unknown")
         : x.updates ? `${x.updates} update${x.updates > 1 ? "s" : ""}${x.security ? ` (${x.security} security)` : ""}` : "up to date",
     x.phased ? `${x.phased} held back by Ubuntu — they come by themselves` : "",
     x.ctr_waiting ? `${x.ctr_waiting} container${x.ctr_waiting > 1 ? "s" : ""} with a newer version (updated by hand — see below)` : "",
@@ -3788,6 +3844,8 @@ function machineState(d, x) {
   const inst = (U.upgradable || []).includes(x.ip) && (x.updates || stale) && !x.error;
   // a Linux machine not updated from here (lanowl's own host: its update would restart lanowl itself)
   if (x.kind === "linux" && x.updates && !(U.upgradable || []).includes(x.ip)) bits.push("updated by hand — not from here");
+  // its Update runs apt-get update first (updates.py): the lists are read again before anything is installed
+  else if (inst && stale) bits.push("Update reads the package lists again first");
   const p = [...(A.pending || []), ...(A.recent || [])].filter(q => q.ip === x.ip && UPG.includes(q.action)).sort((a, b) => b.id - a.id)[0];
   const o = (p || {}).outcome || {};
   const recent = p && p.done_ts && NOW - p.done_ts < 3600 && !(U.last_manual && U.last_manual > p.done_ts);
@@ -4274,7 +4332,8 @@ function renderSheet() {
   const s = x ? devState(x, sh) : null;
   const O = outages(d), segs = O.m[ip] || [];
   const openDown = lbx.find(e => e.kind === "down" && e.open);
-  const unsched = segs.filter(v => !v.sched).length, nPaus = segs.filter(v => v.cls === "paus").length, nSch = segs.length - unsched - nPaus;
+  const unsched = segs.filter(dropped).length, nPaus = segs.filter(v => v.cls === "paus").length, nWork = segs.filter(v => v.work).length;
+  const nSch = segs.length - unsched - nPaus - nWork;
   const secH = secHtml(d, ip);
   const chips = x ? `<span class="shchip mono">${esc(ip)}</span><span class="shchip">${esc(GN(x.group))}</span><span class="shchip">${esc(siteName(d, x.site))}</span><span class="shchip">${esc(x.criticality)}</span>${x.listed ? `<span class="shchip">in the list: ${esc(x.listed)}</span>` : ""}${unsched ? `<span class="shchip warn">↓${unsched} this week</span>` : ""}`
     : `<span class="shchip mono">${esc(ip)}</span><span class="shchip">${known ? "not a watched device" : "no longer monitored"}</span>`;
@@ -4299,7 +4358,7 @@ function renderSheet() {
       const H = S.hist && S.hist.ok ? S.hist : null;
       const n = H ? H.buckets.reduce((t, b) => t + b[1], 0) : 0, u = H ? H.buckets.reduce((t, b) => t + b[2], 0) : 0;
       const pct = v => v == null ? "—" : (v >= 99.95 ? "100" : v.toFixed(1)) + "<small>%</small>";
-      const extra = [nSch ? `+${nSch} sched.` : "", nPaus ? `+${nPaus} paused` : ""].filter(Boolean).join(" ");
+      const extra = [nWork ? `+${nWork} your actions` : "", nSch ? `+${nSch} sched.` : "", nPaus ? `+${nPaus} paused` : ""].filter(Boolean).join(" ");
       h += `<div class="fine" style="margin:6px 2px 8px;font-size:14px;font-weight:600;color:var(--${DSTATE[s][1]}-t)">${esc(DSTATE[s][0])}${openDown ? (s === "paused" ? " · off since " : " · since ") + esc(clock(openDown.ts)) + " (" + esc(dur(NOW - openDown.ts)) + ")" : ""}</div>
         <div class="four"><div class="${s === "down" ? "bad" : ""}"><b>${nowV}</b><span>right now</span></div><div><b>${H ? pct(n ? 100 * u / n : null) : "…"}</b><span>answered · 24 h</span></div>
           <div><b>${H ? pct(H.uptime_7d) : "…"}</b><span>answered · 7 days</span></div><div><b>${unsched}${extra ? `<small> ${esc(extra)}</small>` : ""}</b><span>outages · 7 days</span></div></div>
@@ -4316,7 +4375,7 @@ function renderSheet() {
     }
     const rec7 = recFrom(O.rec0, S.hist && S.hist.ok ? S.hist.first_7d : undefined);
     h += `<div class="card"><div class="vizh" style="margin-top:0">Last 7 days</div>${strip(segs, O.t0, O.t1, rec7, "thin")}${dayAxis(O.t0, O.t1)}
-      <div class="keys"><span><i class="k-ok"></i>up</span><span><i class="k-bad"></i>down</span><span><i class="k-sched"></i>asleep on schedule</span>${segs.some(v => v.cls === "paus") ? `<span><i class="k-paus"></i>paused</span>` : ""}${rec7 > O.t0 ? `<span><i class="k-nodata"></i>no record</span>` : ""}</div></div>`;
+      <div class="keys"><span><i class="k-ok"></i>up</span><span><i class="k-bad"></i>down</span>${nWork ? `<span><i class="k-work"></i>right after your action</span>` : ""}<span><i class="k-sched"></i>asleep on schedule</span>${segs.some(v => v.cls === "paus") ? `<span><i class="k-paus"></i>paused</span>` : ""}${rec7 > O.t0 ? `<span><i class="k-nodata"></i>no record</span>` : ""}</div></div>`;
     const siteRow = x && x.can_site ? `<div class="row"><span class="sd c-gray"></span><span class="rt"><span class="rn">Another network</span><span class="rs wrap">behind this router? Make it a site: its own chip, its devices, its DHCP list</span></span>
       <button class="rowbtn" type="button" data-act="mksite">Make it a site</button></div>` : "";
     if (monRow || siteRow) h += `<div class="list">${monRow}${siteRow}</div>`;

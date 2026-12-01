@@ -1615,7 +1615,10 @@ class Lanowl:
             d.update(health=llm.get("overall_health"), summary=llm.get("summary"),
                      issues=[{"device": label(i.get("device"), i.get("ip")),
                               "severity": i.get("severity"), "cause": i.get("root_cause"),
-                              "recommendation": i.get("recommendation")}
+                              "recommendation": i.get("recommendation"),
+                              # a new device's own words (the Telegram message's 🦉 line): the
+                              # dashboard's line about that device, not the whole summary
+                              **({"note": str(i["note"]).strip()} if str(i.get("note") or "").strip() else {})}
                              for i in (llm.get("issues") or [])[:10]])
         self._on_event("audit", None, json.dumps(d, ensure_ascii=False, default=str))
 

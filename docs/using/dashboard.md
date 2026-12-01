@@ -27,11 +27,11 @@ What needs you, first: the headline, then **Needs you** right under it. On a com
 internet, the owl and the sites sit beside them.
 
 - **The headline** says the state of the network in one line: "Cam Garage is down", "All
-  clear", or "All answering · 2 to decide" when every device answers but something waits for
-  your decision (a proposal, a security finding, a new device: tap the count to jump to
-  **Needs you**; the pill at the top reads "All answering" then). It also says how many of
-  all devices answer (asleep and paused said apart, the same count as the digest's), the
-  internet, and each site.
+  clear", or "All answering · 2 need you" when every device answers but something waits in
+  **Needs you** (tap the count to jump there; the pill at the top reads "All answering" then).
+  It is the same number as beside **Needs you** and on the Now tab: one count. It also says how
+  many of all devices answer (asleep and paused said apart, the same count as the digest's),
+  the internet (its drops in 24 hours, from the record), and each site.
 - **The incident card**, when there is one: the problem, its severity, since when, and its
   trail: when it stopped answering, what lanowl sent about this incident and where it went
   (with the day, when not today), the owl's diagnosis, a proposal waiting for you. A service that fails every
@@ -39,7 +39,13 @@ internet, the owl and the sites sit beside them.
   shows the device; **Ask about it** starts a question with its facts.
 - **Dropped this week**: under the headline, one grey line, "3 devices dropped at least once
   this week", with **See them on Devices** (the Devices tab, filtered to those devices). It is
-  not drawn when none dropped. Scheduled sleep and paused devices do not count.
+  not drawn when none dropped. Scheduled sleep and paused devices do not count, nor an outage
+  that began while one of your own actions ran, or within two minutes after it ended, on that
+  device, on the main router (for a device of your home network), or on a device it is reached
+  through (its `depends_on` in [the inventory](../setup/inventory.md)): a router restarting for its update takes
+  everything behind it down for a minute. That is your work, drawn in blue on the device's bar,
+  and the line says "your own actions aside". A device behind an access point says so with
+  `depends_on`; without it, its outage during the access point's update counts as a drop.
 - **Groups**: a tile for each group with something down, saying what. A device that is down now
   and has already dropped earlier in the week says so under its name ("2nd time this week"). The
   groups where nothing is down are one line ("11 groups, all answering"); a tap opens their tiles.
@@ -47,13 +53,17 @@ internet, the owl and the sites sit beside them.
   key lanowl knew, the one it offers now, and **Accept the new key**), the security findings
   that matter (each saying what story it is part of, with **Open the story**), the machines
   Maintenance has something for (each name opens its sheet at its Maintenance tab), and each device on a
-  network for the first time by name, with what the owl said of it.
+  network for the first time by name, with what the owl said of it (its note about that device,
+  or the part of its sentence that names it).
   Buttons that change something are blue with a tick; the ones that only open something end
   with an arrow.
 - **Internet**: online, on the backup line, or down, through which link, and the day's latest
-  event in one line (tap it to see where it broke). The targets' answers, drops and blips in 24
-  hours, seven days as a bar and the recent events are one tap away, open by themselves while the
-  internet is not fine.
+  drop in one line (tap it to see where it broke). One drop is one event: a blip while the router
+  switched to the backup is part of the main link's drop ("no internet for ~30s of it"). The
+  targets' answers, drops and blips in 24 hours, seven days as a bar and the recent events are
+  one tap away, open by themselves while the internet is not fine. lanowl's own gaps (its own
+  link dropped, or the router was restarting for your action) are drawn and said once, never
+  counted as the internet's drops.
 - **Sites**: each site with its devices answering and its unnamed devices.
 - **The owl**: what it says now (its last audit), what is getting worse this week (its own
   look at the week and the monitor's numbers: the same list the digest carries; gear asleep on
@@ -144,8 +154,9 @@ site (a weekly review that names a device of each site is under each); one that 
 owl's all is well, lanowl's own news) is under **All sites**. The counts on
 the kinds are that site's. Tapping an action opens it in a sheet (its steps, what it found, its buttons); tapping anything
 about a device opens that device's sheet at it.
-**Seven days at a glance** (a lane per device, moments when several went down together shaded)
-is folded to one line; **Show the lanes** opens it.
+**Seven days at a glance** (a lane per device, moments when several went down together shaded,
+the outages right after your own actions in blue) is folded to one line; **Show the lanes**
+opens it.
 
 ![The Timeline](../img/log-wide.png)
 
@@ -154,7 +165,8 @@ is folded to one line; **Show the lanes** opens it.
 What could let someone in. One card, **How exposed the network is**:
 
 - **Open**: every finding not accepted, the worst first, each saying where it came from (the
-  owl's review, the update check, a log) and what story it is part of. **How to fix** shows the
+  owl's review, the update check, a log) and what story it is part of; the tab's badge is how
+  many (Maintenance's is its **To update**). **How to fix** shows the
   owl's written fix for you to apply yourself; **Accept** takes it off the list until it
   changes (with a note, if you like).
 - **From the internet**: what each site looks like from outside, one line each.
@@ -182,7 +194,9 @@ Updates, reboots, backups and the monthly scan, what needs you first.
 
 - **To update**: each machine with something to install (updates, a newer RouterOS, ESXi or
   firmware, a container, package lists too old to say) or a reboot pending, with **Update**,
-  **Approve** or **Reboot** where they apply. A tap opens its sheet at its Maintenance tab.
+  **Approve** or **Reboot** where they apply. A machine whose package lists are old says so with
+  what they already list ("lists 30d old · 1 update known"); its **Update** reads them again
+  first. A tap opens its sheet at its Maintenance tab.
 - **Not read**: a machine the check could not read, and why.
 - **Everything else**, folded: the machines up to date, and those not checked (no update feed
   for them, or backed up only).
