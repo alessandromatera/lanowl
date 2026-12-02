@@ -477,6 +477,10 @@ details.lf>.lfin{border-top:1px solid var(--sep)}
 .diag .ic{width:17px;height:17px;color:var(--indigo);margin-top:2px}
 
 /* ---- internet ---- */
+/* its name inside its card, as a card's kind on Needs you: beside the status (from 1280px) the
+   two cards start on one line, not the internet a label's height lower */
+.nkick{font-size:11px;font-weight:650;letter-spacing:.05em;text-transform:uppercase;color:var(--ink2);margin-bottom:10px}
+.o4{margin-top:22px}
 .nhead{display:flex;align-items:center;gap:12px}
 /* the internet on Now: its state and its latest event of the day in sight, the rest folded */
 .wline{display:flex;align-items:center;gap:10px;width:100%;margin-top:12px;padding:0;border:0;background:none;text-align:left;color:inherit;font:inherit;font-size:14px;cursor:pointer}
@@ -877,6 +881,7 @@ html.modal{overflow:hidden}
 @media (min-width:1280px){
   .gnow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:0 16px;align-items:start}
   .ncol{display:block;min-width:0}
+  .o4{margin-top:0}
 }
 @media (min-width:900px) and (max-width:1099px){
   .dsite{display:none}
@@ -1909,7 +1914,7 @@ function renderNet(d) {
              backup: ["On the backup link", `the ${L.main} is down — traffic is on ${link || "the " + L.backup}`, "backup", "orange"],
              down: ["No internet", ww.down_since ? "since " + clock(ww.down_since) + " · " + dur(NOW - ww.down_since) : "nothing answers", "off", "red"],
              unknown: ["Unknown", "no WAN reading yet", "globe", "gray"]}[st] || ["Unknown", "", "globe", "gray"];
-  let h = `<div class="card c-${V[3]}"><div class="nhead"><span class="nico">${ic(V[2])}</span>
+  let h = `<div class="card c-${V[3]}"><div class="nkick">Internet</div><div class="nhead"><span class="nico">${ic(V[2])}</span>
     <div style="min-width:0"><div class="nbig">${esc(V[0])}</div><div class="nsub">${esc(V[1])}${ww.state_since && st !== "down" ? " · since " + esc(clock(ww.state_since)) : ""}</div></div>
     ${link && L.failover ? `<span class="route">${esc(link)}</span>` : ""}</div>`;
   // the day's latest drop in one line, one tap from what happened; the targets, the counts, the
@@ -1961,7 +1966,7 @@ function renderNet(d) {
   const rec = evs.slice(-3).reverse();
   if (rec.length) h += `<div class="vizh">Recent<span class="r">tap one for what happened</span></div>` + rec.map(e =>
     `<div class="wrow" data-wan="${esc(e.ts)}"><span class="sd c-${dot(e)}"></span><span class="rt"><span class="rn">${esc(wanw(e.kind))} — ${esc(wanLen(e))}${e.own ? " · lanowl's own, not counted" : ""}</span><span class="rs wrap">${esc(evText(e))}</span></span>${ic("chev", "chev")}</div>`).join("");
-  put("net", `<div class="sh">Internet</div>` + h + `</div></details></div>`);
+  put("net", h + `</div></details></div>`);
 }
 
 // The local model's switch: the first row of Ask's model side, with its name and when it audits.
