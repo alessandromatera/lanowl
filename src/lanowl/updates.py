@@ -1313,13 +1313,16 @@ class Updates:
                                         "waiting is unknown"})
                 rest = [u for u in h.get("updates") or [] if not u.get("security")]
                 held = [u for u in rest if u.get("phased")]
+                # the packages are its fingerprint, as for security updates: an accepted
+                # "updates waiting" comes back when a new package joins the list
+                rfp = sorted({u["pkg"] for u in rest})
                 if rest:
-                    out.append({"key": f"upd:{ip}", "ip": ip, "page": False,
+                    out.append({"key": f"upd:{ip}", "ip": ip, "page": False, "fp": rfp,
                                 "text": f"{who}: {plural(len(rest) - len(held), 'update')} waiting"
                                         + (f" + {len(held)} held back by Ubuntu's phased "
                                            f"rollout ({_by_itself(len(held), 'comes', 'come')})" if held else "")}
                                if len(rest) > len(held) else
-                               {"key": f"upd:{ip}", "ip": ip, "page": False,
+                               {"key": f"upd:{ip}", "ip": ip, "page": False, "fp": rfp,
                                 "text": f"{who}: {plural(len(held), 'update')} held back by Ubuntu's "
                                         f"phased rollout — {_by_itself(len(held), 'installs', 'install')} "
                                         "in a few days"})
@@ -1335,7 +1338,7 @@ class Updates:
                                            f"{'was a security release' if len(sec) == 1 else 'were security releases'}"
                                            if sec else "")})
                 if h.get("fw_new") and h.get("fw") and h["fw_new"] != h["fw"]:
-                    out.append({"key": f"fw:{ip}", "ip": ip, "page": False,
+                    out.append({"key": f"fw:{ip}", "ip": ip, "page": False, "fp": [h["fw_new"]],
                                 "text": f"{who}: RouterBOARD firmware {h['fw']} → {h['fw_new']}"})
             elif h.get("kind") == "esxi" and h.get("esxi_latest"):
                 # pages, once for each newest build, when a release it misses fixed a vulnerability
@@ -1356,10 +1359,12 @@ class Updates:
                 if ups:
                     names = ", ".join(u["pkg"] for u in ups[:6]) + ("…" if len(ups) > 6 else "")
                     out.append({"key": f"upd:{ip}", "ip": ip, "page": False,
+                                "fp": sorted({u["pkg"] for u in ups}),
                                 "text": f"{who}: {plural(len(ups), 'update')} waiting — {names}"})
             elif h.get("kind") == "homeassistant":
                 for u in self._ha_own(h):
                     out.append({"key": f"ha:{u['entity']}", "ip": ip, "page": False,
+                                "fp": [str(u.get("latest") or "")],
                                 "text": f"{u['title']}: {u.get('installed')} → {u.get('latest')} "
                                         "(Home Assistant)"})
         for ip, ports in (self.rec.get("ports") or {}).items():

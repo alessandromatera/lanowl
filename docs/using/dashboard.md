@@ -200,8 +200,9 @@ Updates, reboots, backups and the monthly scan, what needs you first.
   what they already list ("lists 30d old · 1 update known"); its **Update** reads them again
   first. A tap opens its sheet at its Maintenance tab.
 - **Not read**: a machine the check could not read, and why.
-- **Everything else**, folded: the machines up to date, and those not checked (no update feed
-  for them, or backed up only).
+- **Everything else**, folded: the machines whose update you accepted (still out, but neither in
+  **To update** nor in Needs you until something new shows up; **Undo** is on the machine's sheet),
+  the machines up to date, and those not checked (no update feed for them, or backed up only).
 - **Backups**: how many were backed up in the last two months, where they go, the machines with
   no backup set up (folded), and **Back up everything now**.
 - **Deep scan**: when it last ran, what applies, every machine's matches behind a fold, and

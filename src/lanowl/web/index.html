@@ -1808,8 +1808,9 @@ function renderStatus(d) {
 // what a security item is part of (timeline.story_index): "your own setup work", not a lone critical
 const storyOf = x => x.sid ? (((S.d || {}).stories || {}).cfg || {})[x.sid] : null;
 const storyLine = po => po ? `<div class="m pof">${ic("link")}${po.kind === "work" ? esc(cap(poText(po, NOW))) : `Part of the story of ${esc(po.name)}, which joined ${esc(hmd(po.ts, NOW))}`} · ${esc(po.why)}</div>` : "";
-// the update check's findings about a machine's own software, against its containers, ports and scans
-const SOFTK = /^(esxi|ros|rlk|secupd|upd|lists|ha|fw|reboot):/;
+// the update check's findings about a machine's own software and a container's newer version or
+// tag, against a container's advisories, ports and scans: what makes it orange in Maintenance
+const SOFTK = /^(esxi|ros|rlk|secupd|upd|lists|ha|fw|reboot):|^ctr:[^:]+:[^:]+:(app|tag):/;
 const nitTone = x => x.sev === "critical" ? "red" : x.sev === "high" ? "orange" : "yellow";
 function nitHtml(x) {
   const c = nitTone(x);
@@ -1842,7 +1843,7 @@ function needList(d) {
   // the machines Maintenance has something for, less those already an item of their own above
   // (an update that is an item of its own is not said again here); each name opens its device at its update
   const own = new Set(sec.map(x => x.ip).filter(Boolean));
-  const upd = ((d.updates || {}).hosts || []).filter(h => maintNeed(h) && !own.has(h.ip)), reb = upd.filter(h => h.reboot_since).length;
+  const upd = ((d.updates || {}).hosts || []).filter(h => maintNeed(h, d) && !own.has(h.ip)), reb = upd.filter(h => h.reboot_since).length;
   const parts = [], push = (h, need = true) => parts.push({h, need});
   for (const p of ps) push(propHtml(p), p.status === "pending");
   hk.map(hkHtml).concat(sec.map(nitHtml)).forEach(h => push(h));
@@ -2141,7 +2142,7 @@ function waitTags(d) {
   for (const h of d.hostkeys || []) add(h.ip, "Host key", "orange");
   for (const x of secItems(d, true)) if (!x.dis && x.ip && x.area !== "dev")
     x.area === "sec" ? add(x.ip, "Security", x.top ? "red" : "orange") : /^err:/.test(x.key || "") ? add(x.ip, "Not read", "gray") : add(x.ip, "Update", "blue");
-  for (const h of (d.updates || {}).hosts || []) if (maintNeed(h)) add(h.ip, "Update", "blue");
+  for (const h of (d.updates || {}).hosts || []) if (maintNeed(h, d)) add(h.ip, "Update", "blue");
   return m;
 }
 function renderDevices(d) {
@@ -3588,8 +3589,15 @@ function updWord(x) {
   return w;
 }
 // Maintenance has something for this machine: an update, a release out, old package lists, a
-// container to update, a reboot pending (updWord's orange) — and it was read
-const maintNeed = x => !x.error && updWord(x)[0] === "orange";
+// container to update, a reboot pending (updWord's orange) — it was read, and the owner has not
+// accepted everything the update check says of it (updates.py dismiss: out of what needs you
+// until something new shows up)
+const maintNeed = (x, d = S.d) => !x.error && updWord(x)[0] === "orange" && !maintAccepted(x, d);
+// every one of the update check's findings about the machine's software accepted (none: not accepted)
+const maintAccepted = (x, d = S.d) => {
+  const fs = (((d || {}).updates || {}).findings || []).filter(f => f.ip === x.ip && SOFTK.test(f.key || ""));
+  return fs.length > 0 && fs.every(f => f.dismissed);
+};
 // One machine as a Maintenance row: what its update check says, its backup, how long it has been
 // up, and the button its state calls for (machineState, rebootState). A tap opens it at Manage.
 function maintRow(d, x, bk) {
@@ -3597,6 +3605,7 @@ function maintRow(d, x, bk) {
   const useRb = rb && (rb.busy || (!(m && m.btn) && rb.pend && rb.can));
   const btn = useRb ? rb.btn : m ? m.btn : "", res = (m && m.res) || (rb && rb.res) || "";
   const w = x ? updWord(x) : ["gray", "backup only"];
+  if (x && !x.error && w[0] === "orange" && !m.busy && maintAccepted(x, d)) w[0] = "gray";
   const bw = !bk ? "no backup set up" : bk.busy ? "backing up…" : bk.ok === false ? "backup failed" : bk.last_ok ? "backup " + agoShort(bk.last_ok) : "never backed up";
   const bits = x ? (x.error ? [x.error] : m.bits) : [bk && bk.what ? cap(bk.what) : "backed up, its updates not checked"];
   const sub = [...bits, bw, x && x.uptime ? "up for " + dur(x.uptime) : ""].filter(Boolean).join(" · ");
@@ -3608,14 +3617,16 @@ function renderMaint(d) {
   const all = U.hosts || [], hs = all.filter(x => inSite(d, x.ip)), bks = B.enabled ? (B.machines || []) : [];
   const bkOf = x => bks.find(m => m.ip === x.ip || m.key === x.ip);
   // the badge: every site, what needs you (an update running or waiting for its Approve stays in)
-  const nb = all.filter(maintNeed).length;
+  const nb = all.filter(x => maintNeed(x, d)).length;
   $("b-maint").hidden = !nb; $("b-maint").textContent = nb || "";
   if (U.enabled === false) $("maint-when").textContent = "The morning check is off until you switch it on: Settings → Updates.";
   else put("maint-when", `Checked by itself every morning at ${esc(U.at || "06:30")}; an update or a reboot runs only when you approve it.`);
-  const need = hs.filter(x => maintNeed(x) || machineState(d, x).busy);
+  const need = hs.filter(x => maintNeed(x, d) || machineState(d, x).busy);
   const unread = hs.filter(x => x.error), seen = new Set([...need, ...unread].map(x => x.ip));
   const fine = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] === "green");
-  const nocheck = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] !== "green");
+  // an update you accepted: still out, not counted; its Undo is on its device
+  const acc = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] === "orange");
+  const nocheck = hs.filter(x => !seen.has(x.ip) && updWord(x)[0] === "gray");
   const have = new Set(all.map(x => x.ip));
   const bkOnly = bks.filter(m => !(m.ip && have.has(m.ip)) && (S.site === "all" || (m.ip && inSite(d, m.ip))));
   const reb = hs.filter(x => x.reboot_since).length, conf = Object.entries(sc.found || {}).filter(([ip, v]) => inSite(d, ip) && v.confirmed).length;
@@ -3625,9 +3636,10 @@ function renderMaint(d) {
   h += `<div class="sh">To update${need.length ? ` <span class="r">${need.length}</span>` : ""}</div><div class="list">` +
     (need.length ? need.map(x => maintRow(d, x, bkOf(x))).join("") : `<div class="nzero">${ic("check")}${U.last ? "Nothing to update." : U.enabled === false ? "The morning check is off: Settings → Updates switches it on." : "The first check runs at " + esc(U.at || "06:30") + "."}</div>`) + `</div>`;
   if (unread.length) h += `<div class="sh">Not read <span class="r">${unread.length}</span></div><div class="list">` + unread.map(x => maintRow(d, x, bkOf(x))).join("") + `</div>`;
-  if (fine.length || nocheck.length || bkOnly.length) {
+  if (fine.length || acc.length || nocheck.length || bkOnly.length) {
     const fold = (id, a, b, rows) => `<details class="lf" data-how="${id}"${CH.how.has(id) ? " open" : ""}><summary>${ic("chev")}<span class="ft"><span class="fa">${a}</span>${b ? `<span class="fb">${b}</span>` : ""}</span></summary><div class="lfin">${rows}</div></details>`;
     h += `<div class="sh">Everything else</div><div class="list">` +
+      (acc.length ? fold("mt-acc", `${acc.length} accepted by you`, "still out, not counted until something new shows up; each one's Undo is on its device", acc.map(x => maintRow(d, x, bkOf(x))).join("")) : "") +
       (fine.length ? fold("mt-fine", `${fine.length} up to date`, "", fine.map(x => maintRow(d, x, bkOf(x))).join("")) : "") +
       (nocheck.length + bkOnly.length ? fold("mt-nock", `${nocheck.length + bkOnly.length} not checked`, "no update feed for them, or backed up only", nocheck.map(x => maintRow(d, x, bkOf(x))).join("") + bkOnly.map(m => maintRow(d, null, m)).join("")) : "") + `</div>`;
   }
@@ -4257,7 +4269,7 @@ function waitHtml(d, ip) {
   const x = ((d.updates || {}).hosts || []).find(v => v.ip === ip);
   const soft = v => v.from.startsWith("the update check") && SOFTK.test(v.key || ""), ups = items.filter(soft);
   const parts = ps.map(propHtml).concat(hk.map(hkHtml), items.filter(v => !soft(v)).map(nitHtml));
-  if (ups.length || (x && maintNeed(x))) {
+  if (ups.length || (x && maintNeed(x, d))) {
     const f = ups[0], m = x ? machineState(d, x) : null;
     // without the machine's state (not in the update check's hosts), each finding is said instead
     const said = m ? m.bits : ups.slice(1).map(v => v.text);
@@ -4292,7 +4304,7 @@ function renderSheet() {
   // opened at what was tapped (an update: Maintenance; a finding: Security; a Timeline row: History)
   const T = S.stab || "overview", wait = waitHtml(d, ip);
   const hasMaint = (((d.updates || {}).hosts || []).find(h => h.ip === ip) || {}), secOpen = secItems(d, true).some(v => v.ip === ip && !v.dis && v.area === "sec");
-  const tabs = [["overview", "Overview", ""], ["history", "History", ""], ["maint", "Maintenance", maintNeed(hasMaint) ? "orange" : ""],
+  const tabs = [["overview", "Overview", ""], ["history", "History", ""], ["maint", "Maintenance", maintNeed(hasMaint, d) ? "orange" : ""],
     ["sec", "Security", secOpen ? "red" : ""], ["details", "Details", ""]];
   let h = `<div class="shd" id="shd"><div class="grab"></div><div class="shd-row">${s ? `<span class="sd c-${DSTATE[s][1]}"></span>` : ""}
     <h2 id="sh-title">${esc(name)}</h2>${x ? `<button class="ren" type="button" data-act="rename" data-rip="${esc(ip)}" aria-label="Rename" title="Rename">${ic("compose")}</button>` : ""}<button class="ren" type="button" data-act="devset" aria-label="Its settings" title="Its settings">${ic("gear")}</button><button class="x" data-act="close" aria-label="Close">${ic("x")}</button></div>
