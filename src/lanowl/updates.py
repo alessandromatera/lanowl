@@ -710,6 +710,9 @@ class Updates:
         self._scan_task: Optional[asyncio.Task] = None
         self._boot_task: Optional[asyncio.Task] = None
         self._boot_looked = False
+        # (ip, container) -> when its row was last read and judged on its own (_judge_one: an
+        # Update's pre-check or its re-read): a check that read it earlier keeps that row
+        self._judged: dict = {}
         try:
             self.rec = lanowl.state.load_record(RECORD) or {}
         except Exception:
@@ -847,6 +850,12 @@ class Updates:
             if isinstance(r, Exception):
                 r = {"error": f"{type(r).__name__}: {r}"[:200]}
             docker[h["ip"]] = r.pop("docker_raw", None)         # judged below, not kept as read
+            if docker[h["ip"]]:
+                # the last judged containers stay on the row until _containers below judges them
+                # again (registries and OSV: seconds): an Update approved meanwhile, or the
+                # dashboard read meanwhile, must not find them gone
+                old = self.rec["hosts"].get(h["ip"]) or {}
+                r.update({k: old[k] for k in ("containers", "docker") if k in old})
             r.update(ts=time.time(), via=h["via"], name=self._name(h["ip"]))
             if r.get("kind") == "esxi":
                 # an ESXi's last good reading, kept through a day it could not be read: what a
@@ -865,7 +874,7 @@ class Updates:
         self.rec["reolink_fw"] = {k: v for k, v in (self.rec.get("reolink_fw") or {}).items() if k in used}
         for text in (x for x in told if x):
             self.a._emit_telegram("digest", text, event={"category": "maintenance"})
-        await self._containers(docker, before)
+        await self._containers(docker, before, since=t0)
         self._track_first_seen()
         self.rec["ports"] = await self._insecure_ports()
         self.drop_gone()
@@ -1033,7 +1042,7 @@ class Updates:
                                  "done": False, "said": [_last(err) or "no answer"], "cut": False})
         return got
 
-    async def _apps(self, raws: dict, before: dict):
+    async def _apps(self, raws: dict, before: dict, kept: frozenset = frozenset()):
         """The packages read in the containers, against OSV (apppkgs.Audit), onto each container's
         row. Which of them the internet can reach comes from the security review's last facts.
         Never raises: a failure keeps yesterday's result, marked."""
@@ -1053,20 +1062,22 @@ class Updates:
         for ip, per in res.items():
             old = {c.get("name"): c for c in (before or {}).get(ip) or []}
             for c in rows.get(ip) or []:
-                if c["name"] in per:
+                if c["name"] in per and (ip, c["name"]) not in kept:   # kept: read before its Update
                     o = old.get(c["name"]) or {}
                     c["apps"] = ap.carry(per[c["name"]], o.get("apps") if o.get("image_id") == c["image_id"] else None)
 
-    async def _containers(self, raws: dict, before: Optional[dict] = None):
+    async def _containers(self, raws: dict, before: Optional[dict] = None, since: float = 0.0):
         """Judge every machine's containers against their registries and OSV, one lookup per
         image for the whole run, and put the result on the machine's row. Never raises: what
-        cannot be asked is a quiet "could not check" on its container."""
+        cannot be asked is a quiet "could not check" on its container. A row an Update read and
+        judged again after `since` (the run's start) is kept: this run read the container before."""
         raws = {ip: d for ip, d in raws.items() if d}
         if not raws:
             return
         C = ct.Containers(self._http)
         done = await asyncio.gather(*(C.check_host(d, (before or {}).get(ip)) for ip, d in raws.items()),
                                     return_exceptions=True)
+        kept: set = set()
         for (ip, d), r in zip(raws.items(), done):
             h = self.rec["hosts"].get(ip)
             if h is None:
@@ -1075,8 +1086,17 @@ class Updates:
                 log.warning("updates: containers of %s not judged: %s", ip, r)
                 r = {"state": "error", "reason": "its containers could not be checked", "containers": []}
             h["docker"] = {"state": r["state"], "reason": r["reason"]}
-            h["containers"] = r["containers"]
-        await self._apps(raws, before or {})
+            cur = {c.get("name"): c for c in h.get("containers") or []}
+            rows = []
+            for c in r["containers"]:
+                n = c.get("name")
+                if since and n in cur and self._judged.get((ip, n), 0) >= since:
+                    rows.append(cur[n])
+                    kept.add((ip, n))
+                else:
+                    rows.append(c)
+            h["containers"] = rows
+        await self._apps(raws, before or {}, kept)
 
     async def _http(self, method: str, url: str, headers: Optional[dict] = None, body=None,
                     cap: int = ct.CAP) -> tuple:
@@ -1863,6 +1883,7 @@ class Updates:
     async def _judge_one(self, ip: str, c: dict) -> dict:
         """One container, read now and judged against its registry; its row in the record is
         replaced by the result, so the dashboard and its finding follow at once."""
+        t = time.time()                                  # its caller read `c` just before
         h = self.rec["hosts"].get(ip)
         prev = (h or {}).get("containers") or []
         row = (await ct.Containers(self._http).check_host({"state": "ok", "reason": "", "containers": [c]},
@@ -1874,6 +1895,7 @@ class Updates:
             rows = [x for x in prev if x.get("name") != c["name"]]
             rows.insert(next((i for i, x in enumerate(prev) if x.get("name") == c["name"]), len(rows)), row)
             h["containers"] = rows
+            self._judged[(ip, c["name"])] = t
             self._save()
         return row
 
