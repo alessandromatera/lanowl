@@ -110,6 +110,13 @@ ESXI_PORTS = "esxcli --formatter=csv network nic list"
 JOURNAL_MATCH = "PRIORITY=0 PRIORITY=1 PRIORITY=2 PRIORITY=3 + _TRANSPORT=kernel"
 JOURNAL_AUTH = " + SYSLOG_FACILITY=4 + SYSLOG_FACILITY=10"       # when hostlog.py does not read it
 JOURNAL_MAX = 400
+# A journal cursor names the boot its entry belongs to (b=…). While journald restarts (a package
+# update re-executing systemd and restarting its services) PID 1 writes through the kernel's
+# buffer, so those lines come in with _TRANSPORT=kernel and read like a boot: the boot id says
+# whether the machine really started again.
+_BOOT_ID = re.compile(r"(?:^|;)b=([0-9a-f]+)")
+# what a summary says when it says the device itself started again (a "restarted" left out)
+_SAYS_BOOT = re.compile(r"\b(?:re)?booted\b|\brebooting\b|\bpower[- ]cut\b|without (?:a )?(?:proper|clean) shutdown", re.I)
 
 LOGS = {
     "mikrotik": None,                     # ROS_LOG, inside the RouterOS script
@@ -633,14 +640,22 @@ network had no internet at the time (WHAT WAS HAPPENING), what failed for that i
 
 Reply with ONLY this JSON object, no prose and no code fence:
 {{"problem": true|false,
+ "restarted": true|false,
  "kind": "security"|"health",
  "severity": "critical"|"warning"|"info",
  "summary": "<at most two short sentences, the only text the owner reads on the phone>",
  "detail": "<the evidence, for the dashboard: the key lines quoted>"}}
 
+"restarted": true only when the summary says the device itself started again (a boot, a power
+cut), never for a service or a daemon restarting.
 "kind": "security" for access (logins, users, failed passwords, configuration changed by
 someone), "health" for the device working. "critical" only for someone getting in or a device
 about to fail; a restart or a flapping link is "warning"."""
+
+# Said when a verdict calls a restart that the journal's boot id denies (asked once more)
+NOT_RESTARTED = ("CORRECTION: your verdict said the machine restarted. lanowl read the journal's boot id: "
+                 "it is the same boot as at the last read, so it did NOT restart. Judge the lines again "
+                 "without a restart; \"restarted\" is false. Say a problem only if one is left.")
 
 # The words for an event that recurs, asked only AFTER the verdict above said it is worth telling:
 # a model that knows "this happens most nights" calls the same night nothing, and an event the
@@ -1146,8 +1161,33 @@ class DevWatch:
                 lines.append(ln)
         first = not d.get("cursor")
         if cursor:
+            old, new = _BOOT_ID.search(str(d.get("cursor") or "")), _BOOT_ID.search(cursor)
+            if new:
+                # the newest line read is of a later boot than the last read's: it started again.
+                # Kept until the lines waiting for the owl are judged (they may span rounds).
+                if old and old.group(1) != new.group(1) and not first:
+                    d["boot_new"] = True
+                d["boot"] = new.group(1)
             d["cursor"] = cursor
         return None if first else lines
+
+    @staticmethod
+    def _same_boot(t: Target, d: dict) -> Optional[bool]:
+        """A Linux journal's lines waiting for the owl: True all of the same boot as the last read
+        (the machine did not restart), False a new boot among them, None not known (not a journal,
+        no boot id in its cursor)."""
+        if t.kind != "linux" or not d.get("boot"):
+            return None
+        return not d.get("boot_new")
+
+    @staticmethod
+    def _says_restart(v: dict) -> bool:
+        """The verdict tells the device itself started again: its "restarted", or, left out, its words."""
+        if not v.get("problem") or verdict_kind(v, "health") == "security":
+            return False                    # someone getting in is told whatever it says of a boot
+        if "restarted" in v:
+            return v.get("restarted") is True or str(v.get("restarted")).lower() == "true"
+        return bool(_SAYS_BOOT.search(str(v.get("summary") or "")))
 
     def _source(self, ip: str) -> str:
         """The address lanowl reaches `ip` from (no packet is sent)."""
@@ -1185,6 +1225,16 @@ class DevWatch:
                 acts.append(f"{CATALOG.get(p.get('action'), p.get('action'))} — {p.get('status')}"
                             + (f" at {time.strftime('%H:%M', time.localtime(p['done_ts']))}" if p.get("done_ts") else ""))
         bits.append("LANOWL'S OWN ACTIONS on it in this hour: " + ("; ".join(acts) if acts else "none"))
+        boot = self._same_boot(t, d)
+        if boot is True:
+            bits.append("ITS BOOT (lanowl compared the journal's boot id with the last read): the same boot, so "
+                        "the machine did NOT restart. Services stopping and starting, systemd re-executing itself "
+                        "(\"Reexecuting\", \"systemd … running in system mode\", \"Detected virtualization\") or the "
+                        "journal starting again are a package update or a service restart, not a boot: "
+                        "\"restarted\" is false.")
+        elif boot is False:
+            bits.append("ITS BOOT (lanowl compared the journal's boot id with the last read): a new boot, the "
+                        "machine started again since the last read.")
         ww = getattr(self.a, "wanwatch", None)
         wan = ww._wan_context(now) if ww is not None else ""
         if wan:
@@ -1327,7 +1377,25 @@ class DevWatch:
         if not v:
             log.info("devwatch: %s's triage: no usable verdict", t.name)
             return
+        if self._same_boot(t, d) is True and self._says_restart(v):
+            # the boot id is the code's fact: asked once more with it, then the claim is dropped
+            log.info("devwatch: %s: the owl says it restarted, the journal's boot id is unchanged — asked again",
+                     t.name)
+            try:
+                w = await self.agent.ask_json(SYSTEM.format(about=about), ctx + lines + "\n\n" + NOT_RESTARTED,
+                                              timeout_s=self.timeout_s, call=CALL_SUMMARY)
+            except Exception as e:
+                log.warning("devwatch: %s's triage, asked again, failed: %s", t.name, e)
+                w = None
+            if w and not self._says_restart(w):
+                v = w
+            else:
+                log.info("devwatch: %s: dropped %r — it says the machine restarted; the journal's boot id is "
+                         "unchanged", t.name, str(v.get("summary") or "")[:160])
+                v = {**v, "problem": False, "restarted": False,
+                     "summary": "Hoo. Nothing needs you: services restarted, the machine did not (its boot is unchanged)."}
         d["pending"] = []
+        d.pop("boot_new", None)
         sev = str(v.get("severity") or "info").lower()
         problem = bool(v.get("problem"))
         if problem and any(j["pat"] for j in judged.values()):
