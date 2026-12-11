@@ -112,7 +112,14 @@ ESXI_PORTS = "esxcli --formatter=csv network nic list"
 # a Linux journal: errors from every service, and the kernel's own lines (links, disks)
 JOURNAL_MATCH = "PRIORITY=0 PRIORITY=1 PRIORITY=2 PRIORITY=3 + _TRANSPORT=kernel"
 JOURNAL_AUTH = " + SYSLOG_FACILITY=4 + SYSLOG_FACILITY=10"       # when hostlog.py does not read it
-JOURNAL_MAX = 400
+# One read takes every new line up to this many: a boot writes over a thousand kernel lines, and a read of
+# 400 an hour left a boot's own lines arriving all day. 5,000 is about three boots.
+JOURNAL_MAX = 5000
+# More new lines than the owl takes (`max_lines`, PENDING_MAX waiting): the ones that matter go first —
+# a tagged line (a disk, a link, a reboot…), then one with an error word — and the newest fill the
+# rest; the owl is told how many it was not shown.
+_ERRWORD = re.compile(r"\b(?:errors?|fail(?:ed|s|ure)?|corrupt\w*|timed? ?out|panic|critical|warn(?:ing)?|denied|"
+                      r"unable|cannot|can't|not properly|bad|lost|refused|segfault|oops)\b", re.I)
 # A journal cursor names the boot its entry belongs to (b=…). While journald restarts (a package
 # update re-executing systemd and restarting its services) PID 1 writes through the kernel's
 # buffer, so those lines come in with _TRANSPORT=kernel and read like a boot: the boot id says
@@ -121,8 +128,8 @@ _BOOT_ID = re.compile(r"(?:^|;)b=([0-9a-f]+)")
 # what a summary says when it says the device itself started again (a "restarted" left out)
 _SAYS_BOOT = re.compile(r"\b(?:re)?booted\b|\brebooting\b|\bpower[- ]cut\b|without (?:a )?(?:proper|clean) shutdown", re.I)
 # The kernel's boot time (/proc/stat btime), read with the journal. A boot writes over a thousand
-# kernel lines and a read takes JOURNAL_MAX of them, so a boot's own lines can still be arriving
-# hours later, in a read whose cursor is of the same boot as the last one: a line stamped this
+# kernel lines, so a boot's own lines can arrive in a later read (more than JOURNAL_MAX, the model
+# busy, lanowl itself down), whose cursor is of the same boot as the last one: a line stamped this
 # long after the boot time IS the boot, however late it is read.
 _BTIME = "-- btime:"
 BOOT_SPAN_S = 300
@@ -153,7 +160,8 @@ ABOUT = {
     "openwrt": "an OpenWrt router or access point (logread)",
     "unifi": "a UniFi access point (/var/log/messages)",
     "esxi": "a VMware ESXi host: vobd.log is its events (links, storage, hardware, logins), "
-            "vmkwarning.log the kernel's warnings",
+            "vmkwarning.log the kernel's warnings. Its lines are stamped in UTC (…Z); lanowl puts the "
+            "owner's local time in front of each (\"14:05:09 · 2026-03-14T13:05:09Z …\"): say that one",
     "linux": "a Linux machine: its journal's errors from every service and the kernel's own lines",
 }
 
@@ -553,9 +561,52 @@ def line_epoch(line: str, now: float) -> float:
     return line_time(line, now)
 
 
+def matters(line: str) -> int:
+    """2 a tagged line, 1 one with an error word, 0 the rest (see pick)."""
+    return 2 if _PREFIX.match(line or "") else 1 if _ERRWORD.search(line or "") else 0
+
+
+def pick(lines: list, n: int) -> list:
+    """At most `n` of `lines`, in their order: the tagged ones first, then those with an error word,
+    then the newest of the rest; within each, the newest when they do not all fit. Pure."""
+    if len(lines) <= n:
+        return list(lines)
+    keep = set()
+    for rank in (2, 1, 0):
+        idx = [i for i, ln in enumerate(lines) if matters(ln) == rank]
+        room = n - len(keep)
+        if room <= 0:
+            break
+        keep.update(idx[-room:])
+    return [ln for i, ln in enumerate(lines) if i in keep]
+
+
+# A line's own time in another zone than this machine's (ESXi writes UTC, "…Z"): the local time is
+# put in front, the line kept as written after it ("14:05:09 · 2026-03-14T13:05:09.123Z …"), so the
+# owl and the owner read the time on their own clock and the device's words stay whole.
+_LOCAL_FRONT = re.compile(r"^(?:\d{2}/\d{2} )?\d{2}:\d{2}:\d{2} · ")
+
+
+def local_front(line: str, now: float) -> str:
+    """The line with the local time in front when it writes its time in another zone; as it is
+    otherwise (no zone, or this machine's own). Pure but for the local zone."""
+    m = _T_ZONED.search(line or "")
+    if not m or _LOCAL_FRONT.match(line or ""):
+        return line
+    t = line_epoch(m.group(0), now)
+    lt = datetime.fromtimestamp(t).astimezone()
+    z = m.group(7)
+    off = 0 if z == "Z" else (1 if z[0] == "+" else -1) * (int(z[1:3]) * 60 + int(z[-2:]))
+    if lt.utcoffset() == timedelta(minutes=off):
+        return line
+    day = "" if lt.date() == datetime.fromtimestamp(now).astimezone().date() else lt.strftime("%d/%m ")
+    return f"{day}{lt.strftime('%H:%M:%S')} · {line}"
+
+
 def event_shape(line: str) -> str:
-    """The shape of the line without its "[tags] " prefix: the same event on another night is one shape."""
-    return shape_of(_PREFIX.sub("", line or "", count=1))
+    """The shape of the line without its "[tags] " prefix nor the local time put in front of it: the
+    same event on another night is one shape."""
+    return shape_of(_LOCAL_FRONT.sub("", _PREFIX.sub("", line or "", count=1), count=1))
 
 
 def shape_words(shape: str) -> str:
@@ -1098,14 +1149,16 @@ class DevWatch:
                 st["seen"], st["last"] = int(st.get("seen") or 0) + 1, now         # still written: not forgotten
                 learned += 1
                 continue
-            fresh.append((f"[{','.join(tg)}] " if tg else "") + ln)
+            fresh.append((f"[{','.join(tg)}] " if tg else "") + local_front(ln, now))
         d["routine"] = int(d.get("routine") or 0) + routine + learned
         if learned and not fresh:
             log.info("devwatch: %s: only routine lines (%d)", t.name, learned)
         if not fresh:
             return
-        d["recent"] = (list(d.get("recent") or []) + [{"ts": now, "line": x} for x in fresh])[-RECENT_N:]
-        d["pending"] = (list(d.get("pending") or []) + fresh)[-PENDING_MAX:]
+        d["recent"] = (list(d.get("recent") or []) + [{"ts": now, "line": x} for x in pick(fresh, RECENT_N)])[-RECENT_N:]
+        waiting = list(d.get("pending") or []) + fresh
+        d["pending"] = pick(waiting, PENDING_MAX)
+        d["left_out"] = int(d.get("left_out") or 0) + len(waiting) - len(d["pending"])
         await self._triage(t, d, routine + learned)
 
     # --- the routine this device writes all the time, learned ----------------------------------
@@ -1152,7 +1205,7 @@ class DevWatch:
         for ln in batch:
             if _TAGGED.match(ln) or tags_of(ln):
                 continue
-            sp = shape_of(ln)
+            sp = shape_of(_LOCAL_FRONT.sub("", ln, count=1))       # as read, without the local time put in front
             if sp:
                 counts[sp] += 1
         for sp, n in counts.items():
@@ -1297,7 +1350,7 @@ class DevWatch:
                 continue
             if ln not in seen:
                 seen.add(ln)
-                found.append(ln[:300])
+                found.append(local_front(ln, now)[:320])
         found.sort(key=lambda x: line_epoch(x, now))
         return found[-HOST_LINES:], ""
 
@@ -1530,7 +1583,9 @@ class DevWatch:
                 pass
 
     async def _triage(self, t: Target, d: dict, routine: int):
-        batch = list(d.get("pending") or [])[-self.max_lines:]
+        pending = list(d.get("pending") or [])
+        batch = pick(pending, self.max_lines)
+        left = int(d.get("left_out") or 0) + len(pending) - len(batch)
         now = time.time()
         self._backfill(now)
         items = history_items(batch, now)
@@ -1547,7 +1602,10 @@ class DevWatch:
             return
         now = time.time()
         ctx = self._context(t, d, routine, now, batch)
-        lines = f"\n\nNEW LINES ({len(batch)}):\n" + "\n".join(batch)
+        lines = (f"\n\nNEW LINES ({len(batch)}"
+                 + (f"; {left} more were read with them and left out: lanowl kept the tagged lines and those "
+                    "with an error word first, then the newest" if left else "")
+                 + "):\n" + "\n".join(batch))
         about = ABOUT.get(t.kind, t.kind)
         try:
             v = await self.agent.ask_json(SYSTEM.format(about=about), ctx + lines,
@@ -1583,6 +1641,7 @@ class DevWatch:
                                  "read (its boot is unchanged)." if same else
                                  "Hoo. Nothing new: its restart was already told, with what its host logged.")}
         d["pending"] = []
+        d.pop("left_out", None)
         d.pop("boot_new", None)
         sev = str(v.get("severity") or "info").lower()
         problem = bool(v.get("problem"))

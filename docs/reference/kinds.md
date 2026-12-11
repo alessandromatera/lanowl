@@ -48,7 +48,7 @@ read-only command: the owl picks the read. Every read is listed under the answer
 | `mikrotik` | `system` (model, version, uptime, CPU, memory) · `ports` (each port's link state and link-downs; each ethernet port's negotiated rate and duplex, and what the other end offers) · `log` · `clients` (the Wi-Fi clients in every Wi-Fi menu, `wifi`, `wireless` or `wifiwave2`, and the MAC addresses on each bridge port) |
 | `openwrt` | `system` · `ports` (link, speed, duplex; the switch ports on a device with a switch chip) · `log` (logread) · `clients` (Wi-Fi clients, ARP table) |
 | `linux` | `system` (OS, uptime, memory, disks, failed services) · `ports` · `log` (the journal: through sudo when the login is not root, else what the login itself may read) |
-| `esxi` | `system` · `ports` (each NIC's link, speed, duplex, error and drop counters) · `log` (vobd.log) · `vmkernel` · `vms` (every VM and whether it is on) |
+| `esxi` | `system` · `ports` (each NIC's link, speed, duplex, error and drop counters) · `log` (vobd.log) · `vmkernel` · `vms` (every VM and whether it is on) · `disks` (each disk's model, size, state and SMART health) |
 | `unifi` | `system` · `ports` · `log` · `clients` |
 | `homeassistant` | `system` · `log` · `unavailable` (every entity that is unavailable, and since when) |
 | `reolink` | `system` (model, firmware; an NVR's disks) · `sessions` (who is connected) · `channels` (an NVR's cameras online) |
@@ -115,6 +115,12 @@ since every REST read is a login in its log.
 | `linux` | `/sys/class/net` | The journal: every service's errors and the kernel's lines (links, disks); the auth lines too when lanowl's key does not read them every two minutes. Through sudo when the login needs it. |
 | `esxi` | `esxcli network nic list` | `vobd.log` (links, storage, hardware, logins) and `vmkwarning.log` |
 | `unifi` | `/sys/class/net` | `/var/log/messages` |
+
+One read takes every new line up to 5,000, so a restart's own lines are read at once, not
+over hours. When more are new than the owl reads at a time, the marked lines and those with an
+error word go first, then the newest, and the owl is told how many it did not see. A line stamped
+in another time zone than lanowl's (ESXi writes UTC) gets your local time in front of it, the
+line kept as written after it: `14:05:09 · 2026-03-14T13:05:09Z …`.
 
 The routine never reaches the owl: Wi-Fi clients joining and leaving, DHCP, ESXi's second copy of
 each event, a logout, and lanowl's own logins (by the address the device saw them come from). What

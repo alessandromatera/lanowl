@@ -102,6 +102,11 @@ READS = {
                 "tail -n 1000 /var/log/vobd.log"),
         "vmkernel": ("its kernel log (vmkernel.log), the busiest one",
                      "tail -n 1000 /var/log/vmkernel.log"),
+        "disks": ("each disk: model, size, SSD or not, its state, and its SMART health (wear, "
+                  "reallocated sectors, errors, temperature)",
+                  "esxcli storage core device list | grep -E '^[^ ]|Display Name:|Size:|Is SSD:|Status:|Model:'; "
+                  "for d in $(esxcli storage core device list | grep -E '^[^ ]'); "
+                  "do echo \"== $d\"; esxcli storage core device smart get -d \"$d\" 2>&1; done"),
         "vms": ("every VM and whether it is powered on",
                 "vim-cmd vmsvc/getallvms; for id in $(vim-cmd vmsvc/getallvms | awk 'NR>1{print $1}'); "
                 "do echo \"$id $(vim-cmd vmsvc/power.getstate $id | tail -1)\"; done"),
