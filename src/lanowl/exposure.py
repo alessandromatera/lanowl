@@ -1628,13 +1628,20 @@ class Exposure:
         crit = any(f["key"] == it["key"] and f["severity"] == "critical"
                    for it in lapsed for f in self.rec["findings"])
         blocks = [("🔴" if crit else "🟡") + " <b>Security review</b> — a door you accepted got wider:"]
-        for it in lapsed[:5]:
-            lines = [_html(scrub(c)) for c in it["changed"][:5]]
-            if len(it["changed"]) > 5:
-                lines.append(f"and {plural(len(it['changed']) - 5, 'more change')}")
-            blocks.append(f"{blabel(it['name'], KEY.match(it['key']).group(1))}\n" + "\n".join(lines))
-        if len(lapsed) > 5:
-            blocks.append(f"and {plural(len(lapsed) - 5, 'more door')}")
+        # one block a machine: two accepted checks on it (internet_exposed and management_exposed)
+        # lapse on the same change, and the change is said once
+        machines = {}
+        for it in lapsed:
+            ip = KEY.match(it["key"]).group(1)
+            m = machines.setdefault(ip, {"name": it["name"], "changed": []})
+            m["changed"] += [c for c in it["changed"] if c not in m["changed"]]
+        for ip, m in list(machines.items())[:5]:
+            lines = [_html(scrub(c)) for c in m["changed"][:5]]
+            if len(m["changed"]) > 5:
+                lines.append(f"and {plural(len(m['changed']) - 5, 'more change')}")
+            blocks.append(f"{blabel(m['name'], ip)}\n" + "\n".join(lines))
+        if len(machines) > 5:
+            blocks.append(f"and {plural(len(machines) - 5, 'more machine')}")
         blocks.append("<i>It is not accepted any more; the next review judges it again.</i>")
         self.a._emit_telegram("critical" if crit else "digest", "\n\n".join(blocks), event={"category": "security"})
 

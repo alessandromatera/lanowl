@@ -52,7 +52,7 @@ SHOWN = 3                  # changes named in the Telegram line; the rest are co
 NAMES = {"config": "config.yaml", "inventory": "inventory.yaml", "secrets": "secrets.yaml"}
 RESTART = ("config", "inventory")       # read at start; secrets.yaml is read again by itself
 # a device's keys, in the order the example writes them: where a new one goes
-DEVICE_ORDER = ["ip", "name", "mac", "group", "criticality", "role", "note", "site", "depends_on",
+DEVICE_ORDER = ["ip", "name", "mac", "group", "criticality", "role", "note", "site", "depends_on", "host",
                 "expect_offline", "debounce_fails", "scan", "kind", "credentials", "manage", "restart",
                 "logs", "reboot", "upgrade", "backup", "checks"]
 DEVICE_QUOTED = ("name", "note", "role", "about", "risk")

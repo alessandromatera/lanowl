@@ -176,7 +176,9 @@ class AlertGate:
                 ep.announced = False
                 ep.notified_at = now
                 events.append(AlertEvent(RECOVERED, ep.issue, ep, ep.flaps, duration))
-            ep.flaps = 0
+            # flaps stay: a re-fire inside the cooldown reopens THIS episode, dated from its first
+            # drop, so its count goes on from here ("since 09:15 · 4 outages", never back to 2).
+            # A genuinely new incident after the cooldown starts from a fresh episode (_open).
         return events
 
     def forget(self, match) -> list[str]:

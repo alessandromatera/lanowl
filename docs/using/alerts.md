@@ -132,6 +132,7 @@ device, the next digest.
 | The same port drops and comes back twice in a week | The second LINK BACK says the device behind it changes the link by itself; then nothing more about that port until a month passes with no change |
 | Its log shows something that is not normal, on a critical device | 🟡 or 🔴 **DEVICE LOG**: one 🦉 text from the owl, with the device's own words. Nothing for the first `quiet_days` (7): kept on the Timeline instead |
 | The same, on any other device | A block under **Device logs** in the next digest: the device's name in bold, the owl's newest note on it under it, and how many since the last digest. It never sends a digest by itself: one still waiting at 08:00 goes with the first digest after it |
+| A virtual machine (one with a `host`) started again, and lanowl did not restart it | 🟡 **RESTARTED** at once: when it started again, and the lines its host logged about its disks, hardware, memory or links in the hour before, quoted — or that it logged none. The owl's notes on it after that do not tell the restart again |
 
 One event is one block in a digest: when a device's open issue and its log note are about the same
 thing, the digest shows the owl's line once, under the issue, and the owl's opening summary does not

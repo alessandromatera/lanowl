@@ -26,6 +26,9 @@ Two reads, one login a device:
             or a critical verdict from any device, at once; every other device's waits for the
             next digest, one line a device. Such a note never sends a digest by itself — the
             first digest after MORNING_H goes for one that has waited since before that morning.
+            A VM (the inventory's `host`) that started again is the exception: told at once by the
+            code, with its host's log lines of the hour before (_tell_restart), and the owl's note
+            after it does not tell the restart again.
 
 Not read here: the main router's log (wanwatch.py, every minute over the same connection) and a
 Linux host's auth log when lanowl's key reads it every two minutes (hostlog.py).
@@ -46,7 +49,7 @@ import shlex
 import socket
 import time
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -117,6 +120,23 @@ JOURNAL_MAX = 400
 _BOOT_ID = re.compile(r"(?:^|;)b=([0-9a-f]+)")
 # what a summary says when it says the device itself started again (a "restarted" left out)
 _SAYS_BOOT = re.compile(r"\b(?:re)?booted\b|\brebooting\b|\bpower[- ]cut\b|without (?:a )?(?:proper|clean) shutdown", re.I)
+# The kernel's boot time (/proc/stat btime), read with the journal. A boot writes over a thousand
+# kernel lines and a read takes JOURNAL_MAX of them, so a boot's own lines can still be arriving
+# hours later, in a read whose cursor is of the same boot as the last one: a line stamped this
+# long after the boot time IS the boot, however late it is read.
+_BTIME = "-- btime:"
+BOOT_SPAN_S = 300
+# A VM's restart is told at once, with what its host (the inventory's `host`)
+# logged about its disks, hardware, memory or links in the hour before: a VM stuck on a slow
+# datastore is the host's disk, not the VM.
+HOST_BEFORE_S = 3600
+HOST_TAGS = {"storage", "hardware", "memory", "reboot", "link"}
+HOST_LINES = 5           # its host's lines quoted in the message, the latest
+HOST_LOG = {
+    "esxi": "tail -n 2000 /var/log/vmkwarning.log; tail -n 2000 /var/log/vobd.log",
+}
+# a line's own time with its zone: ESXi writes UTC ("…Z"), a journal its offset ("+0100")
+_T_ZONED = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})\b")
 
 LOGS = {
     "mikrotik": None,                     # ROS_LOG, inside the RouterOS script
@@ -516,6 +536,23 @@ def line_time(line: str, now: float) -> float:
     return t if t is not None and now - 35 * 86400 <= t <= now + 86400 else now
 
 
+def line_epoch(line: str, now: float) -> float:
+    """The line's own instant: its zone honoured when it writes one (ESXi's UTC "Z", a journal's
+    "+0100"), else line_time's reading of it as local time."""
+    m = _T_ZONED.search(_PREFIX.sub("", line or "", count=1))
+    if m:
+        try:
+            z = m.group(7)
+            tz = timezone.utc if z == "Z" else timezone(
+                (1 if z[0] == "+" else -1) * timedelta(hours=int(z[1:3]), minutes=int(z[-2:])))
+            t = datetime(*(int(x) for x in m.groups()[:6]), tzinfo=tz).timestamp()
+            if now - 35 * 86400 <= t <= now + 86400:
+                return t
+        except (ValueError, OverflowError, OSError):
+            pass
+    return line_time(line, now)
+
+
 def event_shape(line: str) -> str:
     """The shape of the line without its "[tags] " prefix: the same event on another night is one shape."""
     return shape_of(_PREFIX.sub("", line or "", count=1))
@@ -656,6 +693,10 @@ about to fail; a restart or a flapping link is "warning"."""
 NOT_RESTARTED = ("CORRECTION: your verdict said the machine restarted. lanowl read the journal's boot id: "
                  "it is the same boot as at the last read, so it did NOT restart. Judge the lines again "
                  "without a restart; \"restarted\" is false. Say a problem only if one is left.")
+# Said when a verdict tells a VM's restart that lanowl already told the owner at once (asked once more)
+ALREADY_TOLD = ("CORRECTION: your verdict tells the machine's restart. lanowl already told the owner that "
+                "restart, with what its host logged. Judge the lines again for anything else; \"restarted\" "
+                "is false. Say a problem only if something else is left.")
 
 # The words for an event that recurs, asked only AFTER the verdict above said it is worth telling:
 # a model that knows "this happens most nights" calls the same night nothing, and an event the
@@ -888,6 +929,7 @@ class DevWatch:
         sel = (f"--after-cursor={shlex.quote(cur)} -n {JOURNAL_MAX} {match}" if cur else "-n 1")
         return (f'if command -v journalctl >/dev/null 2>&1; then echo "{_LOG} journal"; '
                 f"journalctl --no-pager -o short-iso --show-cursor {sel} 2>&1; "
+                f"echo \"{_BTIME} $(awk '/^btime/{{print $2}}' /proc/stat 2>/dev/null)\"; "
                 f'elif [ -r /var/log/syslog ]; then echo "{_LOG} syslog"; tail -n 600 /var/log/syslog; '
                 f'elif [ -r /var/log/messages ]; then echo "{_LOG} messages"; tail -n 600 /var/log/messages; '
                 f'elif command -v logread >/dev/null 2>&1; then echo "{_LOG} logread"; logread | tail -n 600; fi')
@@ -1044,6 +1086,8 @@ class DevWatch:
                     routine += 1
                     continue
                 cands.append((ln[:400], tags_of(ln)))
+        if d.get("boot_tell"):
+            await self._tell_restart(t, d, now)
         # what this device writes all the time, learned from the owl's own verdicts (below)
         shapes = self._shapes(d, now)
         per_read = Counter(shape_of(ln) for ln, tg in cands if not tg)
@@ -1152,6 +1196,15 @@ class DevWatch:
         for ln in text.splitlines():
             if ln.startswith("-- cursor:"):
                 cursor = ln.split(":", 1)[1].strip()
+            elif ln.startswith(_BTIME):
+                try:
+                    bt = float(ln[len(_BTIME):].strip() or 0)
+                except ValueError:
+                    bt = 0.0
+                # a plausible instant only (not inf, not 1e18): it is used in times and commands.
+                # Ours is the last line of the read, so a forged one before it is overwritten.
+                if time.time() - 3650 * 86400 <= bt <= time.time() + 86400:
+                    d["boot_at"] = bt
             elif re.search(r"Failed to (?:seek|get) (?:to )?cursor|Failed to seek", ln):
                 d.pop("cursor", None)               # rotated away: start again from where it is
                 return None
@@ -1167,18 +1220,33 @@ class DevWatch:
                 # Kept until the lines waiting for the owl are judged (they may span rounds).
                 if old and old.group(1) != new.group(1) and not first:
                     d["boot_new"] = True
+                    d["boot_tell"] = new.group(1)   # a VM's restart, told at once (_tell_restart)
+                    d.pop("host_lines", None)       # the last boot's host lines are not this one's
                 d["boot"] = new.group(1)
             d["cursor"] = cursor
         return None if first else lines
 
     @staticmethod
-    def _same_boot(t: Target, d: dict) -> Optional[bool]:
+    def _same_boot(t: Target, d: dict, batch: Optional[list] = None, now: Optional[float] = None) -> Optional[bool]:
         """A Linux journal's lines waiting for the owl: True all of the same boot as the last read
-        (the machine did not restart), False a new boot among them, None not known (not a journal,
-        no boot id in its cursor)."""
+        and none of them the boot itself (the machine did not restart), False a new boot among them
+        or a line stamped in the boot's first BOOT_SPAN_S (its own lines, read late), None not known
+        (not a journal, no boot id in its cursor)."""
         if t.kind != "linux" or not d.get("boot"):
             return None
-        return not d.get("boot_new")
+        if d.get("boot_new"):
+            return False
+        bt = float(d.get("boot_at") or 0)
+        if bt and batch:
+            now = time.time() if now is None else now
+            if any(bt - 5 <= line_epoch(ln, now) <= bt + BOOT_SPAN_S for ln in batch):
+                return False
+        return True
+
+    @staticmethod
+    def _boot_told(d: dict) -> bool:
+        """This boot's restart was already told to the owner at once (_tell_restart)."""
+        return bool(d.get("boot") and d.get("boot_told") == d.get("boot"))
 
     @staticmethod
     def _says_restart(v: dict) -> bool:
@@ -1188,6 +1256,100 @@ class DevWatch:
         if "restarted" in v:
             return v.get("restarted") is True or str(v.get("restarted")).lower() == "true"
         return bool(_SAYS_BOOT.search(str(v.get("summary") or "")))
+
+    # --- a VM that started again: told at once, with its host's log ------------------------------
+    def _own_action_before(self, ip: str, bt: float) -> str:
+        """What lanowl itself did on `ip` in the half hour before its boot (a reboot, an update
+        that restarts it): such a restart is lanowl's own, told the usual way, not at once."""
+        from .actions import CATALOG
+        for p in getattr(getattr(self.a, "actions", None), "items", None) or []:
+            done = float(p.get("done_ts") or 0)
+            if p.get("ip") == ip and done and bt - 1800 <= done <= bt + 120:
+                return str(CATALOG.get(p.get("action"), p.get("action")))
+        return ""
+
+    async def _host_lines(self, host_ip: str, bt: float, now: float) -> tuple:
+        """([lines], error): what the VM's host logged about its disks, hardware, memory or links
+        in the hour before `bt`, the latest HOST_LINES of them, quoted as written."""
+        ht = self.target(host_ip)
+        if ht is None:
+            return [], "lanowl does not read its log (no login, or its logs are off)"
+        if ht.kind == "linux":
+            cmd = (f"journalctl --no-pager -o short-iso --since=@{int(bt - HOST_BEFORE_S)} "
+                   f"--until=@{int(bt + 60)} {JOURNAL_MATCH} 2>&1")
+        elif ht.kind in HOST_LOG:
+            cmd = HOST_LOG[ht.kind]
+        else:
+            return [], f"a {ht.kind} is not a host lanowl reads for this"
+        hd = self.rec["dev"].get(host_ip) or {}
+        try:
+            ok, out = await self._exec(ht, cmd, root=bool(hd.get("root")))
+        except Exception as e:
+            ok, out = False, str(e)[:160]
+        if not ok:
+            return [], out or "no answer"
+        found, seen = [], set()
+        for ln in out.splitlines():
+            ln = ln.strip()
+            if not ln or not (set(tags_of(ln)) & HOST_TAGS):
+                continue
+            if not bt - HOST_BEFORE_S <= line_epoch(ln, now) <= bt + 60:
+                continue
+            if ln not in seen:
+                seen.add(ln)
+                found.append(ln[:300])
+        found.sort(key=lambda x: line_epoch(x, now))
+        return found[-HOST_LINES:], ""
+
+    async def _tell_restart(self, t: Target, d: dict, now: float):
+        """A VM (a device with a `host` in the inventory) started again: told at once, not at the
+        next digest, with its boot time and what its host logged in the hour before. Not for a
+        restart lanowl made itself, a paused device, or in the first quiet days."""
+        bid = d.pop("boot_tell", None)
+        dev = self.a.inv.get(t.ip)
+        host = str(((dev.attrs or {}).get("host") if dev is not None else "") or "").strip()
+        if not bid or not host:
+            return
+        bt = float(d.get("boot_at") or 0) or now
+        own = self._own_action_before(t.ip, bt)
+        if own:
+            log.info("devwatch: %s started again after lanowl's own %r: told the usual way", t.name, own)
+            return
+        pauses = getattr(self.a, "pauses", None)
+        if pauses is not None and pauses.is_paused(t.ip):
+            log.info("devwatch: %s started again: paused, not told", t.name)
+            return
+        lines, err = await self._host_lines(host, bt, now)
+        hdev = self.a.inv.get(host)
+        hname = hdev.name if hdev is not None else host
+        d["host_lines"] = lines
+        when = time.strftime("%H:%M:%S", time.localtime(bt))
+        if time.strftime("%Y-%m-%d", time.localtime(bt)) != time.strftime("%Y-%m-%d", time.localtime(now)):
+            when = time.strftime("%d/%m %H:%M:%S", time.localtime(bt))
+        if lines:
+            hpart = (f"<b>Its host</b> {blabel(hname, host)} logged in the hour before:\n<blockquote>"
+                     + "\n".join(_html(x) for x in lines) + "</blockquote>")
+            hsum = f"its host {hname} ({host}) logged {plural(len(lines), 'line')} about its disks, hardware or links in the hour before"
+        elif err:
+            hpart = f"<i>Its host {blabel(hname, host)} could not be read: {_html(err)}</i>"
+            hsum = f"its host {hname} ({host}) could not be read"
+        else:
+            hpart = f"<i>Its host {blabel(hname, host)} logged nothing about its disks, hardware or links in the hour before.</i>"
+            hsum = f"its host {hname} ({host}) logged nothing about its disks, hardware or links in the hour before"
+        summary = f"{t.name} ({t.ip}) started again at {when}; lanowl did not restart it, and {hsum}."
+        held = now < self.quiet_until
+        self._add_finding({"ts": now, "source": f"device log {t.name}", "ip": t.ip, "lines": len(lines),
+                           "problem": True, "kind": "health", "severity": "warning", "restarted": True,
+                           "summary": summary[:200], "detail": " | ".join(lines)[:1500] or (err or ""),
+                           "log": lines, **({"held": True} if held else {})})
+        if held:
+            log.info("devwatch: %s: %s — kept, not sent (the first %g days)", t.name, summary[:80], self.quiet_days)
+            return
+        d["boot_told"], d["boot_told_at"] = bid, now
+        log.info("devwatch: %s: started again at %s — told at once (%s)", t.name, when, hsum)
+        self.on_alert(f"🟡 <b>RESTARTED</b> {time.strftime('%H:%M:%S')} — {blabel(t.name, t.ip)}\n"
+                      f"It started again at {when} (a new boot); lanowl did not restart it.\n\n{hpart}",
+                      f"devboot:{t.ip}")
 
     def _source(self, ip: str) -> str:
         """The address lanowl reaches `ip` from (no packet is sent)."""
@@ -1207,7 +1369,7 @@ class DevWatch:
         s = self.rec.get("started")
         return (time.time() if s is None else float(s)) + self.quiet_days * 86400
 
-    def _context(self, t: Target, d: dict, routine: int, now: float) -> str:
+    def _context(self, t: Target, d: dict, routine: int, now: float, batch: Optional[list] = None) -> str:
         dev = self.a.inv.get(t.ip)
         lo = dev.attrs.get("logs") if dev is not None else None
         about = str(lo.get("about") or "") if isinstance(lo, dict) else ""      # its `logs: {about}`
@@ -1225,16 +1387,35 @@ class DevWatch:
                 acts.append(f"{CATALOG.get(p.get('action'), p.get('action'))} — {p.get('status')}"
                             + (f" at {time.strftime('%H:%M', time.localtime(p['done_ts']))}" if p.get("done_ts") else ""))
         bits.append("LANOWL'S OWN ACTIONS on it in this hour: " + ("; ".join(acts) if acts else "none"))
-        boot = self._same_boot(t, d)
+        boot = self._same_boot(t, d, batch, now)
+        bt = float(d.get("boot_at") or 0)
+        at = f" at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bt))} (its kernel's boot time)" if bt else ""
         if boot is True:
             bits.append("ITS BOOT (lanowl compared the journal's boot id with the last read): the same boot, so "
-                        "the machine did NOT restart. Services stopping and starting, systemd re-executing itself "
+                        "the machine did NOT restart since the last read"
+                        + (f"; it has been up since {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bt))}" if bt else "")
+                        + ". Services stopping and starting, systemd re-executing itself "
                         "(\"Reexecuting\", \"systemd … running in system mode\", \"Detected virtualization\") or the "
                         "journal starting again are a package update or a service restart, not a boot: "
                         "\"restarted\" is false.")
         elif boot is False:
-            bits.append("ITS BOOT (lanowl compared the journal's boot id with the last read): a new boot, the "
-                        "machine started again since the last read.")
+            if d.get("boot_new"):
+                bits.append("ITS BOOT (lanowl compared the journal's boot id with the last read): a new boot, the "
+                            f"machine started again{at or ' since the last read'}.")
+            else:
+                bits.append(f"ITS BOOT: the machine started again{at}. Lines stamped in its first minutes are that "
+                            "boot's own, read late (a boot writes more lines than one read takes): never say it "
+                            "did not restart.")
+            if self._boot_told(d):
+                told = float(d.get("boot_told_at") or 0)
+                bits.append("lanowl ALREADY TOLD THE OWNER this restart"
+                            + (f" at {time.strftime('%H:%M', time.localtime(told))}" if told else "")
+                            + ", with what its host logged: \"restarted\" is false; say a problem only for "
+                            "something else in these lines.")
+            host = d.get("host_lines")
+            if isinstance(host, list) and host:
+                bits.append("WHAT ITS HOST LOGGED in the hour before the boot (disks, hardware, memory, links): "
+                            + " | ".join(str(x) for x in host))
         ww = getattr(self.a, "wanwatch", None)
         wan = ww._wan_context(now) if ww is not None else ""
         if wan:
@@ -1365,7 +1546,7 @@ class DevWatch:
             log.info("devwatch: %s's lines wait for the next round (the model is busy)", t.name)
             return
         now = time.time()
-        ctx = self._context(t, d, routine, now)
+        ctx = self._context(t, d, routine, now, batch)
         lines = f"\n\nNEW LINES ({len(batch)}):\n" + "\n".join(batch)
         about = ABOUT.get(t.kind, t.kind)
         try:
@@ -1377,12 +1558,16 @@ class DevWatch:
         if not v:
             log.info("devwatch: %s's triage: no usable verdict", t.name)
             return
-        if self._same_boot(t, d) is True and self._says_restart(v):
-            # the boot id is the code's fact: asked once more with it, then the claim is dropped
-            log.info("devwatch: %s: the owl says it restarted, the journal's boot id is unchanged — asked again",
-                     t.name)
+        boot = self._same_boot(t, d, batch, now)
+        if self._says_restart(v) and (boot is True or (boot is False and self._boot_told(d))):
+            # the boot id is the code's fact, and a VM's restart was told at once: asked once more
+            # with it, then the claim is dropped
+            same = boot is True
+            log.info("devwatch: %s: the owl says it restarted, %s — asked again", t.name,
+                     "the journal's boot id is unchanged" if same else "that restart was already told")
             try:
-                w = await self.agent.ask_json(SYSTEM.format(about=about), ctx + lines + "\n\n" + NOT_RESTARTED,
+                w = await self.agent.ask_json(SYSTEM.format(about=about),
+                                              ctx + lines + "\n\n" + (NOT_RESTARTED if same else ALREADY_TOLD),
                                               timeout_s=self.timeout_s, call=CALL_SUMMARY)
             except Exception as e:
                 log.warning("devwatch: %s's triage, asked again, failed: %s", t.name, e)
@@ -1390,10 +1575,13 @@ class DevWatch:
             if w and not self._says_restart(w):
                 v = w
             else:
-                log.info("devwatch: %s: dropped %r — it says the machine restarted; the journal's boot id is "
-                         "unchanged", t.name, str(v.get("summary") or "")[:160])
+                log.info("devwatch: %s: dropped %r — it says the machine restarted; %s", t.name,
+                         str(v.get("summary") or "")[:160],
+                         "the journal's boot id is unchanged" if same else "that restart was already told")
                 v = {**v, "problem": False, "restarted": False,
-                     "summary": "Hoo. Nothing needs you: services restarted, the machine did not (its boot is unchanged)."}
+                     "summary": ("Hoo. Nothing needs you: services restarted, the machine did not since the last "
+                                 "read (its boot is unchanged)." if same else
+                                 "Hoo. Nothing new: its restart was already told, with what its host logged.")}
         d["pending"] = []
         d.pop("boot_new", None)
         sev = str(v.get("severity") or "info").lower()

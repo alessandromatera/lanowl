@@ -41,6 +41,7 @@ Watching needs only `ip`, `name` and `checks`. Everything from `kind` down is op
 | `checks` | How it is watched. A device is up while any of its checks answers. Default: one ping. |
 | `mac` | Its MAC address. A device that DHCP moves to another address is followed. |
 | `depends_on` | The address of what it is reached through, or `wan`. When that is down, this one is not a second alert: the parent's names it. |
+| `host` | For a virtual machine: the address of the machine it runs on (an ESXi or Linux host lanowl reads the log of). See below. |
 | `expect_offline` | `sun`: off at night by design (solar gear). `day`: off in daylight (a dusk-to-dawn light). Needs `site.lat` and `site.lon`. |
 | `debounce_fails` | Misses in a row before it is down, for this device alone (default `cadence.debounce_fails`, 2). A site behind a tunnel wants 5. |
 | `role` | `ap`: rebooting it holds the alerts of the devices on its Wi-Fi. `wan-gateway`: never rebooted while the internet runs through it. Anything else is a label on the device's sheet. |
@@ -99,6 +100,21 @@ When the PoE switch is down, its cameras are still drawn down on the dashboard, 
 are not alerts of their own: the switch's alert says "dark with it: Cam Front door, …". A
 device behind the internet (a VPS) takes `depends_on: wan`. Chains work: a remote site's
 camera depends on the site's router, which depends on the VPS that carries the tunnel.
+
+### host
+
+```yaml
+  - ip: 192.168.88.30
+    name: "VM Home Assistant"
+    host: 192.168.88.5            # the ESXi it runs on
+```
+
+A virtual machine that starts again by itself is told at once, not at the next digest:
+when, and what its host logged about its disks, hardware, memory or links in the hour
+before, quoted as written. A VM frozen on a slow datastore shows up there as the host's
+disk, not the VM. It needs the VM's log read (`manage: [logs]`, a Linux login) and the
+host's (`kind: esxi` or `linux`, a login, `manage: [logs]`). A restart lanowl made itself
+(a reboot or an update it ran) goes the usual way.
 
 ## Managing
 

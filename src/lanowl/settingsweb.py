@@ -155,7 +155,7 @@ def clean_device(d: dict, kinds: dict) -> tuple:
     if not name:
         return None, "a device needs a name"
     out["name"] = name
-    for k in ("mac", "group", "role", "note", "site", "depends_on", "expect_offline", "kind", "credentials"):
+    for k in ("mac", "group", "role", "note", "site", "depends_on", "host", "expect_offline", "kind", "credentials"):
         v = d.get(k)
         if v not in (None, ""):
             out[k] = " ".join(str(v).split()) if k != "note" else str(v).strip()
@@ -163,6 +163,13 @@ def clean_device(d: dict, kinds: dict) -> tuple:
         return None, f"{out['mac']} is not a MAC address"
     if "mac" in out:
         out["mac"] = out["mac"].upper().replace("-", ":")
+    if "host" in out:                        # the machine a VM runs on (devwatch: its restart, told at once)
+        try:
+            ipaddress.ip_address(out["host"])
+        except ValueError:
+            return None, f"host is the address of the machine it runs on, not {out['host']}"
+        if out["host"] == ip:
+            return None, "a device cannot be its own host"
     crit = str(d.get("criticality") or "low")
     if crit not in CRITS:
         return None, f"criticality is one of {', '.join(CRITS)}"
@@ -1372,7 +1379,7 @@ class SettingsRoutes:
 
 
 # the keys the device form edits; anything else a device has in the file is kept as it is
-_FORM_KEYS = {"ip", "name", "mac", "group", "criticality", "role", "note", "site", "depends_on",
+_FORM_KEYS = {"ip", "name", "mac", "group", "criticality", "role", "note", "site", "depends_on", "host",
               "expect_offline", "debounce_fails", "scan", "kind", "credentials", "manage", "restart", "logs",
               "reboot", "upgrade", "backup", "checks"}
 
