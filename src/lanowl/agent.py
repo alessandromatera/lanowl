@@ -535,7 +535,13 @@ class LlmAgent:
                     if on_event is not None:
                         on_event("tool", name, args)
                     result = await self.executor.call(name, args)
-                    messages.append({"role": "tool", "content": json.dumps(result, default=str)})
+                    # Which call this answers: some models' templates refuse a tool result
+                    # without the tool's name or the call's id (Ollama answers 500).
+                    reply = {"role": "tool", "tool_name": name,
+                             "content": json.dumps(result, default=str)}
+                    if tc.get("id"):
+                        reply["tool_call_id"] = tc["id"]
+                    messages.append(reply)
                 continue
             return msg.get("content", "") or ""
         return ""
