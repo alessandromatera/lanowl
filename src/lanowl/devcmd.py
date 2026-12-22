@@ -36,9 +36,9 @@ import shlex
 import time
 from typing import Optional
 
-from .devread import LIMIT, LIMIT_MAX, OUT_MAX, pick_lines
+from .devread import LIMIT, LIMIT_MAX, line_limit, shown
+from .mask import mask_secrets, secret_field, secret_name
 from .report import label
-from .shell import clip
 
 log = logging.getLogger("lanowl.devcmd")
 
@@ -59,77 +59,6 @@ def family(kind: str, profiles=()) -> str:
     if kind in API_KINDS:
         return kind
     return "sh" if kind in SH_KINDS or kind in profiles else ""
-
-
-# --- what comes back --------------------------------------------------------------------
-# A setting whose name says it is secret, in the forms devices print them: `key=v`, `key: v`,
-# `"key": "v"`, `option key 'v'` (OpenWrt's files), `PrivateKey = v` (WireGuard), `--password v`
-# and `password v` at a line's start; a URL's password, a Bearer or Basic credential; a table's
-# column of them (RouterOS's `/ppp secret print`: PASSWORD).
-# Each name is tried from its start only (?<!…): from every letter of a long run, it took minutes.
-_SECRET = (r"(?<![\w.-])[\w.-]*?(?:pass(?:word|wd|phrase)?|pwd|secret|psk|private[-_]?key"
-           r"|pre[-_]?shared[-_]?key|(?:api|auth|access|session|license)[-_]?key|(?<![a-z])key\d*"
-           r"|(?<![a-z])pin|token|community)")
-_SQ = r"'(?:[^'\n]|'\\'')*'"                     # uci writes a ' inside a value as '\''
-_VALUE = r"(\"(?:[^\"\\\n]|\\.)*\"|" + _SQ + r"(?:[ \t]+" + _SQ + r")*|[^\s,;}\]]+)"
-_SET_RE = re.compile(r"(?i)(\"?" + _SECRET + r"\"?\s*[=:]\s*)" + _VALUE)
-_OPT_RE = re.compile(r"(?i)(\b(?:option|list)\s+" + _SECRET + r"\s+)" + _VALUE)
-_PAIR_RE = re.compile(r"(?im)((?:--|^[ \t]*)(?:pass(?:word|wd)?|pwd|secret|token|psk|key|"
-                      r"(?:api|auth)[-_]?key)\s+)(\S+)")
-_URL_RE = re.compile(r"(?i)((?<![\w+.-])[a-z][\w+.-]*://[^\s:/@]*:)([^\s@/]+)(?=@)")
-_HEAD_RE = re.compile(r"^ *(?:# +)?[A-Z][A-Z0-9-]*(?: +[A-Z][A-Z0-9-]*)* *$")   # one column too
-_AUTH_RE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)([\w.~+/=-]{8,})")
-_HASH_RE = re.compile(r"\$(?:1|2[aby]?|5|6|y|apr1)\$[^\s:\"']+")
-_SECRET_NAME = re.compile(r"(?i)" + _SECRET)
-
-
-def secret_name(name: str) -> bool:
-    """A setting's name that says its value is secret: key, private_key, sae_password, wps_pin."""
-    return bool(_SECRET_NAME.fullmatch(name or ""))
-
-
-def _hide(m) -> str:
-    v = m.group(2)
-    q = v[0] if v[:1] in ("'", '"') else ""
-    return m.group(1) + q + "***" + q
-
-
-def _mask_columns(text: str) -> str:
-    """Under a table's header, the cells of a secret column (PASSWORD, PRIVATE-KEY) become ***.
-    A blank line ends the table."""
-    lines, cols = text.split("\n"), None
-    for n, raw in enumerate(lines):
-        ln, cr = (raw[:-1], "\r") if raw.endswith("\r") else (raw, "")     # RouterOS ends in \r\n
-        if _HEAD_RE.match(ln):
-            heads = [(m.start(), m.group()) for m in re.finditer(r"[A-Z#][A-Z0-9-]*", ln)]
-            cols = [(s, heads[k + 1][0] if k + 1 < len(heads) else None)
-                    for k, (s, h) in enumerate(heads)
-                    if secret_name(h.lower()) and not h.startswith("PUBLIC")] or None
-        elif not ln.strip():
-            cols = None
-        elif cols:
-            for s, e in cols:
-                cell = ln[s:e] if e else ln[s:]
-                if cell.strip():
-                    ln = ln[:s] + "***".ljust(len(cell)) + (ln[e:] if e else "")
-            lines[n] = ln + cr
-    return "\n".join(lines)
-
-
-def mask_secrets(text: str, also=()) -> str:
-    """The text with every secret's value replaced by ***: by its setting's name, a password
-    hash by its shape, and the strings in `also` (the login's own password, a token) wherever
-    they appear."""
-    for s in also:
-        if s and len(s) >= 4:
-            text = text.replace(s, "***")
-    text = _URL_RE.sub(lambda m: m.group(1) + "***", text)
-    text = _AUTH_RE.sub(lambda m: m.group(1) + "***", text)
-    text = _OPT_RE.sub(_hide, text)
-    text = _SET_RE.sub(_hide, text)
-    text = _PAIR_RE.sub(_hide, text)
-    text = _mask_columns(text)
-    return _HASH_RE.sub("$***", text)
 
 
 # --- the shell's read-only list -----------------------------------------------------------
@@ -211,7 +140,7 @@ def _opts(args: list, letters: str = "", valued=(), longs=(), pos=(0, 0), pos_ok
                     return f"{name} {val} is out of its read-only range"
             elif a not in longs:
                 return f"{a} is not on its read-only list"
-        elif a.startswith("-") and len(a) > 1 and not _INT.match(a[1:]):
+        elif a.startswith("-") and len(a) > 1 and (not _INT.match(a[1:]) or set(a[1:]) <= set(letters)):
             if a in valued:
                 i += 1
                 if i >= len(args):
@@ -257,12 +186,30 @@ def readable(path: str) -> bool:
         not (p + "/").startswith(_READ_NOT)
 
 
-def _files(args: list, letters="", valued=(), val_ok=None, need=1) -> str:
-    why = _opts(args, letters, valued, pos=(need, -1), pos_ok=readable, val_ok=val_ok)
+_CONFIGS = ("/etc/config/", "/tmp/state/")         # where a device keeps its keys
+
+
+def _whole_lines(files: list) -> bool:
+    """Files that may be printed in pieces: a piece of a line can be a secret without the name
+    that masks it (mask.py), and only the kernel's own files hold none."""
+    return all(f.startswith(("/proc/", "/sys/")) for f in files)
+
+
+def _files(args: list, letters="", valued=(), val_ok=None) -> str:
+    why = _opts(args, letters, valued, pos=(1, -1), pos_ok=readable, val_ok=val_ok)
     if why and "not something it only reads" in why:
         return why.replace("is not something it only reads", "is not a file on its read-only "
                            "list (the state under /proc/net, /sys, /var/log, /etc/config, …)")
     return why
+
+
+def _ends(args: list) -> str:
+    """head and tail: -n N, -N, and -c N (bytes) where a cut line gives nothing away."""
+    args = [a for a in args if not re.match(r"^-\d{1,6}$", a)]
+    if any(a.startswith("-c") for a in args) and \
+            not _whole_lines([a for a in args if a.startswith("/")]):
+        return "-c may cut a secret off its name — use -n"
+    return _files(args, valued=("-n", "-c"), val_ok=lambda f, v: bool(_INT.match(v)))
 
 
 def _num(lo: float, hi: float):
@@ -294,6 +241,17 @@ def _ip(args):
     return ""
 
 
+def _bridge(args):
+    # its display flags only: -b reads commands from a file
+    words = [a for a in args if a not in ("-s", "-stats", "-statistics", "-d", "-details", "-j",
+                                          "-json", "-p", "-pretty", "-o", "-oneline", "-c", "-color",
+                                          "-compressvlans", "-t", "-timestamp")]
+    if words[:1] in (["link"], ["fdb"], ["vlan"], ["mdb"]) and \
+            words[1:2] in ([], ["show"], ["list"], ["ls"]):
+        return ""
+    return "only its show reads"
+
+
 def _systemctl(args):
     read = {"status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files",
             "list-timers", "list-sockets", "list-dependencies", "show", "cat"}
@@ -320,7 +278,30 @@ def _journalctl(args):
         val_ok=lambda f, v: f not in ("-n", "--lines") or (_INT.match(v) and int(v) <= 2000))
 
 
+# a --format template prints fields as they are: `{{.State.Status}}`, `{{json .Config.Env}}`. A
+# function, a variable or a loop could print a secret in pieces, with no name to mask it by; and
+# what a container was started with keeps its names and its bounds only as JSON
+_TPL_FIELD = re.compile(r"\{\{-?\s*(json\s+)?(\.[\w.]*)\s*-?\}\}")
+_TPL_JSON = re.compile(r"^\.(?:$|Args\b|Config\b)")
+
+
+def _template(args: list) -> str:
+    """"" when docker's --format template, if any, only prints fields."""
+    for t in args:
+        if "{{" not in t:
+            continue
+        for j, f in _TPL_FIELD.findall(t):
+            if not j and _TPL_JSON.match(f):
+                return f"docker: a template prints {f} as {{{{json {f}}}}} here, so its secrets can be masked"
+        if "{{" in _TPL_FIELD.sub("", t):
+            return "docker: a template with more than fields may print a secret without its name"
+    return ""
+
+
 def _docker(args):
+    why = _template(args)
+    if why:
+        return why
     if not args:
         return "docker needs a command (ps, logs, inspect, stats --no-stream)"
     sub, rest = args[0], args[1:]
@@ -415,7 +396,7 @@ def _ubus(args):
 
 
 def _grep(args):
-    rest, has_e = [], False
+    rest, has_e, only = [], False, False
     i = 0
     while i < len(args):
         a = args[i]
@@ -431,12 +412,18 @@ def _grep(args):
         if a.startswith("-") and len(a) > 1:
             if not all(c in "ivncwxEFhHlos" for c in a[1:]):
                 return f"grep {a} is not on its read-only list"
+            only = only or "o" in a
         else:
             rest.append(a)
         i += 1
     files = rest if has_e else rest[1:]
     if not files:
         return "grep needs a file on the read-only list (it reads no input here)"
+    if only and not _whole_lines(files):
+        return "grep -o may cut a secret off its name — grep the whole line"
+    if any(posixpath.normpath(f).startswith(_CONFIGS) for f in files):
+        # whether a pattern matched says what a secret is, a guess at a time
+        return "grep on a configuration can guess a secret in it — cat the file, with `search`"
     bad = next((f for f in files if not readable(f)), None)
     return f"{bad} is not a file on its read-only list" if bad else ""
 
@@ -462,8 +449,7 @@ _LOG_FLAGS = dict(letters="t", valued=("-e", "-l"),
 SH_READ = {
     # files and the machine
     "cat": lambda a: _files(a),
-    "head": lambda a: _files(a, valued=("-n", "-c"), val_ok=lambda f, v: bool(_INT.match(v))),
-    "tail": lambda a: _files(a, valued=("-n", "-c"), val_ok=lambda f, v: bool(_INT.match(v))),
+    "head": _ends, "tail": _ends,
     "wc": lambda a: _files(a, "lcwm"),
     "grep": _grep,
     "ls": lambda a: _opts(a, "laAhtrSRd1FiGns", pos=(0, -1)),
@@ -540,9 +526,7 @@ SH_READ = {
                                  "--memory", "--options", "--summary", "--ipv4", "--ipv6",
                                  "--no-header", "--oneline"), pos=(0, -1)),
     "arp": lambda a: _opts(a, "anev", pos=(0, 1), pos_ok=lambda x: bool(_NAME.match(x))),
-    "bridge": lambda a: "" if [x for x in a if not x.startswith("-")][:1] in (
-        ["link"], ["fdb"], ["vlan"], ["mdb"]) and [x for x in a if not x.startswith("-")][1:2] in (
-        [], ["show"], ["list"], ["ls"]) else "bridge: only its show reads",
+    "bridge": _bridge,
     "brctl": lambda a: _form(a, ("show",), ("show", "NAME"), ("showmacs", "NAME"),
                              ("showstp", "NAME")),
     "iw": lambda a: _form(a, (), ("dev",), ("list",), ("phy",), ("reg", "get"),
@@ -685,6 +669,15 @@ def ros_readonly(cmd: str) -> tuple:
               any(b.startswith(x.split("=", 1)[0]) for b in _ROS_VERB_ARGS_BAD)), None)
     if a is not None:
         return False, f"‘{a}’ makes it write a file, follow forever or show secrets"
+    if any(x.startswith("/") for x in words[1:i]):
+        return False, "more than one menu"
+    if menu and "snmp".startswith(menu[0]) and menu != ["snmp"]:       # RouterOS takes `/sn comm` too
+        return False, "an SNMP community is printed as a name, which nothing would mask"
+    # a filter on a secret: how many rows match says what it is, a guess at a time
+    tested = " ".join(x for x in args if not x.startswith("proplist="))
+    a = next((x for x in re.split(r"[^\w-]+", re.sub(r'"[^"]*"', " ", tested)) if secret_field(x)), None)
+    if a is not None:
+        return False, f"it asks about the value of ‘{a}’, a secret"
     if verb == "monitor" and "once" not in args:
         return False, "monitor without once would never end"
     if verb in ("ping", "traceroute"):
@@ -856,7 +849,7 @@ class DeviceCommands:
                                + (f" ({dev.name}: no kind that takes commands, or no login "
                                   "of the sort its kind needs)" if dev is not None else ""),
                     "can_run_on": [label(d.name, d.ip) for d in self.targets()]}
-        if ip == str((self.a.cfg.get("observer") or {}).get("host_ip") or ""):
+        if self.a.actions.own_machine(ip):
             return {"refused": f"{dev.name} is lanowl's own machine"}
         c = classify(fam, cmd)
         if c.get("bad"):
@@ -864,11 +857,7 @@ class DeviceCommands:
         if t["n"] >= MAX_PER_ANSWER:
             return {"refused": f"this answer has used its {MAX_PER_ANSWER} commands",
                     "note": "Nothing ran. Answer with what you have."}
-        try:
-            limit = max(1, min(int(args.get("limit") or LIMIT), LIMIT_MAX))
-        except (TypeError, ValueError):
-            limit = LIMIT
-        search = str(args.get("search") or "")[:200]
+        limit, search = line_limit(args), str(args.get("search") or "")[:200]
         if not c["read_only"]:
             return await self._ask(t, dev, fam, cmd, c["why"], str(args.get("reason") or ""),
                                    search, limit)
@@ -888,17 +877,8 @@ class DeviceCommands:
                 **extra) -> dict:
         prog = (cmd.split() or [""])[0].rsplit("/", 1)[-1]
         newest = prog in LOG_PROGRAMS or cmd.lstrip("/").startswith("log ")
-        body, note = pick_lines(text, search, limit, newest=newest)
-        r = {"device": label(dev.name, dev.ip), "command": cmd, **extra,
-             "output": clip(body, OUT_MAX) if body else "(nothing)"}
-        if not ok:
-            r["failed"] = True
-        if note:
-            r["note"] = note
-        if len(body) > OUT_MAX:
-            r["note"] = (r.get("note", "") + "; " if r.get("note") else "") + \
-                "output cut — narrow it with search or limit"
-        return r
+        return {"device": label(dev.name, dev.ip), "command": cmd, **extra,
+                **({} if ok else {"failed": True}), **shown(text, search, limit, newest)}
 
     async def _ask(self, t: dict, dev, fam: str, cmd: str, why: str, reason: str,
                    search: str, limit: int) -> dict:
@@ -954,12 +934,14 @@ class DeviceCommands:
                             "output will be on its card, not in this answer",
                  "skipped": f"approved, but not run: {o.get('check', '')}",
                  "cancelled": "cancelled before it ran — nothing ran"}
+        if st == "failed":                   # it never got as far as an output: why
+            words[st] = f"approved, but it failed: {o.get('error') or 'no reason given'}"
         return {"device": label(dev.name, dev.ip), "command": cmd, "proposal": p["id"],
                 "not_run": words.get(st, f"{st} — nothing ran")}
 
     def _risks(self, dev, fam: str, why: str) -> list:
         lg = self.a.access.login(dev.ip)
-        hl = self.a.devreads._key_host(dev.ip)
+        hl = self.a.actions.key_host(dev.ip)
         user = hl.user if hl is not None else (lg.user if lg is not None else "")
         how = (f"it runs as {user or '?'} over ssh" if fam in ("sh", "routeros")
                else "it goes to its API")

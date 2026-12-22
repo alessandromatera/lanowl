@@ -102,7 +102,7 @@ class HostKeys:
         self._save()
         log.warning("hostkeys: %s's ssh host key changed (%s %s); lanowl does not log in to it "
                     "until the owner accepts the new key", ip, hk.get("type") or "?", hk.get("fp") or "?")
-        self._spawn(self._look(ip, tell=True))
+        self._spawn(self._look(ip))
 
     def _said_by(self, ip: str) -> str:
         """The update lanowl is running on `ip` right now that says the change in its own result."""
@@ -111,8 +111,9 @@ class HostKeys:
                 return f"#{p['id']}"
         return ""
 
-    async def _look(self, ip: str, tell: bool = False):
-        """The keys lanowl knew and the ones the device offers now, read without logging in."""
+    async def _look(self, ip: str):
+        """The keys lanowl knew and the ones the device offers now, read without logging in; then
+        the owner is told, if they were not yet (lanowl may have stopped in between)."""
         if ip in self._busy:
             return
         self._busy.add(ip)
@@ -132,7 +133,7 @@ class HostKeys:
                        f"({it['type']} {it['fp']})")
             it.update(old=old, new=keys, why="" if keys and not why else (why or "it offered no key"),
                       looked=time.time())
-            if tell and not it.get("told"):
+            if not it.get("told"):
                 it["by"] = self._said_by(ip)
                 if not it["by"] and time.time() - self.told.get(ip, 0) >= RETELL_S:
                     self.a._emit_telegram("critical", self.text(ip), event={"category": "security"})

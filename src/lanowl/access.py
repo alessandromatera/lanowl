@@ -60,6 +60,7 @@ import hmac
 import logging
 import os
 import re
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -104,6 +105,12 @@ def parse(text: str) -> dict:
               if v is not None and str(v).strip()}
     return {"logins": logins, "devices": devices, "tokens": tokens,
             "ssh_key": str(raw.get("ssh_key") or "")}
+
+
+def sudo_sh(cmd: str, password: bool = True) -> str:
+    """`cmd` as root through sudo: the password read on stdin, or (`password=False`) a NOPASSWD
+    rule, which fails at once instead of asking when there is none."""
+    return ("sudo -S -p '' sh -c " if password else "sudo -n sh -c ") + shlex.quote(cmd)
 
 
 def _empty() -> dict:
@@ -304,12 +311,13 @@ def forget_hostkey(path: str, host: str) -> bool:
     if not hostkey_known(path, host):
         return False
     try:
-        r = subprocess.run(["ssh-keygen", "-R", host, "-f", path], capture_output=True, timeout=10)
-        if r.returncode != 0:
-            log.warning("access: the ssh host key of %s was not forgotten (ssh-keygen %d)", host, r.returncode)
-            return False
-        if os.path.exists(path + ".old"):
-            os.remove(path + ".old")
+        with _KH_LOCK:                      # not while an Accept writes the same file
+            r = subprocess.run(["ssh-keygen", "-R", host, "-f", path], capture_output=True, timeout=10)
+            if r.returncode != 0:
+                log.warning("access: the ssh host key of %s was not forgotten (ssh-keygen %d)", host, r.returncode)
+                return False
+            if os.path.exists(path + ".old"):
+                os.remove(path + ".old")
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("access: the ssh host key of %s was not forgotten: %s", host, e)
         return False
@@ -508,15 +516,16 @@ class Access:
         # when a login went through with the key known (hostkeys.py)
         self.on_hostkey = None
 
-    def heard(self, ip: str, rc, err: str) -> str:
+    def heard(self, ip: str, rc, err: str, src: str = "access") -> str:
         """After an ssh/scp: a changed host key is told to `on_hostkey` and said in stderr's last
-        line (what callers show); a login that went through is told too. Returns stderr."""
+        line (what callers show); a login that went through is told too. `src`: "hostlog" for a
+        login by lanowl's key, whose known_hosts is another file. Returns stderr."""
         hk = hostkey_change(err) if rc == 255 and ip not in self.hostkey_any else None
         if hk:
             err = (err or "").rstrip("\n") + "\n" + hostkey_words(hk)
         if self.on_hostkey is not None and (hk or rc == 0):
             try:
-                self.on_hostkey(ip, hk, "access")
+                self.on_hostkey(ip, hk, src)
             except Exception:
                 log.exception("access: on_hostkey failed for %s", ip)
         return err

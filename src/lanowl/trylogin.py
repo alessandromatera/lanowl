@@ -16,15 +16,17 @@ prompt per try (some systems, ESXi among them, lock an account after a few wrong
 """
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
 import os
 import re
 from typing import Optional
 
 from .access import LEGACY, Login
+from .checks import _exec
 from .model import is_lan
 
+TRY_S = 25                 # a try that has not answered by then is over, and its ssh with it
 SSH_KINDS = {"linux": "uname -sr", "openwrt": "uname -sr", "unifi": "uname -sr", "esxi": "uname -sr",
              "mikrotik": "/system resource print"}
 
@@ -51,17 +53,9 @@ async def _ssh(acc, ip: str, user: str, password: str, key: str, remote: str) ->
     else:
         argv = acc.ssh_argv(ip, user, remote)
         env = acc._env(Login(user, password))
-    try:
-        p = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                                                 stderr=asyncio.subprocess.PIPE, env=env)
-        out, err = await asyncio.wait_for(p.communicate(), 25)
-    except asyncio.TimeoutError:
-        return {"ok": False, "said": "no answer in 25 seconds"}
-    except OSError as e:
-        return {"ok": False, "said": f"ssh did not run: {e}"}
-    out = _scrub(out.decode("utf-8", "replace"), password)
-    err = _scrub(err.decode("utf-8", "replace"), password)
-    if p.returncode == 0:
+    rc, out, err = await _exec(argv, TRY_S, env=env)
+    out, err = _scrub(out, password), _scrub(err, password)
+    if rc == 0:
         if remote.startswith("/system"):
             v = re.search(r"version:\s*(\S+)", out)
             b = re.search(r"board-name:\s*(.+)", out)
@@ -69,7 +63,7 @@ async def _ssh(acc, ip: str, user: str, password: str, key: str, remote: str) ->
         else:
             what = _last(out)
         return {"ok": True, "what": what}
-    return {"ok": False, "said": _last(err) or _last(out) or f"ssh ended with {p.returncode}"}
+    return {"ok": False, "said": _last(err) or _last(out) or f"ssh ended with {rc}"}
 
 
 async def _reolink(ip: str, user: str, password: str) -> dict:
@@ -85,10 +79,13 @@ async def _reolink(ip: str, user: str, password: str) -> dict:
             if not tok:
                 e = first.get("error") or {}
                 return {"ok": False, "said": _scrub(f"{e.get('detail') or 'no token'} (rspCode {e.get('rspCode')})", password)}
-            async with s.post(f"{base}?cmd=GetDevInfo&token={tok}", json=[{"cmd": "GetDevInfo", "action": 0}]) as r:
-                info = await r.json(content_type=None)
-            async with s.post(f"{base}?cmd=Logout&token={tok}", json=[{"cmd": "Logout", "param": {}}]) as r:
-                await r.read()
+            try:
+                async with s.post(f"{base}?cmd=GetDevInfo&token={tok}", json=[{"cmd": "GetDevInfo", "action": 0}]) as r:
+                    info = await r.json(content_type=None)
+            finally:                    # whatever it answered: a camera has few logins to give
+                with contextlib.suppress(Exception):
+                    async with s.post(f"{base}?cmd=Logout&token={tok}", json=[{"cmd": "Logout", "param": {}}]) as r:
+                        await r.read()
         dev = (((info or [{}])[0].get("value") or {}).get("DevInfo") or {}) if isinstance(info, list) else {}
         return {"ok": True, "what": " · ".join(x for x in (str(dev.get("model") or ""), str(dev.get("firmVer") or "")) if x)}
     except Exception as e:

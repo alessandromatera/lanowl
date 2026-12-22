@@ -10,7 +10,7 @@ the owner it had no way in — while lanowl logged in to it every day.
 What may run is fixed here, per kind: the model picks a device and a read by name, never a
 command. Every read prints, monitors `once`, tails a log or asks an API for a reading. `search`
 and `limit` filter what came back, here on lanowl's side: nothing the model writes reaches the
-device.
+device. What comes back is masked first (mask.py): a log line or a configuration may hold a key.
 
 Offered in the owner's own questions (Telegram, the dashboard's Ask), where asking was the
 approval, like the shell — never in the audit, over MQTT or in a session's turn — and at most
@@ -22,10 +22,11 @@ import contextlib
 import json
 import logging
 import re
-import shlex
 import time
 from typing import Optional
 
+from .access import sudo_sh
+from .mask import mask_secrets
 from .report import label
 from .shell import clip
 
@@ -194,6 +195,24 @@ def pick_lines(text: str, search: str, limit: int, newest: bool) -> tuple:
     return "\n".join(lines), "; ".join(note)
 
 
+def line_limit(args: dict) -> int:
+    """The `limit` the model asked for, within bounds."""
+    try:
+        return max(1, min(int(args.get("limit") or LIMIT), LIMIT_MAX))
+    except (TypeError, ValueError):
+        return LIMIT
+
+
+def shown(text: str, search: str, limit: int, newest: bool) -> dict:
+    """{"output", "note"}: what the model is given of a device's answer, and what was left out."""
+    body, note = pick_lines(text, search, limit, newest)
+    notes = [note] if note else []
+    if len(body) > OUT_MAX:
+        notes.append("output cut — narrow it with search or limit")
+    return {"output": clip(body, OUT_MAX) if body else "(nothing)",
+            **({"note": "; ".join(notes)} if notes else {})}
+
+
 class DeviceReads:
     def __init__(self, lanowl):
         self.a = lanowl
@@ -225,7 +244,7 @@ class DeviceReads:
             return {}
         if kind in ("mikrotik", "reolink", "openwrt", "esxi", "unifi") and not lg.password:
             return {}
-        if not lg.password and not self._key_host(ip):
+        if not lg.password and not self.a.actions.key_host(ip):
             return {}
         return reads
 
@@ -237,10 +256,6 @@ class DeviceReads:
             if r:
                 out.append((d, str(d.attrs.get("kind")), r))
         return out
-
-    def _key_host(self, ip: str):
-        hl = getattr(self.a, "hostlog", None)
-        return next((x for x in (getattr(hl, "hosts", None) or []) if x.ip == ip), None)
 
     # --- is it on offer ---------------------------------------------------------
     def offered(self) -> bool:
@@ -294,11 +309,7 @@ class DeviceReads:
         if t["n"] >= MAX_PER_ANSWER:
             return {"refused": f"this answer has used its {MAX_PER_ANSWER} device reads",
                     "note": "Nothing ran. Answer with what you have."}
-        try:
-            limit = max(1, min(int(args.get("limit") or LIMIT), LIMIT_MAX))
-        except (TypeError, ValueError):
-            limit = LIMIT
-        search = str(args.get("search") or "")[:200]
+        limit, search = line_limit(args), str(args.get("search") or "")[:200]
         t["n"] += 1
         kind = str(dev.attrs.get("kind"))
         log.info("device read (%s) %d/%d: %s on %s (%s)%s", t["via"], t["n"], MAX_PER_ANSWER,
@@ -309,6 +320,8 @@ class DeviceReads:
         except Exception as e:                       # never the answer's end
             log.warning("device read: %s on %s failed", read, ip, exc_info=True)
             ok, text = False, f"{type(e).__name__}: {str(e)[:160]}"
+        lg = self.a.access.login(ip)
+        text = mask_secrets(text, [lg.password] if lg is not None else [])
         secs = round(time.time() - t0, 1)
         what = f"{read} “{search[:40]}”" if search else read
         t["ran"].append({"ts": time.time(), "kind": "device", "ok": ok, "secs": secs,
@@ -316,15 +329,8 @@ class DeviceReads:
                          "summary": "read" if ok else text[:120]})
         if not ok:
             return {"device": label(dev.name, ip), "read": read, "error": text}
-        body, note = pick_lines(text, search, limit, newest=read in LOGS)
-        r = {"device": label(dev.name, ip), "read": read, "secs": secs,
-             "output": clip(body, OUT_MAX) if body else "(nothing)"}
-        if note:
-            r["note"] = note
-        if len(body) > OUT_MAX:
-            r["note"] = (r.get("note", "") + "; " if r.get("note") else "") + \
-                "output cut — narrow it with search or limit"
-        return r
+        return {"device": label(dev.name, ip), "read": read, "secs": secs,
+                **shown(text, search, limit, newest=read in LOGS)}
 
     # --- the ways in ----------------------------------------------------------------
     async def _run(self, ip: str, kind: str, read: str, cmd: str) -> tuple:
@@ -370,11 +376,10 @@ class DeviceReads:
         return True, out
 
     async def _ssh1(self, ip: str, cmd: str, timeout_s: float, root: bool) -> tuple:
-        if self._key_host(ip) is not None:
+        if self.a.actions.key_host(ip) is not None:
             return await self.a.actions._ssh_run(ip, cmd, timeout_s, root=root)
         if root:
-            return await self.a.access.ssh(ip, "sudo -S -p '' sh -c " + shlex.quote(cmd),
-                                           sudo_pw=True, timeout_s=timeout_s)
+            return await self.a.access.ssh(ip, sudo_sh(cmd), sudo_pw=True, timeout_s=timeout_s)
         return await self.a.access.ssh(ip, cmd, timeout_s=timeout_s)
 
     async def _reolink(self, ip: str, read: str) -> tuple:

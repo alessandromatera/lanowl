@@ -537,7 +537,8 @@ wifi print detail, /ip route print, /interface ethernet monitor ether1 once); an
 on a reolink (GetNetPort), GET /api/… on Home Assistant, an RPC method on a Shelly
 (Wifi.GetStatus) or a Gen1 path (/status).
 - A command on its kind's READ-ONLY list runs at once. Plain words, one program: no pipes, `;`,
-  redirects or `$( )` — filter with `search` instead.
+  redirects or `$( )` — filter with `search` instead (a configuration file: cat it with
+  `search`, not grep).
 {approval}
 - Never ask the owner in your answer whether to run a command: run it, or request it — the
   button is the question.

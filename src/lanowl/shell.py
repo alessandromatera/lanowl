@@ -78,6 +78,13 @@ def clip(text: str, n: int) -> str:
             + text[-tail:].lstrip())
 
 
+def _control(c: dict) -> tuple:
+    """(host, port) of shell.canary_lan; port 0 = not a number."""
+    host, _, port = str(c.get("canary_lan") or "").partition(":")
+    port = port or "80"
+    return host, int(port) if port.isdecimal() and 0 < int(port) < 65536 else 0
+
+
 def report(cfg: dict) -> tuple:
     """(text, problems) for `lanowl --check`: the model's shell, when it is switched on — its
     LAN control must be set, and must not be lanowl's own host (the sandbox walls that off, so
@@ -85,11 +92,13 @@ def report(cfg: dict) -> tuple:
     c = (cfg or {}).get("shell") or {}
     if not c.get("enabled"):
         return "Shell: off", 0
-    host = str(c.get("canary_lan") or "").partition(":")[0]
+    host, port = _control(c)
     me = os.environ.get("LANOWL_HOST_IP") or str(((cfg or {}).get("observer") or {}).get("host_ip") or "")
     if not host:
         return ("Shell: on\n  ✗ shell.canary_lan  not set: a LAN service that always answers a "
                 "handshake, e.g. the router's web page (192.168.88.1:80)"), 1
+    if not port:
+        return f"Shell: on\n  ✗ shell.canary_lan  {c.get('canary_lan')}: the port is not a number", 1
     if me and host == me:
         return (f"Shell: on\n  ✗ shell.canary_lan  {host} is lanowl's own host, which the sandbox "
                 "walls off: choose another LAN service that always answers, e.g. the router's web page"), 1
@@ -114,9 +123,8 @@ class Shell:
         # the canary's LAN control: a service that always answers a handshake (the router's
         # web page is the usual pick) — never lanowl's own host, which the sandbox walls off.
         # Required: there is no address that suits every network.
-        probe = str(c.get("canary_lan") or "")
-        self.lan_host, _, port = probe.partition(":")
-        self.lan_port = int(port or 80)
+        self.lan_host, self.lan_port = _control(c)
+        self.enabled = self.enabled and bool(self.lan_port)
         self.state = {"ok": None, "why": "not checked yet", "ts": 0.0, "marker": ""}
         self._breach = False
         self._turn: Optional[dict] = None
@@ -295,9 +303,10 @@ class Shell:
         cmd += "; echo MARK $(cat /proc/sys/kernel/random/boot_id) $(cut -d' ' -f22 /proc/1/stat)"
         res = await self._exec(cmd, 45)
         out = res.get("out") or ""
+        said = set(out.split())
         codes = {k: out.split(f"{k}-", 1)[1][:3] for k in ("GET", "SELF", "NET") if f"{k}-" in out}
         mark = next((" ".join(x.split()[1:]) for x in out.splitlines() if x.startswith("MARK ")), "")
-        leak = self.audit and (codes.get("NET", "000") != "000" or "DNS-OPEN" in out or "RDNS-OPEN" in out)
+        leak = self.audit and (codes.get("NET", "000") != "000" or bool(said & {"DNS-OPEN", "RDNS-OPEN"}))
         if res.get("error"):
             ok, why, breach = False, f"the sandbox is not answering ({res['error']})", False
         elif codes.get("SELF", "000") != "000" or codes.get("GET", "000") != "000" \
@@ -307,9 +316,9 @@ class Shell:
                    f"{codes.get('GET')}, lanowl's dashboard {codes.get('SELF')}, the VM's "
                    f"ssh port {'OPEN' if 'VM-OPEN' in out else 'closed'}"
                    + (f", the internet {codes.get('NET')}, DNS "
-                      f"{'answers' if 'DNS-OPEN' in out or 'RDNS-OPEN' in out else 'closed'}"
+                      f"{'answers' if said & {'DNS-OPEN', 'RDNS-OPEN'} else 'closed'}"
                       if self.audit else ""))
-        elif self.audit and ("NET" not in codes or "DNS-CLOSED" not in out or "RDNS-CLOSED" not in out):
+        elif self.audit and ("NET" not in codes or not {"DNS-CLOSED", "RDNS-CLOSED"} <= said):
             ok, why, breach = False, "the offline check printed nothing usable", False
         elif "GET" not in codes or "SELF" not in codes or "VM-CLOSED" not in out:
             ok, why, breach = False, "the isolation check printed nothing usable", False

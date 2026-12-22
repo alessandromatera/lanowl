@@ -122,7 +122,7 @@ class Fixes:
         would quietly stop its own reads (a fix for an sshd that does not know the morning review
         logs in there with a password locks lanowl out)."""
         a, out = self.a, []
-        h = next((x for x in (getattr(a.hostlog, "hosts", None) or []) if x.ip == ip), None)
+        h = a.actions.key_host(ip)
         if h is not None:
             out.append(f"its log watcher, always connected: as {h.user} by its ssh KEY" if h.watch
                        else f"as {h.user} by its ssh KEY")
@@ -164,11 +164,11 @@ class Fixes:
             return {"ok": False, "error": "no such finding — it may have gone since"}
         if self.a.no_llm:
             return {"ok": False, "error": "the local model is switched off"}
-        if key != self.writing and key not in self.queue:
-            # the owner's press goes first; the morning's own list after it
+        if key != self.writing:
+            # the owner's press goes first, one the morning had queued too; its own list after it
             if reason == "the owner":
-                self.queue.insert(0, key)
-            else:
+                self.queue = [key] + [k for k in self.queue if k != key]
+            elif key not in self.queue:
                 self.queue.append(key)
         if self._task is None or self._task.done():
             self._task = asyncio.ensure_future(self._work())

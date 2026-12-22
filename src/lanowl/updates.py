@@ -1914,7 +1914,7 @@ class Updates:
 
         async def sh(cmd, timeout_s):
             return await self._shell(ip, cmd, timeout_s)
-        from .devcmd import mask_secrets
+        from .mask import mask_secrets
         lg = self.a.access.login(ip) if getattr(self.a, "access", None) is not None else None
         pw = (lg.password,) if lg is not None and getattr(lg, "password", None) else ()
 

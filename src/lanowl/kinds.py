@@ -34,12 +34,11 @@ import glob
 import logging
 import os
 import re
-import shlex
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .access import token as secret_token
+from .access import sudo_sh, token as secret_token
 
 log = logging.getLogger("lanowl.kinds")
 
@@ -468,6 +467,10 @@ def apply(cfg: dict, inv, access, plans: list, profiles: dict) -> list:
 
 
 # --- running a profile's operation -----------------------------------------------------------
+def _pw_line(lg) -> Optional[bytes]:
+    return (lg.password + "\n").encode() if lg.password else None
+
+
 class Kinds:
     """The profiles and the plans, for the feature modules at run time (`lanowl.kinds`)."""
 
@@ -507,8 +510,7 @@ class Kinds:
             return await a.actions._ssh_run(ip, cmd, timeout_s, root=root)
         lg = a.access.login(ip)
         if root and lg is not None and lg.user != "root":
-            return await a.access.ssh(ip, "sudo -S -p '' sh -c " + shlex.quote(cmd),
-                                      sudo_pw=True, timeout_s=timeout_s)
+            return await a.access.ssh(ip, sudo_sh(cmd), sudo_pw=True, timeout_s=timeout_s)
         return await a.access.ssh(ip, cmd, timeout_s=timeout_s)
 
     async def run(self, a, ip: str, op: str):
@@ -547,18 +549,14 @@ class Kinds:
         if lg is None:
             return None
         if a.access.by_key(ip):
-            hl = a.hostlog
-            h = next((x for x in hl.hosts if x.ip == ip), None)
+            h = a.actions.key_host(ip)
             if h is None:
                 return None
             if o["sudo"] and h.user != "root":
-                if lg.password:
-                    cmd, stdin = "sudo -S -p '' sh -c " + shlex.quote(cmd), (lg.password + "\n").encode()
-                else:
-                    cmd = "sudo -n sh -c " + shlex.quote(cmd)
-            return hl._ssh_argv(h, cmd), None, stdin, o.get("file") or f"{prof.kind}.out", o["timeout_s"]
+                cmd, stdin = sudo_sh(cmd, bool(lg.password)), _pw_line(lg)
+            return a.hostlog._ssh_argv(h, cmd), None, stdin, o.get("file") or f"{prof.kind}.out", o["timeout_s"]
         if o["sudo"] and lg.user != "root":
-            cmd, stdin = "sudo -S -p '' sh -c " + shlex.quote(cmd), (lg.password + "\n").encode()
+            cmd, stdin = sudo_sh(cmd), _pw_line(lg)
         got = a.access.command(ip, cmd)
         if got is None:
             return None

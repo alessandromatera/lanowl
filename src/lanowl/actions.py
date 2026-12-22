@@ -63,6 +63,7 @@ import xml.etree.ElementTree as ET
 from typing import Optional
 
 from . import containers as ct, probes
+from .access import Access, sudo_sh
 from .checks import PASSIVE, CheckError, Checks, KEEP_OUT, _exec, parse_nmap_xml  # noqa: F401 (tests patch A._exec)
 from .login import who_words
 from .reboot import Rebooter
@@ -153,11 +154,11 @@ def _hm(ts: float) -> str:
 
 
 def _cut(text: str, n: int) -> str:
-    """The text cut to n characters, without half a quote: Telegram refuses markup that is
-    left open, and a quote is what the owl's reasons are in."""
+    """The text cut to n characters at the end of a line — a line of lanowl's carries its tags
+    whole, and Telegram refuses markup that is left open — and without half a quote."""
     if len(text) <= n:
         return text
-    text = text[:n]
+    text = text[:max(text.rfind("\n", 0, n + 1), 0) or n]
     if text.count("<blockquote") > text.count("</blockquote>"):
         text = text.rsplit("<blockquote", 1)[0].rstrip()
     return text
@@ -283,6 +284,10 @@ class Actions:
                 # no model turn survives a restart, and a session is that turn's permission
                 p.update(status="done", done_ts=time.time(),
                          outcome={**(p.get("outcome") or {}), "ended": "restart"})
+            if p.get("action") == "device_command" and p.get("status") == "pending":
+                # the answer that waited for its output is gone: nothing may run it any more
+                # (the first tick closes it, and takes the buttons off its message)
+                p["expires"] = min(p.get("expires") or 0, time.time())
             if p.get("status") == "running" and p.pop("queued", None):
                 # approved, but still waiting its turn: it never started
                 p.update(status="skipped", done_ts=time.time(),
@@ -504,12 +509,7 @@ class Actions:
         self._keep(p)
         log.info("actions: #%d %s on %s proposed (%s): %s", p["id"], p["action"], p["ip"],
                  p["via"], p["reason"])
-        cb = src.get("on_proposed")
-        if cb is not None:
-            try:
-                cb(p["id"])
-            except Exception:
-                log.debug("on_proposed failed", exc_info=True)
+        self._proposed(p, src)
         if p.get("owner"):
             # on Telegram the buttons ARE the answer to /reboot; the dashboard asks for the
             # confirm at once, and what then runs is announced on Telegram (_announce)
@@ -521,9 +521,7 @@ class Actions:
         elif p.get("after"):
             pass       # the update that left it sends its card, after the update's own message
         else:
-            head = (f"{PROPOSAL_MARK} <b>Proposed from your question</b>" if p["via"] == "telegram"
-                    else f"{PROPOSAL_MARK} <b>Proposed from a question on the dashboard</b>")
-            self._spawn(self._send_own([p["id"]], head, notify=True))
+            self._send_asked(p)
         return {"proposal": p["id"], "status": "waiting for the owner's approval",
                 "expires": _hm(p["expires"]),
                 "mode": ("LIVE: if the owner approves, it runs, and the result is reported to "
@@ -552,15 +550,8 @@ class Actions:
         self._keep(p)
         log.info("actions: #%d device_command on %s asked (%s): %s", p["id"], ip, p["via"],
                  command)
-        cb = src.get("on_proposed")
-        if cb is not None:
-            try:
-                cb(p["id"])
-            except Exception:
-                log.debug("on_proposed failed", exc_info=True)
-        head = (f"{PROPOSAL_MARK} <b>Proposed from your question</b>" if p["via"] == "telegram"
-                else f"{PROPOSAL_MARK} <b>Proposed from a question on the dashboard</b>")
-        self._spawn(self._send_own([p["id"]], head, notify=True))
+        self._proposed(p, src)
+        self._send_asked(p)
         return p
 
     def withdraw(self, p: dict, why: str):
@@ -575,6 +566,21 @@ class Actions:
         self._event(p)
         self._spawn(self._refresh(p))
 
+    @staticmethod
+    def _proposed(p: dict, src: dict):
+        """Tell the turn that asked (the dashboard lists the card under its answer)."""
+        cb = src.get("on_proposed")
+        if cb is not None:
+            try:
+                cb(p["id"])
+            except Exception:
+                log.debug("on_proposed failed", exc_info=True)
+
+    def _send_asked(self, p: dict):
+        """The card of something proposed while answering the owner."""
+        where = "your question" if p["via"] == "telegram" else "a question on the dashboard"
+        self._spawn(self._send_own([p["id"]], f"{PROPOSAL_MARK} <b>Proposed from {where}</b>", notify=True))
+
     def _keep(self, p: dict):
         self.items = (self.items + [p])[-KEEP:]
         self._save()
@@ -586,108 +592,113 @@ class Actions:
                     p["ip"]]
         return ["nmap", "-sT", "-Pn", "--top-ports", "100", "-T4", p["ip"]]
 
+    def own_machine(self, ip: str) -> bool:
+        """The machine lanowl runs on: never restarted, scanned or commanded from here."""
+        return ip == str((self.a.cfg.get("observer") or {}).get("host_ip") or "")
+
     def _validate(self, p: dict, args: dict) -> str:
         """The rules. Returns why not, or "" — and fills in the command the owner will read."""
+        dev, asked = self.a.inv.get(p["ip"]), p["action"]
+        if p["action"] == "reboot" and dev is not None and not self.reboot.can(dev.ip) and self._shelly_ok(dev):
+            # a Shelly has its own reboot, whose check protects what its relays power
+            p["action"] = "shelly_reboot"
         action, ip = p["action"], p["ip"]
-        if action not in PROPOSABLE or not self._cfg(action).get("enabled", True):
+        if action not in PROPOSABLE or not all(self._cfg(x).get("enabled", True) for x in {asked, action}):
             return f"unknown action {action!r}; the catalog is: {', '.join(PROPOSABLE)}"
-        dev = self.a.inv.get(ip)
         if dev is None or not _IPV4.match(ip):
             return f"{ip or 'that'} is not a device in the inventory"
         p["name"] = dev.name
-        if action == "reboot" and not self.reboot.can(ip) and self._shelly_ok(dev):
-            # a Shelly has its own reboot, whose check protects what its relays power
-            action = p["action"] = "shelly_reboot"
-        if action == "routeros_upgrade":
-            hosts = self.a.updates.ros_upgradable()
-            if ip not in hosts:
-                return (f"RouterOS can be updated from here only on: "
-                        f"{', '.join(hosts) or 'none'}")
-            p["command"] = (f"ssh {ip}: /system package update download, then /system reboot "
-                            "(it installs while it boots)"
-                            + (" — backed up first" if self.a.backups.covers(ip) else ""))
-            if hosts[ip].get("risk"):
-                p["risk"].append(str(hosts[ip]["risk"]))
-            return ""
-        if action == "apt_upgrade":
-            hosts = self.a.updates.upgradable()
-            if ip not in hosts:
-                return (f"updates can be installed from here only on: "
-                        f"{', '.join(hosts) or 'none'}")
-            p["command"] = (f"ssh {ip}: apt-get upgrade --with-new-pkgs (non-interactive, "
-                            "config files kept, nothing restarted by needrestart)"
-                            + (" — backed up first" if self.a.backups.covers(ip) else ""))
-            if hosts[ip].get("risk"):
-                p["risk"].append(str(hosts[ip]["risk"]))
-            return ""
-        if action == "container_update":
-            # only a container the update check found a newer app version for, run by compose,
-            # on a machine the owner let lanowl update (updates.container_updatable)
-            offered = self.a.updates.container_updatable().get(ip) or {}
-            cname = str(args.get("container") or "").strip()
-            if cname not in offered:
-                return (f"{cname or 'a container'} cannot be updated from here; it can be done for: "
-                        f"{self.a.updates.container_listing()}")
-            plan = offered[cname]
-            p["args"] = {"container": cname, "image_id": plan["image_id"]}
-            p["command"] = "\n".join(ct.update_commands(plan))
-            return ""                     # its risks come with its check (updates.container_check)
-        if action == "restart_service":
-            # its own allow-list decides (the inventory's `restart: {units}`), a VPS included
-            units = self._restartable().get(ip)
-            if not units:
-                return (f"{dev.name} has no service lanowl may restart; it can restart: "
-                        f"{self._restart_listing()}")
-            if ip == str((self.a.cfg.get("observer") or {}).get("host_ip") or ""):
-                return f"{dev.name} is lanowl's own machine"
-            unit = str(args.get("service") or "").strip().removesuffix(".service")
-            if unit not in units:
-                return (f"service {unit!r} is not in {dev.name}'s list; it can be one of: "
-                        f"{', '.join(units)}")
-            p["args"] = {"service": unit}
-            p["command"] = f"systemctl restart {unit}.service on {dev.name}"
-            p["risk"].append(unit_risk(unit))
-            return ""
-        if action == "reboot":
-            # the allow-list decides (the inventory's `manage: [reboot]`), the VPS included;
-            # never this machine
-            if not self.reboot.can(ip):
-                return (f"{dev.name} is not a device lanowl can reboot; it can reboot: "
-                        f"{self.reboot.listing()}")
-            if ip == str((self.a.cfg.get("observer") or {}).get("host_ip") or ""):
-                return f"{dev.name} is lanowl's own machine"
-            via = self.reboot.via(ip)
-            p["command"] = {"routeros": f"ssh {ip}: /system reboot",
-                            "ssh": f"ssh {ip}: reboot",
-                            "ssh_key": f"ssh root@{ip}: systemctl reboot",
-                            "reolink": f"POST http://{ip}/api.cgi?cmd=Reboot",
-                            "homeassistant": "Home Assistant: hassio.host_reboot",
-                            "ha_button": "Home Assistant: button.press "
-                                         f"{(self.reboot.devices.get(ip) or {}).get('entity', '')}",
-                            "profile": f"ssh {ip}: its {dev.attrs.get('kind', '')} profile's reboot",
-                            }.get(via, f"{via}: reboot")
-            if dev.criticality == "critical":
-                p["risk"].append(f"{dev.name} is a CRITICAL device: it is down while it restarts")
-            return ""
-        scan = action in ("nmap_scan", "nmap_service")
-        if scan:
-            # a port scan reaches every site's devices, a remote one's through its tunnel; the
-            # device's own `scan` (inventory.yaml, chosen at setup) decides before its group
-            if not on_own_network(self.a.cfg, ip):
-                return f"{dev.name} is on none of your networks — lanowl scans only those"
-            if scan_choice(dev) is False:
-                return f"{dev.name}'s scans are switched off on its settings"
-        elif not on_main_lan(self.a.cfg, ip) or dev.attrs.get("depends_on"):
-            return f"{dev.name} is not on the main LAN — actions only apply there"
-        if ip == str((self.a.cfg.get("observer") or {}).get("host_ip") or ""):
+        rule = {"routeros_upgrade": self._rule_upgrade, "apt_upgrade": self._rule_upgrade,
+                "container_update": self._rule_container, "restart_service": self._rule_restart,
+                "reboot": self._rule_reboot, "shelly_reboot": self._rule_shelly}.get(action, self._rule_scan)
+        return rule(p, args, dev)
+
+    # Each decides by its own allow-list (the inventory's `manage`), a VPS included; only what has
+    # none — a scan, a Shelly — goes by the network and the catalog's deny lists.
+    def _rule_upgrade(self, p: dict, args: dict, dev) -> str:
+        ip, ros = p["ip"], p["action"] == "routeros_upgrade"
+        hosts = self.a.updates.ros_upgradable() if ros else self.a.updates.upgradable()
+        if ip not in hosts:
+            return (f"{'RouterOS can be updated' if ros else 'updates can be installed'} from here only on: "
+                    f"{', '.join(hosts) or 'none'}")
+        p["command"] = (f"ssh {ip}: " + (
+            "/system package update download, then /system reboot (it installs while it boots)" if ros else
+            "apt-get upgrade --with-new-pkgs (non-interactive, config files kept, nothing restarted by needrestart)")
+            + (" — backed up first" if self.a.backups.covers(ip) else ""))
+        if hosts[ip].get("risk"):
+            p["risk"].append(str(hosts[ip]["risk"]))
+        return ""
+
+    def _rule_container(self, p: dict, args: dict, dev) -> str:
+        # only a container the update check found a newer app version for, run by compose, on a
+        # machine the owner let lanowl update (updates.container_updatable)
+        offered = self.a.updates.container_updatable().get(p["ip"]) or {}
+        cname = str(args.get("container") or "").strip()
+        if cname not in offered:
+            return (f"{cname or 'a container'} cannot be updated from here; it can be done for: "
+                    f"{self.a.updates.container_listing()}")
+        plan = offered[cname]
+        p["args"] = {"container": cname, "image_id": plan["image_id"]}
+        p["command"] = "\n".join(ct.update_commands(plan))
+        return ""                         # its risks come with its check (updates.container_check)
+
+    def _rule_restart(self, p: dict, args: dict, dev) -> str:
+        units = self._restartable().get(p["ip"])
+        if not units:
+            return (f"{dev.name} has no service lanowl may restart; it can restart: "
+                    f"{self._restart_listing()}")
+        if self.own_machine(p["ip"]):
             return f"{dev.name} is lanowl's own machine"
-        c = self._cfg(action)
-        if ip in [str(x) for x in (c.get("deny_ips") or [])] or \
+        unit = str(args.get("service") or "").strip().removesuffix(".service")
+        if unit not in units:
+            return f"service {unit!r} is not in {dev.name}'s list; it can be one of: {', '.join(units)}"
+        p["args"] = {"service": unit}
+        p["command"] = f"systemctl restart {unit}.service on {dev.name}"
+        p["risk"].append(unit_risk(unit))
+        return ""
+
+    def _rule_reboot(self, p: dict, args: dict, dev) -> str:
+        ip = p["ip"]
+        if not self.reboot.can(ip):
+            return f"{dev.name} is not a device lanowl can reboot; it can reboot: {self.reboot.listing()}"
+        if self.own_machine(ip):
+            return f"{dev.name} is lanowl's own machine"
+        via = self.reboot.via(ip)
+        p["command"] = {"routeros": f"ssh {ip}: /system reboot",
+                        "ssh": f"ssh {ip}: reboot",
+                        "ssh_key": f"ssh root@{ip}: systemctl reboot",
+                        "reolink": f"POST http://{ip}/api.cgi?cmd=Reboot",
+                        "homeassistant": "Home Assistant: hassio.host_reboot",
+                        "ha_button": "Home Assistant: button.press "
+                                     f"{(self.reboot.devices.get(ip) or {}).get('entity', '')}",
+                        "profile": f"ssh {ip}: its {dev.attrs.get('kind', '')} profile's reboot",
+                        }.get(via, f"{via}: reboot")
+        if dev.criticality == "critical":
+            p["risk"].append(f"{dev.name} is a CRITICAL device: it is down while it restarts")
+        return ""
+
+    def _denied(self, p: dict, dev, scan: bool) -> str:
+        """lanowl's own machine, and the catalog's deny lists (the device's own `scan` wins over
+        its group's)."""
+        if self.own_machine(p["ip"]):
+            return f"{dev.name} is lanowl's own machine"
+        c = self._cfg(p["action"])
+        if p["ip"] in [str(x) for x in (c.get("deny_ips") or [])] or \
                 (dev.group in (c.get("deny_groups") or []) and not (scan and scan_choice(dev))):
-            return f"{action} is not allowed on {dev.name} ({dev.group})"
-        if action == "nmap_scan":
-            p["command"] = " ".join(self._nmap_argv(p))
-        elif action == "nmap_service":
+            return f"{p['action']} is not allowed on {dev.name} ({dev.group})"
+        return ""
+
+    def _rule_scan(self, p: dict, args: dict, dev) -> str:
+        # a port scan reaches every site's devices, a remote one's through its tunnel; the
+        # device's own `scan` (inventory.yaml, chosen at setup) decides before its group
+        if not on_own_network(self.a.cfg, p["ip"]):
+            return f"{dev.name} is on none of your networks — lanowl scans only those"
+        if scan_choice(dev) is False:
+            return f"{dev.name}'s scans are switched off on its settings"
+        why = self._denied(p, dev, scan=True)
+        if why:
+            return why
+        if p["action"] == "nmap_service":
             raw = args.get("ports")
             raw = raw if isinstance(raw, list) else [raw] if raw not in (None, "") else []
             try:
@@ -697,14 +708,21 @@ class Actions:
             if not ports or len(ports) > 10 or not all(0 < x < 65536 for x in ports):
                 return "nmap_service needs 1 to 10 ports (1-65535)"
             p["args"] = {"ports": ports}
-            p["command"] = " ".join(self._nmap_argv(p))
-        elif action == "shelly_reboot":
-            if not self._shelly_ok(dev):
-                return f"{dev.name} is not a Shelly lanowl may restart"
-            p["command"] = f"GET http://{ip}/reboot"      # the generation is read by _check
-            if dev.criticality == "critical":
-                p["risk"].append(f"{dev.name} is a CRITICAL device: what it powers may drop "
-                                 "for a moment while it restarts")
+        p["command"] = " ".join(self._nmap_argv(p))
+        return ""
+
+    def _rule_shelly(self, p: dict, args: dict, dev) -> str:
+        if not on_main_lan(self.a.cfg, p["ip"]) or dev.attrs.get("depends_on"):
+            return f"{dev.name} is not on the main LAN — actions only apply there"
+        why = self._denied(p, dev, scan=False)
+        if why:
+            return why
+        if not self._shelly_ok(dev):
+            return f"{dev.name} is not a Shelly lanowl may restart"
+        p["command"] = f"GET http://{p['ip']}/reboot"      # the generation is read by _check
+        if dev.criticality == "critical":
+            p["risk"].append(f"{dev.name} is a CRITICAL device: what it powers may drop "
+                             "for a moment while it restarts")
         return ""
 
     def _limits(self, p: dict, now: float) -> str:
@@ -857,39 +875,42 @@ class Actions:
         return {"ok": True, "note": f"{sh['model']} gen {gen}: " + ("; ".join(notes) or "no relay"),
                 "outs": sh["outs"]}
 
+    def key_host(self, ip: str):
+        """Its connection by lanowl's key (hostlog.py), if its login is the key; else None."""
+        hosts = getattr(getattr(self.a, "hostlog", None), "hosts", None) or []
+        return next((x for x in hosts if x.ip == ip), None)
+
+    async def _by_key(self, h, remote: str, timeout_s: float, send_pw: bool) -> tuple:
+        """(rc, out, err) over the key's shared connection. Not `HostLogWatcher._ssh`: that one
+        marks the host's log as failing when a command fails, and an action is not the log.
+        `send_pw`: the login's password on stdin, for a `sudo -S`. A host key that changed is
+        told like any login's (hostkeys.py)."""
+        lg = self.a.access.login(h.ip)
+        pw = lg.password if lg is not None else ""
+        rc, out, err = await _exec(self.a.hostlog._ssh_argv(h, remote), timeout_s,
+                                   stdin=(pw + "\n").encode() if send_pw and pw else None)
+        if pw:
+            out, err = Access.scrub(out, lg), Access.scrub(err, lg)
+        return rc, out, self.a.access.heard(h.ip, rc, err, "hostlog")
+
     async def _ssh_run(self, ip: str, remote: str, timeout_s: float = 20,
                        root: bool = False) -> tuple:
-        """(rc, out, err) of one command on a device lanowl logs in to by its ssh KEY, over the
-        key's shared connection (hostlog.py); rc None = could not. Not `HostLogWatcher._ssh`:
-        that one marks the host's log as failing when a command fails, and an action is not
-        the log. `root`: as root — as it is when the key logs in as root, else through sudo,
+        """(rc, out, err) of one command on a device lanowl logs in to by its ssh KEY; rc None =
+        could not. `root`: as root — as it is when the key logs in as root, else through sudo,
         with the login's password on stdin when it carries one, else a NOPASSWD rule."""
-        hl = getattr(self.a, "hostlog", None)
-        h = next((x for x in (getattr(hl, "hosts", None) or []) if x.ip == ip), None)
+        h = self.key_host(ip)
         if h is None:
             return None, "", f"{ip} is not a host lanowl logs in to by its key"
-        lg, stdin = None, None
-        if root and h.user != "root":
-            lg = self.a.access.login(ip)
-            if lg is not None and lg.password:
-                remote, stdin = "sudo -S -p '' sh -c " + shlex.quote(remote), (lg.password + "\n").encode()
-            else:
-                remote = "sudo -n sh -c " + shlex.quote(remote)
-        rc, out, err = await _exec(hl._ssh_argv(h, remote), timeout_s, stdin=stdin)
-        if lg is not None and lg.password:
-            out, err = out.replace(lg.password, "***"), err.replace(lg.password, "***")
-        return rc, out, err
-
-    def _key_host(self, ip: str):
-        """Its connection by lanowl's key (hostlog.py), if its login is the key."""
-        hl = getattr(self.a, "hostlog", None)
-        return next((x for x in (getattr(hl, "hosts", None) or []) if x.ip == ip), None)
+        sudo = root and h.user != "root"
+        if sudo:
+            remote = sudo_sh(remote, self.a.access.has(ip))
+        return await self._by_key(h, remote, timeout_s, send_pw=sudo)
 
     def _sudo(self, ip: str) -> tuple:
         """(prefix, password on stdin?) for one command run as root on `ip`: nothing for root,
         `sudo -S` when the login carries a password, else `sudo -n` (a NOPASSWD rule)."""
         lg = self.a.access.login(ip)
-        h = self._key_host(ip)
+        h = self.key_host(ip)
         user = h.user if h is not None else (lg.user if lg else "")
         if user == "root":
             return "", False
@@ -902,16 +923,9 @@ class Actions:
         """(rc, out, err) of `remote` on `ip` by whichever login it has: lanowl's key (its
         shared connection, when it has one) or a password. `sudo_pw`: the login's password on
         stdin first."""
-        h = self._key_host(ip)
+        h = self.key_host(ip)
         if h is not None:
-            hl = self.a.hostlog
-            lg = self.a.access.login(ip)
-            pw = lg.password if lg is not None else ""
-            rc, out, err = await _exec(hl._ssh_argv(h, remote), timeout_s,
-                                       stdin=(pw + "\n").encode() if sudo_pw and pw else None)
-            if pw:
-                out, err = out.replace(pw, "***"), err.replace(pw, "***")
-            return rc, out, err
+            return await self._by_key(h, remote, timeout_s, send_pw=sudo_pw)
         return await self.a.access.ssh(ip, remote, sudo_pw=sudo_pw, timeout_s=timeout_s)
 
     async def _ssh(self, ip: str, remote: str) -> Optional[str]:
@@ -924,16 +938,15 @@ class Actions:
         src = self._src or {}
         s = None if src.get("asked") else self._session()
         if src.get("asked"):
-            left = self.sess_checks - len(src.get("ran") or [])
+            left = max(0, self.sess_checks - self._checks_ran(src))
             state = (f"The owner's question is the approval: each call runs at once and returns "
                      f"the output ({left} left for this answer).")
         elif s:
             state = (f"A SESSION IS OPEN until {_hm(s['until'])} ({s['max'] - s['used']} checks "
                      "left): each call runs at once and returns the output.")
         elif src.get("via") == "audit":
-            used = sum(1 for r in src.get("ran") or [] if r.get("kind") == "check")
             state = (f"In the audit, these PASSIVE checks run at once and return the output — "
-                     f"{max(0, self.audit_checks - used)} left this audit: "
+                     f"{max(0, self.audit_checks - self._checks_ran(src))} left this audit: "
                      f"{', '.join(c for c in self.checks.available() if c in PASSIVE)}. Any other "
                      "asks the owner for a session, and only while an incident is open.")
         else:
@@ -1120,15 +1133,21 @@ class Actions:
                            f"{_hm(s['until'])}" + ("" if left > 0 else
                                                    " — that was the LAST check: answer now")}
 
+    @staticmethod
+    def _checks_ran(src: dict) -> int:
+        """The checks this turn ran: its shell commands and device reads, in the same list, have
+        limits of their own."""
+        return sum(1 for r in src.get("ran") or [] if r.get("kind") == "check")
+
     async def _run_asked(self, plan: dict, audit: bool = False) -> dict:
         """A check in the owner's own question: the question approved it, so it runs now — one
         at a time with any session's (the same lock), at most `session.max_checks` per answer.
         `audit`: a PASSIVE check the hourly audit runs by itself, `session.audit_checks` an
-        audit (its shell commands are counted apart)."""
+        audit."""
         src = self._src
         ran = src.setdefault("ran", [])
         budget, what = (self.audit_checks, "audit") if audit else (self.sess_checks, "answer")
-        used = sum(1 for r in ran if r.get("kind") == "check") if audit else len(ran)
+        used = self._checks_ran(src)
         if used >= budget:
             return {"refused": f"this {what} has used its {budget} checks",
                     "note": "Nothing ran. Answer with what you have."}
@@ -1194,12 +1213,7 @@ class Actions:
             self._keep(p)
             src["session_req"] = p["id"]
             log.info("actions: session #%d asked for (%s): %s", p["id"], p["via"], p["reason"])
-            cb = src.get("on_proposed")
-            if cb is not None:
-                try:
-                    cb(p["id"])
-                except Exception:
-                    log.debug("on_proposed failed", exc_info=True)
+            self._proposed(p, src)
             if p["via"] == "audit":
                 self._audit_batch.append(p["id"])
         planned = p["args"].setdefault("planned", [])
@@ -1256,6 +1270,12 @@ class Actions:
             return {"ok": False, "status": p["status"],
                     "error": f"#{p['id']} is already {self._status_words(p)}"}
         now = time.time()
+        if approve and not self.enabled:
+            return {"ok": False, "error": self.off_reason()}
+        if approve and self.live and p.get("mode") == SHADOW:
+            # its card says "approving executes nothing", and the mode changed since
+            return {"ok": False, "error": f"#{p['id']} was proposed as a dry run, and actions are live "
+                                          "now: ask for it again"}
         if approve and p["action"] == "investigate":
             other = self._session(now)
             if other is not None:
@@ -1421,66 +1441,9 @@ class Actions:
         """The action itself. {"ok", "ran", "result", "lines", "error"}."""
         action = p["action"]
         if action in ("nmap_scan", "nmap_service"):
-            rc, out, err = await _exec(self._nmap_argv(p) + ["-oX", "-"],
-                                       RUN_TIMEOUT_S[action] - 10)
-            if rc is None:
-                return {"ok": False, "ran": False, "error": err}
-            ports = parse_nmap_xml(out)
-            if rc != 0 or ports is None:
-                return {"ok": False, "ran": True,
-                        "error": f"nmap failed (rc {rc}): {(err.strip().splitlines() or ['?'])[-1][:160]}"}
-            shown = ports if action == "nmap_service" else [x for x in ports if x["state"] == "open"]
-            lines = [f"{x['port']}/{x['proto']} {x['state']} {x['service']}"
-                     + (f" — {x['version']}" if x["version"] else "") for x in shown[:25]]
-            if action == "nmap_scan":
-                result = (f"{len(shown)} open of the top 100 TCP ports" if shown else
-                          "no open port among the top 100 TCP ports")
-                if shown:
-                    result += ": " + ", ".join(f"{x['port']} {x['service']}".strip()
-                                               for x in shown[:12])
-            else:
-                result = "; ".join(f"{x['port']} {x['state']} {x['service']}"
-                                   + (f" ({x['version']})" if x["version"] else "")
-                                   for x in shown) or "nmap reported nothing"
-            return {"ok": True, "ran": True, "result": result, "lines": lines}
-
+            return await self._run_nmap(p)
         if action == "restart_service":
-            unit = p["args"]["service"]
-            q = shlex.quote(f"{unit}.service")
-            pre, pw = self._sudo(p["ip"])
-            wg = unit.startswith("wg-quick@")
-            # after WireGuard: do the peers come back? 20 s is enough for an active one
-            tail = (f"; sleep 20; echo ---; date +%s; {pre}wg show "
-                    f"{shlex.quote(unit.split('@', 1)[1])} latest-handshakes" if wg else "")
-            rc, out, err = await self._login_run(
-                p["ip"], f"{pre}/usr/bin/systemctl restart {q}; rc=$?; sleep 4; "
-                         f"echo \"rc=$rc\"; systemctl is-active {q} || true{tail}", 80, sudo_pw=pw)
-            if rc is None:
-                return {"ok": False, "ran": False, "error": err or "ssh failed"}
-            head, _, hs = out.partition("---")
-            m = re.search(r"rc=(\d+)", head)
-            state = (head.strip().splitlines() or ["?"])[-1]
-            why = (err.strip().splitlines() or ["?"])[-1][:160]
-            if not m or m.group(1) != "0":
-                if "sudo" in err:          # never got as far as systemd
-                    return {"ok": False, "ran": False, "error": f"the restart was refused: {why}"}
-                return {"ok": False, "ran": True,
-                        "error": f"systemctl restart failed (rc {m.group(1) if m else '?'}): "
-                                 f"{why}; {unit}.service is {state}"}
-            result = f"{unit}.service restarted — {state} 4 s later"
-            if wg:
-                rows = [x.split() for x in hs.strip().splitlines()]
-                try:
-                    now_r = int(rows[0][0])
-                    peers = [int(r[1]) for r in rows[1:] if len(r) == 2]
-                    back = sum(1 for t in peers if t and now_r - t < 40)
-                    result += f"\n{back} of {len(peers)} peers handshook again within 20 s"
-                except (IndexError, ValueError):
-                    result += "\nCould not read the peers' handshakes"
-            return {"ok": state == "active", "ran": True, "result": result,
-                    **({} if state == "active" else
-                       {"error": f"{unit}.service is {state} after the restart"})}
-
+            return await self._run_restart(p)
         if action == "reboot":
             res = await self.reboot.run(p["ip"], p.get("name") or p["ip"], chk)
             if res.get("ok") and any(h["ip"] == p["ip"] for h in self.a.updates.hosts):
@@ -1488,61 +1451,127 @@ class Actions:
                 self.a.updates.start("after a reboot")
             return res
         if action in ("apt_upgrade", "routeros_upgrade"):
-            # backed up first (backups.py); no backup, no update
-            self.step("backing up")
-            ok, words = await self.a.backups.before_update(p["ip"], chk.get("snap_replace"))
-            if not ok:
-                return {"ok": False, "ran": False,
-                        "error": f"nothing was updated — {words}"}
-            run = (self.a.updates.upgrade_run if action == "apt_upgrade"
-                   else self.a.updates.ros_upgrade_run)
-            res = await run(p["ip"], p.get("name") or p["ip"], chk)
-            if words:
-                # its own line: what the update did, then what was kept safe first
-                key = "result" if res.get("ok") else "error"
-                res[key] = f"{res.get(key, '')}\n{cap_first(words)}"
-            return res
-
+            return await self._run_upgrade(p, chk)
         if action == "container_update":
             return await self.a.updates.container_run(p, chk)
-
         if action == "device_command":
             return await self.a.devcmds.run_approved(p)
-
         if action == "shelly_reboot":
-            ip = p["ip"]
-            url = p["command"].split(" ", 1)[1]
-            before = {idx: on for idx, on, _ in (chk.get("outs") or [])}
-            status = await _http_get(url)
-            if status != 200:
-                return {"ok": False, "ran": status is not None,
-                        "error": f"the Shelly did not accept the reboot (HTTP {status})"}
-            t0 = time.time()
-            self.step("restarting — waiting for it to answer")
-            await asyncio.sleep(SHELLY_FIRST_S)
-            sh = None
-            while time.time() - t0 < SHELLY_BACK_S:
-                sh = await self._shelly_read(ip)
-                if sh is not None and sh.get("outs") is not None:
-                    break
-                sh = None
-                await asyncio.sleep(SHELLY_POLL_S)
-            if sh is None:
-                return {"ok": False, "ran": True,
-                        "error": f"rebooted, but not answering {SHELLY_BACK_S} s later"}
-            back = round(time.time() - t0)
-            after = {idx: on for idx, on, _ in sh["outs"]}
-            changed = [f"relay {i} was {'ON' if before[i] else 'OFF'}, is now "
-                       f"{'ON' if after.get(i) else 'OFF'}" for i in before
-                       if before[i] is not None and after.get(i) != before[i]]
-            same = ", ".join(f"relay {i} {'ON' if on else 'OFF'}" for i, on in after.items())
-            if changed:
-                return {"ok": False, "ran": True, "error": "back after "
-                        f"{back} s BUT " + "; ".join(changed)}
-            return {"ok": True, "ran": True,
-                    "result": f"rebooted — answering again after {back} s, {same or 'no relay'} "
-                              "as before"}
+            return await self._run_shelly(p, chk)
         return {"ok": False, "ran": False, "error": "unknown action"}
+
+    async def _run_nmap(self, p: dict) -> dict:
+        rc, out, err = await _exec(self._nmap_argv(p) + ["-oX", "-"],
+                                   RUN_TIMEOUT_S[p["action"]] - 10)
+        if rc is None:
+            return {"ok": False, "ran": False, "error": err}
+        ports = parse_nmap_xml(out)
+        if rc != 0 or ports is None:
+            return {"ok": False, "ran": True,
+                    "error": f"nmap failed (rc {rc}): {(err.strip().splitlines() or ['?'])[-1][:160]}"}
+        shown = ports if p["action"] == "nmap_service" else [x for x in ports if x["state"] == "open"]
+        lines = [f"{x['port']}/{x['proto']} {x['state']} {x['service']}"
+                 + (f" — {x['version']}" if x["version"] else "") for x in shown[:25]]
+        if p["action"] == "nmap_scan":
+            result = (f"{len(shown)} open of the top 100 TCP ports" if shown else
+                      "no open port among the top 100 TCP ports")
+            if shown:
+                result += ": " + ", ".join(f"{x['port']} {x['service']}".strip()
+                                           for x in shown[:12])
+        else:
+            result = "; ".join(f"{x['port']} {x['state']} {x['service']}"
+                               + (f" ({x['version']})" if x["version"] else "")
+                               for x in shown) or "nmap reported nothing"
+        return {"ok": True, "ran": True, "result": result, "lines": lines}
+
+    async def _run_restart(self, p: dict) -> dict:
+        unit = p["args"]["service"]
+        q = shlex.quote(f"{unit}.service")
+        pre, pw = self._sudo(p["ip"])
+        wg = unit.startswith("wg-quick@")
+        # after WireGuard: do the peers come back? 20 s is enough for an active one
+        tail = (f"; sleep 20; echo ---; date +%s; {pre}wg show "
+                f"{shlex.quote(unit.split('@', 1)[1])} latest-handshakes" if wg else "")
+        rc, out, err = await self._login_run(
+            p["ip"], f"{pre}/usr/bin/systemctl restart {q}; rc=$?; sleep 4; "
+                     f"echo \"rc=$rc\"; systemctl is-active {q} || true{tail}", 80, sudo_pw=pw)
+        if rc is None:
+            return {"ok": False, "ran": False, "error": err or "ssh failed"}
+        head, _, hs = out.partition("---")
+        m = re.search(r"rc=(\d+)", head)
+        state = (head.strip().splitlines() or ["?"])[-1]
+        why = (err.strip().splitlines() or ["?"])[-1][:160]
+        if not m or m.group(1) != "0":
+            if "sudo" in err:          # never got as far as systemd
+                return {"ok": False, "ran": False, "error": f"the restart was refused: {why}"}
+            return {"ok": False, "ran": True,
+                    "error": f"systemctl restart failed (rc {m.group(1) if m else '?'}): "
+                             f"{why}; {unit}.service is {state}"}
+        result = f"{unit}.service restarted — {state} 4 s later"
+        if wg:
+            rows = [x.split() for x in hs.strip().splitlines()]
+            try:
+                now_r = int(rows[0][0])
+                peers = [int(r[1]) for r in rows[1:] if len(r) == 2]
+                if not peers:                  # refused, or an interface with no peer
+                    raise ValueError("no peer listed")
+                back = sum(1 for t in peers if t and now_r - t < 40)
+                result += f"\n{back} of {len(peers)} peers handshook again within 20 s"
+            except (IndexError, ValueError):
+                result += "\nCould not read the peers' handshakes"
+        return {"ok": state == "active", "ran": True, "result": result,
+                **({} if state == "active" else
+                   {"error": f"{unit}.service is {state} after the restart"})}
+
+    async def _run_upgrade(self, p: dict, chk: dict) -> dict:
+        # backed up first (backups.py); no backup, no update
+        self.step("backing up")
+        ok, words = await self.a.backups.before_update(p["ip"], chk.get("snap_replace"))
+        if not ok:
+            return {"ok": False, "ran": False,
+                    "error": f"nothing was updated — {words}"}
+        run = (self.a.updates.upgrade_run if p["action"] == "apt_upgrade"
+               else self.a.updates.ros_upgrade_run)
+        res = await run(p["ip"], p.get("name") or p["ip"], chk)
+        if words:
+            # its own line: what the update did, then what was kept safe first
+            key = "result" if res.get("ok") else "error"
+            res[key] = f"{res.get(key, '')}\n{cap_first(words)}"
+        return res
+
+    async def _run_shelly(self, p: dict, chk: dict) -> dict:
+        ip = p["ip"]
+        url = p["command"].split(" ", 1)[1]
+        before = {idx: on for idx, on, _ in (chk.get("outs") or [])}
+        status = await _http_get(url)
+        if status != 200:
+            return {"ok": False, "ran": status is not None,
+                    "error": f"the Shelly did not accept the reboot (HTTP {status})"}
+        t0 = time.time()
+        self.step("restarting — waiting for it to answer")
+        await asyncio.sleep(SHELLY_FIRST_S)
+        sh = None
+        while time.time() - t0 < SHELLY_BACK_S:
+            sh = await self._shelly_read(ip)
+            if sh is not None and sh.get("outs") is not None:
+                break
+            sh = None
+            await asyncio.sleep(SHELLY_POLL_S)
+        if sh is None:
+            return {"ok": False, "ran": True,
+                    "error": f"rebooted, but not answering {SHELLY_BACK_S} s later"}
+        back = round(time.time() - t0)
+        after = {idx: on for idx, on, _ in sh["outs"]}
+        changed = [f"relay {i} was {'ON' if before[i] else 'OFF'}, is now "
+                   f"{'ON' if after.get(i) else 'OFF'}" for i in before
+                   if before[i] is not None and after.get(i) != before[i]]
+        same = ", ".join(f"relay {i} {'ON' if on else 'OFF'}" for i, on in after.items())
+        if changed:
+            return {"ok": False, "ran": True, "error": "back after "
+                    f"{back} s BUT " + "; ".join(changed)}
+        return {"ok": True, "ran": True,
+                "result": f"rebooted — answering again after {back} s, {same or 'no relay'} "
+                          "as before"}
 
     def _announce(self, p: dict) -> str:
         o = p.get("outcome") or {}
@@ -1844,7 +1873,7 @@ class Actions:
         for pid in pids:
             p = self._get(pid)
             key = next((k for k in self.a._alert_msgs
-                        if k in open_keys and f":{p['ip']}:" in f":{k}:"), None)
+                        if p["ip"] and k in open_keys and f":{p['ip']}:" in f":{k}:"), None)
             if key is None:
                 loose.append(pid)
                 continue
@@ -1907,8 +1936,8 @@ class Actions:
         """Every device a reboot can be asked for: the allow-list, and the Shellies."""
         if not self.enabled:
             return []
-        return sorted(set(self.reboot.devices) & {d.ip for d in self.a.inv.devices}
-                      | {d.ip for d in self.a.inv.devices if d.name.lower().startswith("shelly")})
+        return sorted(d.ip for d in self.a.inv.devices
+                      if d.ip in self.reboot.devices or self._shelly_ok(d))
 
     def view(self, now: Optional[float] = None) -> dict:
         now = now or time.time()
@@ -1917,8 +1946,8 @@ class Actions:
         pend = [self.public(p) for p in self.items if p.get("status") in live]
         rest = [self.public(p) for p in reversed(self.items) if p.get("status") not in live][:40]
         for x in rest[5:]:              # the page shows the outputs of the latest ones only
-            for st in x.get("steps") or []:
-                st.pop("output", None)
+            if x.get("steps"):          # a copy: these are the record's own steps
+                x["steps"] = [{k: v for k, v in st.items() if k != "output"} for st in x["steps"]]
         return {"enabled": self.enabled, "mode": self.mode, "pending": pend, "recent": rest,
                 # what the device sheet offers a Reboot button for
                 "rebootable": self.rebootable()}

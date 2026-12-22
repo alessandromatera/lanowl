@@ -32,6 +32,7 @@ from typing import Any
 
 from . import probes
 from .checks import standby_note
+from .mask import mask_data
 from .model import Inventory, wan_links
 from .state import StateStore
 from .sinks import MqttBridge
@@ -55,7 +56,9 @@ TOOL_SPECS = [
         }, "required": ["ip", "port"]}}},
     {"type": "function", "function": {
         "name": "http_get",
-        "description": "HTTP GET ip:port/path; returns status code. Read-only.",
+        "description": "Does a web page answer: GET ip:port/path, the status code back. Only the "
+                       "front page, a status page (/status, /health, /login, /metrics) or the "
+                       "path of the device's own http check.",
         "parameters": {"type": "object", "properties": {
             "ip": {"type": "string"}, "port": {"type": "integer"},
             "path": {"type": "string", "default": "/"}
@@ -125,9 +128,8 @@ TOOL_SPECS = [
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "host_log",
-        "description": "The RAW system journal of a host whose log lanowl reads (the VPS "
-                       "203.0.113.10 and the home server 192.168.10.113): the exact lines, oldest "
-                       "first. Use it when the owner asks for the log itself, or to see what "
+        "description": "The RAW system journal of a host whose log lanowl reads: the exact lines, "
+                       "oldest first. Use it when the owner asks for the log itself, or to see what "
                        "happened around a time. Optional: unit (a systemd unit, e.g. 'ssh', "
                        "'wg-quick@wg0', 'nodered'), search "
                        "(plain text, case-insensitive), hours (default 24, max 72), limit "
@@ -147,6 +149,13 @@ TOOL_SPECS = [
             "ip": {"type": "string"}, "days": {"type": "number", "default": 7}
         }, "required": ["ip"]}}},
 ]
+
+
+# The pages http_get may load anywhere. On many devices a plain GET is a command (a Shelly's
+# /relay/0?turn=off and /reboot, a Tasmota's /cm?cmnd=…), and this tool runs in the audit too,
+# where nobody approves anything: so a list of pages that only show, never a path of the model's.
+PAGES = ("/", "/index.html", "/login", "/status", "/health", "/healthz", "/api", "/api/", "/metrics",
+         "/shelly", "/favicon.ico", "/robots.txt")
 
 
 def link_probes(cfg: dict) -> dict:
@@ -231,7 +240,7 @@ class ToolExecutor:
         and `run_check` while the turn is allowed to propose, plus the memory's tools,
         `device_read` and `device_command` while it is the owner's conversation. lanowl's own
         records are always there: reading what it knows and decided is never a risk."""
-        out = self.specs
+        out = self._named_hosts(self.specs)
         if self.records is not None:
             out = out + [self.records.spec()]
         if self.cves is not None:
@@ -247,6 +256,21 @@ class ToolExecutor:
             out = out + [self.devices.spec()]
         if self.commands is not None and self.commands.offered():
             out = out + [self.commands.spec()]
+        return out
+
+    def _named_hosts(self, specs: list) -> list:
+        """host_log's `ip` with the hosts it reads spelled out, known only once the log watcher
+        is wired."""
+        hl = self.hostlog
+        if hl is None:
+            return specs
+        hosts = ", ".join(f"{h.ip} ({h.name})" for h in getattr(hl, "watched", None) or [])
+        out = []
+        for t in specs:
+            if t["function"]["name"] == "host_log" and hosts:
+                t = copy.deepcopy(t)
+                t["function"]["parameters"]["properties"]["ip"]["description"] = f"one of: {hosts}"
+            out.append(t)
         return out
 
     def _shell(self):
@@ -311,7 +335,6 @@ class ToolExecutor:
 
     async def _forensics(self, ip: str) -> dict:
         """Ask the infrastructure about a device instead of the device itself."""
-        import time as _t
         dev = self.inv.get(ip)
         out = {"ip": ip, "name": dev.name if dev else "?",
                "group": dev.group if dev else "?",
@@ -361,7 +384,7 @@ class ToolExecutor:
                                   "down": len(down), "down_names": down[:6]}
 
         # --- history
-        now = _t.time()
+        now = _time.time()
         out["history"] = {
             "uptime_pct_24h": self.state.uptime_pct(ip, now - 86400),
             "transitions_24h": len(self.state.recent_transitions(now - 86400, ip=ip, limit=100)),
@@ -386,7 +409,17 @@ class ToolExecutor:
         if not parent_ip and (mac or ip):
             out["router_log"] = self._router_evidence(ip, mac)
 
-        # --- deterministic hints (evidence -> likely cause). The model still decides.
+        out["hints"] = self._hints(out, parent_ip, parent_up, lease)
+        if parent_ip:
+            out["arp"] = {"not_applicable": "remote device — reached through a tunnel, "
+                                            "never on the LAN"}
+            out["dhcp"] = {"not_applicable": "remote device — no lease on the main router"}
+        return out
+
+    @staticmethod
+    def _hints(out: dict, parent_ip: str, parent_up, lease) -> list:
+        """Evidence -> likely cause, by fixed rules. The model still decides."""
+        probe_up = out["probe"]["up"]
         hints = []
         rl = out.get("router_log") or {}
         for tg in rl.get("rejoined_with_others") or []:
@@ -406,9 +439,6 @@ class ToolExecutor:
         if parent_ip:
             # Not on the LAN: the router's ARP/DHCP tables say nothing about it, and the
             # only question that matters is whether the way to it is open.
-            out["arp"] = {"not_applicable": "remote device — reached through a tunnel, "
-                                            "never on the LAN"}
-            out["dhcp"] = {"not_applicable": "remote device — no lease on the main router"}
             arp_status = None
             if probe_up is False:
                 if parent_up is False:
@@ -449,8 +479,7 @@ class ToolExecutor:
         if up24 is not None and up24 < 90:
             hints.append("Only %.1f%% reachable over 24h -> chronically unstable, not a one-off."
                          % up24)
-        out["hints"] = hints
-        return out
+        return hints
 
     def _target_allowed(self, ip: str) -> bool:
         return self.inv.is_known(ip) or ip in self.wan_targets
@@ -577,139 +606,144 @@ class ToolExecutor:
         }
 
     async def call(self, name: str, args: dict) -> dict:
+        """One tool call. A missing or wrong argument is an error the model reads and can put
+        right: raised, it would end the whole audit or answer."""
         self.calls += 1
-        import time as _t
+        args = args if isinstance(args, dict) else {}
+        try:
+            r = await self._call(name, args)
+        except (KeyError, TypeError, ValueError) as e:
+            log.warning("tool %s failed on %s", name, args, exc_info=True)
+            what = f"{e.args[0]!r} is missing" if isinstance(e, KeyError) and e.args else str(e)
+            return {"tool": name, "error": f"wrong arguments: {what[:160]}"}
+        return {"tool": name, **r}
 
-        if name == "propose_action":
+    async def _call(self, name: str, args: dict) -> dict:
+        """{"result"} or {"error"}."""
+        # --- lanowl's own modules: each says itself whether this turn may use it
+        if name in ("propose_action", "run_check"):
             if self.actions is None or not self.actions.offered():
-                return {"tool": name, "error": "proposing actions is not available here"}
-            return {"tool": name, "result": await self.actions.propose(args)}
-        if name == "run_check":
-            if self.actions is None or not self.actions.offered():
-                return {"tool": name, "error": "checks are not available here"}
-            return {"tool": name, "result": await self.actions.run_check(args)}
-        if name == "shell":
-            sh = self._shell() or self.shell
-            if sh is None:
-                return {"tool": name, "error": "there is no shell here"}
-            return {"tool": name, "result": await sh.call(args)}
+                return {"error": ("proposing actions is" if name == "propose_action" else "checks are")
+                        + " not available here"}
+            return {"result": await (self.actions.propose if name == "propose_action"
+                                     else self.actions.run_check)(args)}
         if name in ("remember", "update_memory", "forget_memory"):
             if self.memory is None or not self.memory.offered():
-                return {"tool": name, "error": "memory can only be written in a conversation "
-                                               "with the owner"}
-            return {"tool": name, "result": self.memory.call(name, args)}
-
+                return {"error": "memory can only be written in a conversation with the owner"}
+            return {"result": self.memory.call(name, args)}
+        own = {"shell": (self._shell() or self.shell, "there is no shell here"),
+               "device_read": (self.devices, "devices cannot be read here"),
+               "device_command": (self.commands, "commands cannot be run here")}.get(name)
+        if own is not None:
+            return {"result": await own[0].call(args)} if own[0] is not None else {"error": own[1]}
         if name == "cve_lookup":
             if self.cves is None:
-                return {"tool": name, "error": "CVE lookups are not available here"}
-            return {"tool": name, "result": await self.cves.lookup(str(args.get("cve") or ""),
-                                                                   str(args.get("ip") or ""))}
-
-        if name == "device_read":
-            if self.devices is None:
-                return {"tool": name, "error": "devices cannot be read here"}
-            return {"tool": name, "result": await self.devices.call(args)}
-
-        if name == "device_command":
-            if self.commands is None:
-                return {"tool": name, "error": "commands cannot be run here"}
-            return {"tool": name, "result": await self.commands.call(args)}
-
+                return {"error": "CVE lookups are not available here"}
+            return {"result": await self.cves.lookup(str(args.get("cve") or ""), str(args.get("ip") or ""))}
         if name == "lanowl_records":
             if self.records is None:
-                return {"tool": name, "error": "lanowl's records are not available here"}
-            return {"tool": name, "result": self.records.call(args)}
+                return {"error": "lanowl's records are not available here"}
+            return {"result": self.records.call(args)}
 
-        # log/history read tools (no host target)
+        # --- logs and history: no host is asked
+        def num(key, default, top=None):
+            v = float(args.get(key) or default)
+            return v if top is None else min(v, top)
         if name == "host_log":
             if self.hostlog is None or not self.hostlog.enabled:
-                return {"tool": name, "error": "host logs are not read by this lanowl"}
-            try:
-                hours = float(args.get("hours", 24) or 24)
-                limit = int(args.get("limit", 40) or 40)
-            except (TypeError, ValueError):
-                return {"tool": name, "error": "hours and limit must be numbers"}
-            return {"tool": name, "result": await self.hostlog.read_log(
-                str(args.get("ip", "")), hours=hours, search=str(args.get("search") or ""),
-                unit=str(args.get("unit") or ""), limit=limit,
+                return {"error": "host logs are not read by this lanowl"}
+            return {"result": await self.hostlog.read_log(
+                str(args.get("ip", "")), hours=num("hours", 24), search=str(args.get("search") or ""),
+                unit=str(args.get("unit") or ""), limit=int(num("limit", 40)),
                 noise=bool(args.get("noise", False)))}
         if name == "router_log":
             if self.wanwatch is None:
-                return {"tool": name, "error": "router log not available"}
-            hours = float(args.get("hours", 24) or 24)
-            return {"tool": name, "result": self.wanwatch.router_log(
-                str(args.get("search", "")), _t.time() - hours * 3600,
-                min(int(args.get("limit", 30) or 30), 80))}
+                return {"error": "router log not available"}
+            return {"result": self.wanwatch.router_log(
+                str(args.get("search", "")), _time.time() - num("hours", 24) * 3600, int(num("limit", 30, 80)))}
         if name == "log_findings":
-            return {"tool": name, "result": self._findings(float(args.get("hours", 24) or 24))}
+            return {"result": self._findings(num("hours", 24))}
         if name == "wan_history":
-            return {"tool": name,
-                    "result": self._wan_history(min(float(args.get("days", 7) or 7), 14))}
-        if name == "device_stats":
-            ip = str(args.get("ip", ""))
-            if not self.inv.is_known(ip):
-                return {"tool": name, "error": f"unknown device {ip}"}
-            return {"tool": name,
-                    "result": self._device_stats(ip, min(float(args.get("days", 7) or 7), 14))}
-
-        # glob-pattern read tools (no host target)
+            return {"result": self._wan_history(num("days", 7, 14))}
         if name == "mqtt_last":
-            pattern = str(args.get("pattern", "#"))
-            return {"tool": name, "result": self.mqtt.last(pattern)}
+            return {"result": self.mqtt.last(str(args.get("pattern", "#")))}
+        ip = str(args.get("ip") or "")
+        if name == "device_stats":
+            if not self.inv.is_known(ip):
+                return {"error": f"unknown device {ip}"}
+            return {"result": self._device_stats(ip, num("days", 7, 14))}
         if name == "history_query":
-            ip = args.get("ip")
-            hours = float(args.get("hours", 24))
-            since = _t.time() - hours * 3600
             if ip and not self._target_allowed(ip):
-                return {"tool": name, "error": f"unknown device {ip}"}
-            return {"tool": name, "result": self.state.recent_transitions(since, ip=ip, limit=50)}
+                return {"error": f"unknown device {ip}"}
+            return {"result": self.state.recent_transitions(_time.time() - num("hours", 24) * 3600,
+                                                            ip=ip or None, limit=50)}
 
-        # host-targeted read tools -> enforce whitelist
-        ip = str(args.get("ip", ""))
+        # --- a host is asked: only one lanowl knows
         per_link = name == "ping_host" and ip in self.link_probes
         if not per_link and not self._target_allowed(ip):
-            return {"tool": name, "error": self._refusal(name, ip)}
-
+            return {"error": self._refusal(name, ip)}
         if name == "device_forensics":
-            return {"tool": name, "result": await self._forensics(ip)}
-
+            return {"result": await self._forensics(ip)}
         p = self.cfg.get("probes", {})
         if name == "ping_host":
             r = await probes.ping(ip, p.get("icmp_timeout_ms", 1000))
         elif name == "tcp_check":
             r = await probes.tcp_check(ip, int(args["port"]), p.get("tcp_timeout_ms", 1500))
         elif name == "http_get":
-            r = await probes.http_check(ip, int(args["port"]), str(args.get("path", "/") or "/"),
-                                        p.get("http_timeout_ms", 4000))
+            port, path = int(args["port"]), probes.clean_path(args.get("path"))
+            if not self._page_ok(ip, port, path):
+                return {"error": f"refused: http_get does not load {path} — some devices act on a plain "
+                                 f"GET. It loads {', '.join(PAGES)}, and the path of a device's own http "
+                                 "check. Nothing was sent."}
+            r = await probes.http_check(ip, port, path, p.get("http_timeout_ms", 4000))
         elif name == "snmp_get":
-            community = p.get("snmp_community", "public")
             r = await probes.snmp_get(ip, str(args.get("oid") or probes.OID_SYSUPTIME),
-                                      community, p.get("snmp_timeout_s", 2))
+                                      p.get("snmp_community", "public"), p.get("snmp_timeout_s", 2))
         elif name == "mikrotik_read":
-            # the router's read-only login, from secrets.yaml (resolve_mikrotik)
-            from . import routeros
-            from .discovery import resolve_mikrotik
-            mk = self.cfg.get("mikrotik", {})
-            user, pw = resolve_mikrotik(self.cfg)
-            dev = self.inv.get(ip)
-            base = (dev.attrs.get("mikrotik_rest") if dev else None) or f"http://{ip}"
-            path = str(args.get("path", "system/resource"))
-            router = routeros.shared(self.cfg)
-            dv = self.devices
-            if ip != router.host and dv is not None and dv.offered() and dv.reads_of(ip):
-                # the router's login is not on it: a refused login, written in the device's
-                # own log as critical — its own login reads it, over ssh
-                return {"tool": name, "error": f"{ip} has a login of its own: read it with "
-                                               "device_read — mikrotik_read carries the main "
-                                               "router's read-only login"}
-            if ip == router.host:
-                r = await router.read(path)      # the main router: its kept API connection
-            else:
-                r = await probes.mikrotik_rest(base, path, user, pw, mk.get("verify_tls", False))
+            r = await self._mikrotik_read(ip, str(args.get("path") or "system/resource"))
+            if isinstance(r, str):
+                return {"error": r}
         else:
-            return {"tool": name, "error": f"unknown tool {name}"}
-
+            return {"error": f"unknown tool {name}"}
         res = {"ok": r.ok, "detail": r.detail, "latency_ms": r.latency_ms, "data": r.data}
         if per_link:
             res.update(self._link_ping(ip, r))
-        return {"tool": name, "result": res}
+        return {"result": res}
+
+    def _page_ok(self, ip: str, port: int, path: str) -> bool:
+        """A page http_get may load: one of PAGES, or the path of an http check the inventory
+        already has on that device (lanowl loads it at every sweep)."""
+        if path in PAGES:
+            return True
+        dev = self.inv.get(ip)
+        return any(c.get("type") == "http" and c.get("path") and int(c.get("port") or 80) == port
+                   and probes.clean_path(c["path"]) == path for c in (dev.checks if dev else []))
+
+    async def _mikrotik_read(self, ip: str, path: str):
+        """A RouterOS menu, read with the ROUTER's read-only login — so only from a MikroTik: any
+        other device would be handed that password. A ProbeResult, or why not (a str)."""
+        from . import routeros
+        from .discovery import resolve_mikrotik
+        # no `..`, no %-escape: the path checked is the path asked for
+        path = re.sub(r"/+", "/", path.strip()).strip("/")
+        if not re.fullmatch(r"[\w*./-]+(\?[\w*.,=&/:-]*)?", path) or {".", ".."} & set(path.split("?")[0].split("/")):
+            raise ValueError("a path is a menu, like ip/route")
+        router = routeros.shared(self.cfg)
+        if ip == router.host:
+            r = await router.read(path)              # the main router: its kept API connection
+        else:
+            dev, dv = self.inv.get(ip), self.devices
+            at = dev.attrs if dev is not None else {}
+            if dv is not None and dv.offered() and dv.reads_of(ip):
+                # the router's login is not on it: a refused login, written in the device's own
+                # log as critical — its own login reads it, over ssh
+                return (f"{ip} has a login of its own: read it with device_read — mikrotik_read "
+                        "carries the main router's read-only login")
+            if not (at.get("mikrotik_rest") or at.get("kind") == "mikrotik"):
+                return f"{ip} is not a MikroTik: mikrotik_read would send it the router's login"
+            r = await probes.mikrotik_rest(at.get("mikrotik_rest") or f"http://{ip}", path,
+                                           *resolve_mikrotik(self.cfg),
+                                           (self.cfg.get("mikrotik") or {}).get("verify_tls", False))
+        # a WireGuard key, a PPP password; an SNMP community is the NAME of its row
+        r.data = mask_data(r.data, ("name",) if path.lower().startswith("snmp/community") else ())
+        return r

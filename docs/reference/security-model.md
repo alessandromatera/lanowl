@@ -10,7 +10,8 @@ cannot turn into damage on its own. This page is how.
 The owl is useful, and treated as if anything it reads could steer it.
 
 - **It can look; a change waits for you.** Its own tools are read-only. An address that is not
-  in your inventory is refused, whatever the model asks.
+  in your inventory is refused, whatever the model asks. A web page is loaded only at its front
+  or status page: on some devices (a Shelly) opening an address is enough to switch something.
 - **An action's command is lanowl's.** An action from the catalog is filled by the model with a
   device and a reason; lanowl builds the command from validated data: nmap runs without a
   shell, a service restart takes a unit from that device's allow-list, a Shelly reboot is one
@@ -22,7 +23,8 @@ The owl is useful, and treated as if anything it reads could steer it.
   program in a known form, plain words that are quoted again before they are sent, so no shell
   syntax reaches the device. Anything else (a change, a pipe, a program not on the list) waits
   for your button, showing the exact command, and runs as written only if you approve it. What
-  comes back is masked: passwords, keys, tokens and password hashes never reach the model.
+  comes back from a read or a command is masked: passwords, keys, tokens and password hashes
+  are taken out before the model sees it.
 - **Every change waits for a person.** A proposal is checked against the rules and the device
   itself before you see it, and again when you approve. Approval is a Telegram button from an
   allowed user, or the dashboard behind its login, after a sheet that says what runs.

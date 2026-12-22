@@ -52,6 +52,7 @@ SEEN_SAVE_S = 3600         # a visit renews a login; written down at most once a
 _CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L: read off a terminal
 WAIT_S = 300               # after /password, the next message is the password
 N, R, P = 2 ** 15, 8, 1    # ~40-100 ms per try, 32 MB
+MAX_MEM = 256 * 1024 * 1024
 _HASH = re.compile(r"^scrypt\$(\d+)\$(\d+)\$(\d+)\$([A-Za-z0-9+/=]+)\$([A-Za-z0-9+/=]+)$")
 
 
@@ -67,8 +68,10 @@ def valid_hash(s: str) -> bool:
     if not m:
         return False
     n, r, p = (int(x) for x in m.groups()[:3])
-    # a power of two, and nothing a typo could turn into minutes of work per try
-    return 2 ** 10 <= n <= 2 ** 20 and n & (n - 1) == 0 and 1 <= r <= 32 and 1 <= p <= 4
+    # a power of two, nothing a typo could turn into minutes of work per try, and no more memory
+    # than `verify` gives it: past that, no password would ever open the page
+    return (2 ** 10 <= n <= 2 ** 20 and n & (n - 1) == 0 and 1 <= r <= 32 and 1 <= p <= 4
+            and 128 * r * (n + p + 2) <= MAX_MEM)
 
 
 def verify(pw: str, stored: str) -> bool:
@@ -79,7 +82,7 @@ def verify(pw: str, stored: str) -> bool:
     try:
         salt, want = base64.b64decode(m.group(4)), base64.b64decode(m.group(5))
         got = hashlib.scrypt(str(pw).encode(), salt=salt, n=n, r=r, p=p,
-                             maxmem=256 * 1024 * 1024, dklen=len(want))
+                             maxmem=MAX_MEM, dklen=len(want))
     except (ValueError, MemoryError):
         return False
     return hmac.compare_digest(got, want)
