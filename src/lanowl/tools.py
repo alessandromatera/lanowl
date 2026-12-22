@@ -28,7 +28,6 @@ import copy
 import logging
 import re
 import time as _time
-from typing import Any
 
 from . import probes
 from .checks import standby_note

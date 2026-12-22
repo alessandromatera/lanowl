@@ -27,6 +27,7 @@ from typing import Optional
 
 from .access import sudo_sh
 from .mask import mask_secrets
+from .model import last_line
 from .report import label
 from .shell import clip
 
@@ -339,7 +340,7 @@ class DeviceReads:
             o = self.a.kinds.profiles[kind].ops[read]
             rc, out, err = await self.a.kinds._ssh(self.a, ip, cmd, o["sudo"], o["timeout_s"])
             if rc is None or rc not in o["ok_rc"]:
-                return False, _last(err) or _last(out) or ("no answer" if rc is None else f"rc {rc}")
+                return False, last_line(err) or last_line(out) or ("no answer" if rc is None else f"rc {rc}")
             return True, out
         if kind == "reolink":
             return await self._reolink(ip, read)
@@ -358,7 +359,7 @@ class DeviceReads:
     async def _routeros(self, ip: str, cmd: str, timeout_s: float) -> tuple:
         rc, out, err = await self.a.access.ssh(ip, cmd, user_suffix="+ct", timeout_s=timeout_s)
         if rc is None or (rc != 0 and not (out or "").strip()):
-            return False, _last(err) or _last(out) or "no answer"
+            return False, last_line(err) or last_line(out) or "no answer"
         return True, out
 
     async def _ssh(self, ip: str, cmd: str, timeout_s: float, root: bool) -> tuple:
@@ -372,7 +373,7 @@ class DeviceReads:
                 return True, out
         rc, out, err = await self._ssh1(ip, cmd, timeout_s, False)
         if rc is None or (rc != 0 and not (out or "").strip()):
-            return False, _last(err) or _last(out) or "no answer"
+            return False, last_line(err) or last_line(out) or "no answer"
         return True, out
 
     async def _ssh1(self, ip: str, cmd: str, timeout_s: float, root: bool) -> tuple:
@@ -427,5 +428,3 @@ class DeviceReads:
             return False, f"Home Assistant's API did not answer ({type(e).__name__})"
 
 
-def _last(text: str) -> str:
-    return ((text or "").strip().splitlines() or [""])[-1][:160]

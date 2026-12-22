@@ -49,7 +49,9 @@ nothing else dropped. The update's own restart.
 The 🦉 part is not a second message. On a new critical incident the owl investigates at once
 (`cadence.llm_on_incident`), and its diagnosis is **edited into the alert you already have**,
 which does not notify you again. Under it, a 🪶 line for each check the owl ran by itself to
-find the cause, ✗ for one that failed. Internet incidents are explained by lanowl's own evidence
+find the cause, ✗ for one that failed. When the owl is busy, or looked into another incident less
+than ten minutes ago (`cadence.llm_incident_cooldown_s`), the diagnosis comes as soon as it can,
+if the problem is still open. Internet incidents are explained by lanowl's own evidence
 instead, so they never wait for the model.
 
 ### The recovery

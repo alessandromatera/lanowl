@@ -33,7 +33,6 @@ A reboot, in order:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import time
@@ -41,6 +40,7 @@ from typing import Optional
 
 from . import probes
 from .access import sudo_sh
+from .model import last_line, parse_json
 from .report import plural
 
 log = logging.getLogger("lanowl.reboot")
@@ -184,7 +184,7 @@ class Rebooter:
         up = routeros_uptime(out) if rc == 0 else None
         if up is None:
             return {"ok": False, "note": f"cannot log in to {name} over ssh: "
-                                         f"{_last(err) or 'no answer'}"}
+                                         f"{last_line(err) or 'no answer'}"}
         note = (f"{routeros_field(out, 'board-name') or 'RouterOS'} "
                 f"{routeros_field(out, 'version')}, up {fmt_s(up)}")
         clients = []
@@ -205,7 +205,7 @@ class Rebooter:
         up = proc_uptime(lines[0]) if rc is not None else None
         if up is None:
             return {"ok": False, "note": f"cannot log in to {name} over ssh: "
-                                         f"{_last(err) or 'no answer'}"}
+                                         f"{last_line(err) or 'no answer'}"}
         uid = (lines[1].strip() if len(lines) > 1 else "")
         if uid != "0" and "SUDO_OK" not in out:
             return {"ok": False, "note": f"logged in to {name}, but its user may not reboot "
@@ -214,7 +214,7 @@ class Rebooter:
         if self._is_ap(ip):
             rc, dump, _ = await self.a.access.ssh(ip, "mca-dump", timeout_s=25)
             try:
-                j = json.loads(dump) if rc == 0 else {}
+                j = parse_json(dump) if rc == 0 else {}
                 clients = self._watched([s.get("mac", "") for v in j.get("vap_table") or []
                                          for s in v.get("sta_table") or []])
             except ValueError:
@@ -227,7 +227,7 @@ class Rebooter:
         rc, out, err = await self.a.actions._ssh_run(ip, "cat /proc/uptime", 20, root=True)
         up = proc_uptime(out) if rc == 0 else None
         if up is None:
-            return {"ok": False, "note": f"cannot reach {name} over ssh: {_last(err) or 'no answer'}"}
+            return {"ok": False, "note": f"cannot reach {name} over ssh: {last_line(err) or 'no answer'}"}
         return {"ok": True, "note": f"up {fmt_s(up)}", "uptime": up}
 
     async def _check_profile(self, ip, name, d) -> dict:
@@ -240,7 +240,7 @@ class Rebooter:
             return {"ok": True, "note": f"up {fmt_s(up)}", "uptime": up}
         rc, _, err = await K._ssh(self.a, ip, "true", False, 20)
         if rc != 0:
-            return {"ok": False, "note": f"cannot log in to {name}: {_last(err) or 'no answer'}"}
+            return {"ok": False, "note": f"cannot log in to {name}: {last_line(err) or 'no answer'}"}
         return {"ok": True, "note": f"{name} answers over ssh"}
 
     async def _check_reolink(self, ip, name, d) -> dict:
@@ -377,14 +377,14 @@ class Rebooter:
         if rc is None and "no login" in err:
             return False, err
         if "denied" in err.lower():
-            return False, f"the login was refused: {_last(err)}"
-        return True, _last(err)
+            return False, f"the login was refused: {last_line(err)}"
+        return True, last_line(err)
 
     async def _send_ssh(self, ip, chk) -> tuple:
         root = chk.get("uid") == "0"
         rc, out, err = await self.a.access.ssh(ip, DETACHED if root else sudo_sh(DETACHED), sudo_pw=not root, timeout_s=20)
         if "REBOOTING" not in (out or ""):
-            return False, f"the reboot command did not run: {_last(err) or f'rc {rc}'}"
+            return False, f"the reboot command did not run: {last_line(err) or f'rc {rc}'}"
         return True, ""
 
     async def _send_ssh_key(self, ip, chk) -> tuple:
@@ -392,7 +392,7 @@ class Rebooter:
             ip, "( sleep 2; systemctl reboot ) </dev/null >/dev/null 2>&1 & echo REBOOTING", 20,
             root=True)
         if "REBOOTING" not in (out or ""):
-            return False, f"the reboot command did not run: {_last(err) or f'rc {rc}'}"
+            return False, f"the reboot command did not run: {last_line(err) or f'rc {rc}'}"
         return True, ""
 
     async def _send_profile(self, ip, chk) -> tuple:
@@ -483,5 +483,3 @@ def _http(st) -> str:
     return f" (HTTP {st})" if st else " (no answer)" if st is None else " (no address or token for it)"
 
 
-def _last(text: str) -> str:
-    return ((text or "").strip().splitlines() or [""])[-1][:160]

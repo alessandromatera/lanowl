@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Optional
@@ -91,32 +92,76 @@ class Inventory:
 _RESERVED = {"ip", "name", "group", "criticality", "checks", "note"}
 
 
-def load_inventory(path: str) -> Inventory:
+def read_yaml(path: str):
+    """A YAML file's data. ValueError when it is not one: the line, never the parser's own words,
+    which quote what is on it."""
     import yaml
+    from .yamledit import not_yaml
     with open(path, "r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
-    return inventory_from(raw, path)
+        try:
+            return yaml.safe_load(f) or {}
+        except Exception as e:               # the parser raises more kinds than its own
+            raise ValueError(f"{path}: {not_yaml(e)}") from None
+
+
+def load_inventory(path: str) -> Inventory:
+    return inventory_from(read_yaml(path), path)
 
 
 def inventory_from(raw: dict, path: str) -> Inventory:
     """The inventory from inventory.yaml's parsed data (a save checks a file before it is one)."""
     raw = raw if isinstance(raw, dict) else {}
     devices = []
-    for n, d in enumerate(raw.get("devices") or [], 1):
-        if not isinstance(d, dict) or not d.get("ip"):
-            what = d.get("name") or "no name" if isinstance(d, dict) else d
-            raise ValueError(f"inventory.yaml: device {n} ({what}) has no `ip`")
+    rows = raw.get("devices") or []
+    if not isinstance(rows, list):
+        raise ValueError("inventory.yaml: `devices` should be a list, each with its `ip`")
+    for n, d in enumerate(rows, 1):
+        if not isinstance(d, dict):
+            raise ValueError(f"inventory.yaml: device {n} is not a device: each has its `ip` and `name`")
+        if not d.get("ip"):
+            raise ValueError(f"inventory.yaml: device {n} ({d.get('name') or 'no name'}) has no `ip`")
         ip = str(d["ip"])
         devices.append(Device(
             ip=ip,
             name=str(d.get("name") or ip),
             group=str(d.get("group") or "misc"),
             criticality=str(d.get("criticality") or "low"),
-            checks=d.get("checks") or [{"type": "icmp"}],
+            checks=_checks(d.get("checks")),
             note=str(d.get("note") or ""),
             attrs={k: v for k, v in d.items() if k not in _RESERVED},
         ))
-    return Inventory(devices=devices, groups=raw.get("groups") or {}, path=os.path.abspath(path))
+    groups = raw.get("groups") if isinstance(raw.get("groups"), dict) else {}
+    return Inventory(devices=devices, path=os.path.abspath(path),
+                     groups={str(g): v if isinstance(v, dict) else {} for g, v in groups.items()})
+
+
+def _checks(v) -> list:
+    """A device's `checks` as a list of maps: one alone, or just its type (`- icmp`), is read too.
+    What is none of these stays, as a check that fails and says so (sweep.py)."""
+    rows = v if isinstance(v, list) else [v]
+    return [{**c, "type": str(c.get("type") or "no type")} if isinstance(c, dict) else {"type": str(c)}
+            for c in rows if c is not None] or [{"type": "icmp"}]
+
+
+CHECK_TYPES = ("icmp", "tcp", "http", "snmp", "link", "lease", "arp")
+
+
+def device_problems(dev: Device) -> list:
+    """What is written of a device that can only ever fail, or is not read: [words]."""
+    out = []
+    for c in dev.checks:
+        kind = str(c.get("type"))
+        if kind not in CHECK_TYPES:
+            out.append(f"no check is called {kind[:20]!r}: one of {', '.join(CHECK_TYPES)}")
+        elif kind == "tcp" and num(c.get("port"), 0) <= 0:
+            out.append("a tcp check needs its `port`; without one it reads down for good")
+        elif kind == "link" and not (c.get("iface") or c.get("interface")):
+            out.append("a link check needs the router port it hangs off (`iface: ether3`); without one it "
+                       "reads down for good")
+    n = dev.attrs.get("debounce_fails")
+    if n is not None and num(n, 0) < 1:
+        out.append("debounce_fails should be a number, 1 or more: cadence.debounce_fails is used")
+    return out
 
 
 def _env_override(cfg: dict) -> dict:
@@ -137,23 +182,26 @@ def _env_override(cfg: dict) -> dict:
         cfg["observer"] = {**(cfg.get("observer") or {}), "host_ip": os.environ["LANOWL_HOST_IP"]}
     # The dashboard's port: 80 where lanowl has an address of its own, something else where
     # it shares a host with other services.
-    if os.environ.get("LANOWL_WEB_PORT"):
-        cfg["web"] = {**(cfg.get("web") or {}), "port": int(os.environ["LANOWL_WEB_PORT"])}
+    port = os.environ.get("LANOWL_WEB_PORT", "").strip()
+    if port.isdigit():
+        cfg["web"] = {**(cfg.get("web") or {}), "port": int(port)}
+    elif port:
+        cfg.setdefault("_odd", []).append(("LANOWL_WEB_PORT", "should be a number: it is not used"))
     return cfg
 
 
 def load_config(path: str) -> dict:
-    import yaml
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
-    return config_from(cfg, path)
+    return config_from(read_yaml(path), path)
 
 
 def config_from(cfg: dict, path: str) -> dict:
-    """The config from config.yaml's parsed data, as a start reads it: the defaults that
-    hang on where the file is, and the environment's overrides."""
+    """The config from config.yaml's parsed data, as a start reads it: each value what its key
+    takes (schema.fit), the defaults that hang on where the file is, and the environment's
+    overrides."""
     import copy
+    from . import schema
     cfg = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    cfg["_odd"] = schema.fit(cfg)                 # what could not be read, for --check and the log
     # the owner's own device kinds (kinds.py): a `profiles` folder beside config.yaml
     pr = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
     here = os.path.dirname(os.path.abspath(path))
@@ -279,6 +327,20 @@ def num(v, default, cast=float):
         return cast(default if v is None or isinstance(v, bool) else v)
     except (TypeError, ValueError, OverflowError):
         return cast(default)
+
+
+def parse_json(text, **kw):
+    """json.loads for what a device, a server or a model sent: text nested too deep to read (it
+    raises RecursionError) is text that is not JSON, a ValueError like any other."""
+    try:
+        return json.loads(text, **kw)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+
+
+def last_line(text, n: int = 160, none: str = "") -> str:
+    """The last line of what a command said: with an error, the one that says why."""
+    return ((text or "").strip().splitlines() or [none])[-1][:n]
 
 
 def in_loop(ip: str, parents: dict) -> bool:

@@ -421,13 +421,22 @@ def reads(items: list) -> list:
     return out
 
 
-def work(items: list, router: str = "") -> list:
-    """The owner's actions as rows, in place: an action asked again on the same device soon after
-    is one row (its first, with `repeats`); actions one after the other that ran on two devices
-    or more are one story. Into the story go the outages and internet drops that came right after
-    one of its actions (their `cause`), the log checks that found something on one of its
-    machines in the AFTER_S after an action ran there (`after`: that action — said as "after",
-    never as "because"), and what the owl said while it lasted. Returns the stories."""
+def _ran_ts(y: dict) -> float:
+    return y.get("ran") or y["ts"]
+
+
+def _did(y: dict) -> bool:
+    """It ran on a device, for real."""
+    return bool(y["status"] in RAN and y.get("ip") and not y.get("dry"))
+
+
+def _last_before(ran: list, ip: str, ts: float, since: float = 0.0) -> Optional[dict]:
+    """The last of the actions that ran on `ip`, up to `ts`."""
+    return max((y for y in ran if y["ip"] == ip and since <= _ran_ts(y) <= ts), key=_ran_ts, default=None)
+
+
+def _asked_again(items: list) -> tuple:
+    """(the actions that are a row of their own, {id(row): it and the same one asked again})"""
     acts = sorted((x for x in items if x["type"] == "action"), key=lambda x: (x["asked"], x.get("id") or 0))
     heads, last, kids = [], {}, {}
     for x in acts:
@@ -442,6 +451,33 @@ def work(items: list, router: str = "") -> list:
         kids[id(x)] = [x]
         last[k] = x
         heads.append(x)
+    return heads, kids
+
+
+def _in_story(x: dict, sid: str, a: float, b: float, ids: set, ran: list, router: str):
+    """Put a row into the story `sid` (from `a` to `b`) when it came of one of its actions."""
+    if x["type"] in ("incident", "wan"):
+        if (x.get("cause") or {}).get("id") in ids and x["ts"] >= a - 60:
+            x["in"] = sid
+    elif x["type"] == "check" and x.get("problem") or \
+            x["type"] == "security" and str(x.get("source") or "").startswith(LOGSRC):
+        ip = x.get("ip") or (router if x.get("source") == "router log" else "")
+        y = _last_before(ran, ip, x["ts"]) if a <= x["ts"] <= b + AFTER_S else None
+        if y:
+            x["in"] = sid
+            x["after"] = {"id": y.get("id"), "title": y.get("title"), "label": y.get("label"), "ts": _ran_ts(y)}
+    elif x["type"] == "owl" and a <= x["ts"] <= b:
+        x["in"] = sid
+
+
+def work(items: list, router: str = "") -> list:
+    """The owner's actions as rows, in place: an action asked again on the same device soon after
+    is one row (its first, with `repeats`); actions one after the other that ran on two devices
+    or more are one story. Into the story go the outages and internet drops that came right after
+    one of its actions (their `cause`), the log checks that found something on one of its
+    machines in the AFTER_S after an action ran there (`after`: that action — said as "after",
+    never as "because"), and what the owl said while it lasted. Returns the stories."""
+    heads, kids = _asked_again(items)
     runs: list = []
     for h in heads:
         if not runs or h["asked"] > runs[-1]["end"] + RUN_GAP_S:
@@ -449,64 +485,47 @@ def work(items: list, router: str = "") -> list:
         r = runs[-1]
         r["heads"].append(h)
         r["end"] = max([r["end"]] + [y["ts"] if y["status"] in RAN else y["asked"] for y in kids[id(h)]])
-    ran_ts = lambda y: y.get("ran") or y["ts"]   # noqa: E731
-    did = lambda y: y["status"] in RAN and y.get("ip") and not y.get("dry")   # noqa: E731
     host = {}                                     # action id -> the row it is drawn in, at the top
     stories = []
     for r in runs:
         all_ = [y for h in r["heads"] for y in kids[id(h)]]
-        ran = [y for y in all_ if did(y)]
-        for h in r["heads"]:
-            for y in kids[id(h)]:
-                host[y.get("id")] = f"act:{h['id']}"
-        if len({y["ip"] for y in ran}) < 2:
+        ran = [y for y in all_ if _did(y)]
+        host.update({y.get("id"): f"act:{h['id']}" for h in r["heads"] for y in kids[id(h)]})
+        ips = {y["ip"] for y in ran}
+        if len(ips) < 2:
             continue
         a, b = min(y["asked"] for y in all_), max(y["ts"] for y in ran)
-        sid = f"work:{a:.0f}"
-        ids, ips = {y.get("id") for y in all_}, {y["ip"] for y in ran}
+        sid, ids = f"work:{a:.0f}", {y.get("id") for y in all_}
+        host.update(dict.fromkeys(ids, sid))
         for h in r["heads"]:
             h["in"] = sid
-            for y in kids[id(h)]:
-                host[y.get("id")] = sid
         for x in items:
-            if x.get("in") or x["type"] == "action":
-                continue
-            if x["type"] in ("incident", "wan"):
-                if (x.get("cause") or {}).get("id") in ids and x["ts"] >= a - 60:
-                    x["in"] = sid
-            elif x["type"] in ("check", "security") and a <= x["ts"] <= b + AFTER_S:
-                if x["type"] == "check" and not x.get("problem"):
-                    continue
-                if x["type"] == "security" and not str(x.get("source") or "").startswith(LOGSRC):
-                    continue
-                ip = x.get("ip") or (router if x.get("source") == "router log" else "")
-                prev = [y for y in ran if y["ip"] == ip and ran_ts(y) <= x["ts"]]
-                if prev:
-                    y = max(prev, key=ran_ts)
-                    x["in"] = sid
-                    x["after"] = {"id": y.get("id"), "title": y.get("title"), "label": y.get("label"), "ts": ran_ts(y)}
-            elif x["type"] == "owl" and a <= x["ts"] <= b:
-                x["in"] = sid
+            if not x.get("in") and x["type"] != "action":
+                _in_story(x, sid, a, b, ids, ran, router)
         stories.append({"type": "story", "id": sid, "ts": a, "a": a, "b": b, "n": len(all_),
                         "ips": sorted(ips)})
-    # a configuration read that found a change on a machine an action ran on since the read
-    # before: after that action (its story, or its row)
+    _after_work(items, stories, host)
+    return stories
+
+
+def _after_work(items: list, stories: list, host: dict):
+    """A configuration read that found a change on a machine an action ran on since the read
+    before: after that action (its story, or its row)."""
     byid = {s["id"]: s for s in stories}
-    ran_all = [y for y in acts if did(y)]
+    ran = [y for y in items if y["type"] == "action" and _did(y)]
+    ran.sort(key=lambda x: (x["asked"], x.get("id") or 0))
     for c in items:
         if c["type"] != "config" or c.get("part_of") or not c.get("ip") or not c.get("since"):
             continue
-        prev = [y for y in ran_all if y["ip"] == c["ip"] and c["since"] <= ran_ts(y) <= c["ts"]]
-        if not prev:
+        y = _last_before(ran, c["ip"], c["ts"], c["since"])
+        if y is None:
             continue
-        y = max(prev, key=ran_ts)
         h = host.get(y.get("id")) or f"act:{y.get('id')}"
-        s = byid.get(h)
-        c["part_of"] = {"id": h, "ts": s["a"] if s else ran_ts(y), **({"b": s["b"]} if s else {}),
-                        "name": "your work" if s else f"#{y.get('id')} {y.get('title') or ''}".strip(),
-                        "why": f"#{y.get('id')} {y.get('title') or ''} ran on it before this read".replace("  ", " "),
+        s, what = byid.get(h), f"#{y.get('id')} {y.get('title') or ''}"
+        c["part_of"] = {"id": h, "ts": s["a"] if s else _ran_ts(y), **({"b": s["b"]} if s else {}),
+                        "name": "your work" if s else what.strip(),
+                        "why": f"{what} ran on it before this read".replace("  ", " "),
                         "kind": "work"}
-    return stories
 
 
 class _Told:

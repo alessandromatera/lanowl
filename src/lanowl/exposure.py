@@ -724,12 +724,15 @@ class Exposure:
         return self._task is not None and not self._task.done()
 
     def due(self, now: float) -> bool:
-        """Once a day, after the morning's update check has finished."""
-        if not self.enabled or self.running:
-            return False
+        """Once a day, after the morning's update check has finished — or broke off, or is switched
+        off: the review then goes by what was last known of the updates."""
         U = self.a.updates
         at = today_at(U.at, now)
-        return float(U.rec.get("last_done") or 0) >= at and float(self.rec.get("last") or 0) < at
+        if not self.enabled or self.running or now < at or float(self.rec.get("last") or 0) >= at:
+            return False
+        if not U.enabled or float(U.rec.get("last_done") or 0) >= at:
+            return True
+        return float(U.rec.get("last") or 0) >= at and not U.running["check"]
 
     def start(self, reason: str) -> bool:
         if not self.enabled or self.running:

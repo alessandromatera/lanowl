@@ -50,8 +50,8 @@ import time
 import xml.etree.ElementTree as ET
 from typing import Optional
 
-from .report import label
-from .model import main_lans, router_host, scan_choice, wan_links
+from .report import label, plural
+from .model import last_line, main_lans, parse_json, router_host, scan_choice, wan_links
 
 log = logging.getLogger("lanowl.checks")
 
@@ -134,9 +134,6 @@ def unknown(why: str, output: str = "") -> dict:
     """The result of a check that could not look: never "nothing there"."""
     return {"ok": False, "summary": f"UNKNOWN — {why}", "output": output}
 
-
-def _last(text: str, n: int = 160) -> str:
-    return ((text or "").strip().splitlines() or [""])[-1][:n]
 
 
 def clip(text: str, n: int = OUT_MAX) -> str:
@@ -843,7 +840,7 @@ class Checks:
             host = n.get("host") or (self.home_server if where == "lan" else self.vps)
             rc, out, err = await self._ssh(host, self._remote(name, n), T)
             if rc is None or rc == 255 and not out.strip():      # 255: ssh itself did not get in
-                return unknown(f"could not run it on {self._who(host)}: {_last(err) or 'no answer'}")
+                return unknown(f"could not run it on {self._who(host)}: {last_line(err) or 'no answer'}")
             text = out + (("\n" + err) if err.strip() else "")
             return self._summarise(name, n, rc, text)
         if where == "router":
@@ -965,7 +962,7 @@ class Checks:
             outs.append(f"== {who} @{ip}\n{(out + err).strip()}")
             d = _dig_parse(out) if rc is not None else None
             if d is None:
-                parts.append(f"{who}: UNKNOWN ({_last(err or out, 60) or 'no answer'})")
+                parts.append(f"{who}: UNKNOWN ({last_line(err or out, 60) or 'no answer'})")
                 continue
             got[who] = d
             srt = sorted(d["answers"])      # round-robin order would look like a difference
@@ -981,7 +978,7 @@ class Checks:
         rc, out, err = await _exec(argv, T)
         m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", out, re.S)
         if not m:
-            return {"ok": False, "summary": f"no certificate from {host}:{port} ({_last(err, 120) or 'no TLS'})",
+            return {"ok": False, "summary": f"no certificate from {host}:{port} ({last_line(err, 120) or 'no TLS'})",
                     "output": err[-800:]}
         rc2, x, _ = await _exec(["openssl", "x509", "-noout", "-subject", "-issuer", "-dates",
                                  "-ext", "subjectAltName"], 10, stdin=m.group(0).encode())
@@ -1024,7 +1021,7 @@ class Checks:
     async def _here_public_ip(self, n: dict, T: int) -> dict:
         rc, out, err = await _exec(["curl", "-sS", "--max-time", "8", "https://ipinfo.io/json"], T)
         try:
-            js = json.loads(out)
+            js = parse_json(out)
         except ValueError:
             js = None
         if not isinstance(js, dict) or not js.get("ip"):         # a rate limit answers JSON too
@@ -1036,7 +1033,7 @@ class Checks:
     async def _here_ping_sweep(self, n: dict, T: int) -> dict:
         rc, out, err = await _exec(["fping", "-a", "-q", "-r", "1", "-t", "400", "-g", n["subnet"]], T)
         if rc not in (0, 1, 2):             # 1, 2: some did not answer; 3, 4: it could not ask
-            return unknown(_last(err) or f"fping failed (rc {rc})")
+            return unknown(last_line(err) or f"fping failed (rc {rc})")
         alive = [x for x in out.split() if _IPV4.match(x)]
         net = ipaddress.ip_network(n["subnet"])
         strangers = [ip for ip in alive if not self.a.inv.get(ip)]
@@ -1058,7 +1055,7 @@ class Checks:
             return self._summarise(name, n, rc, out + err)
         ports = parse_nmap_xml(out)
         if rc != 0 or ports is None:
-            return {"ok": False, "summary": f"nmap failed (rc {rc}): {_last(err) or '?'}", "output": err[-800:]}
+            return {"ok": False, "summary": f"nmap failed (rc {rc}): {last_line(err) or '?'}", "output": err[-800:]}
         shown = ports if name == "nmap_services" else [x for x in ports if x["state"] == "open"]
         lines = [f"{x['port']}/{x['proto']} {x['state']} {x['service']}"
                  + (f" — {x['version']}" if x["version"] else "") for x in shown[:60]]
@@ -1341,7 +1338,7 @@ _WHOIS = re.compile(r"^\s*(NetName|OrgName|org-name|Organization|descr|Country|C
 def _read_ping(n, rc, text, who):
     s = _ping_stats(text)
     if s is None:
-        return unknown(_last(text, 120) or "no output")
+        return unknown(last_line(text, 120) or "no output")
     return (f"{s['rx']}/{s['tx']} answered, {s['loss']:g}% loss"
             + (f", avg {s['avg']:.1f} ms (max {s['max']:.0f})" if s.get("avg") is not None else ""))
 
@@ -1422,7 +1419,7 @@ def _read_host_health(n, rc, text, who):
     mem = re.search(r"Mem:\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(\d+)", text)
     disks = [(int(m.group(1)), m.group(2)) for m in re.finditer(r"\s(\d+)%\s+(/\S*)", text)]
     if not load and not mem and not disks:
-        return unknown(_last(text) or "no output")
+        return unknown(last_line(text) or "no output")
     out = [f"load {'/'.join(load.groups())}" if load else "load ?"]
     if mem:
         out.append(f"memory {int(mem.group(2)) * 100 // max(1, int(mem.group(1)))}% used ({mem.group(3)} MB available)")
@@ -1434,7 +1431,7 @@ def _read_host_health(n, rc, text, who):
         out.append("failed units UNKNOWN")
     else:
         failed = [ln.replace("●", " ").split()[0] for ln in parts[3].splitlines() if ln.replace("●", " ").strip()]
-        out.append(f"{len(failed)} failed unit{'s' if len(failed) != 1 else ''}"
+        out.append(f"{plural(len(failed), 'failed unit')}"
                    + (f": {', '.join(failed[:4])}" if failed else ""))
     return " · ".join(out)
 
@@ -1457,7 +1454,7 @@ def _read_nic(n, rc, text, who):
             bad += [f"{cur} {m.group(1)} {k} {kv[k]}" for k in ("errors", "dropped", "missed", "carrier", "collsns")
                     if kv.get(k, "0") != "0"]
     if cur is None:
-        return unknown(_last(text) or "no output")
+        return unknown(last_line(text) or "no output")
     return "counters not at zero: " + "; ".join(bad[:6]) if bad else "no errors or drops on any interface"
 
 
@@ -1473,7 +1470,7 @@ def _read_wg(n, rc, text, who):
         out.append(ln)
     shown = "\n".join(out).strip() or "(nothing to show)"      # never the raw text: see above
     if rc != 0 and not peers:
-        return unknown(_last("\n".join(out)) or f"wg failed (rc {rc})", shown)
+        return unknown(last_line("\n".join(out)) or f"wg failed (rc {rc})", shown)
     return {"ok": peers > 0, "summary": f"{peers} peers, {recent} with a handshake in the last "
             "~3 minutes (a quiet peer re-handshakes only when it has traffic)", "output": shown}
 
@@ -1486,7 +1483,7 @@ def _read_arping(n, rc, text, who):
                 + (f" from {', '.join(macs)}" if macs else "")
                 + (" — MORE THAN ONE MAC: an address conflict" if len(macs) > 1 else ""))
     if not re.search(r"\b(?:sent|received|transmitted)\b", text, re.I):      # its own count: it did ask
-        return unknown(_last(text) or f"arping failed (rc {rc})")
+        return unknown(last_line(text) or f"arping failed (rc {rc})")
     return (f"{name}: no ARP reply to {n['count']} requests — not on "
             "the wire (off, asleep deeper than ARP, or on another segment)")
 
@@ -1497,7 +1494,7 @@ def _read_capture(n, rc, text, who):
     if not pk and not got:
         # tcpdump always counts what it saw: without the count it refused (no permission, no such
         # interface) — that is not "quiet"
-        return unknown(f"tcpdump did not run: {_last(text) or f'exit {rc}'}")
+        return unknown(f"tcpdump did not run: {last_line(text) or f'exit {rc}'}")
     return f"{got.group(1) if got else len(pk)} packets captured on {n['iface']} in ≤{n['seconds']}s"
 
 

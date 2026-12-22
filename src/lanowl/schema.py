@@ -14,6 +14,8 @@ file, and shows what the example has as a hint.
 """
 from __future__ import annotations
 
+import functools
+import math
 import os
 import re
 from typing import Optional
@@ -67,6 +69,15 @@ DEFAULTS = {
     ("self_update", "check"): True, ("self_update", "auto"): False,
     ("webhook", "enabled"): False, ("webhook", "verify_tls"): True,
 }
+# Read as they are written, whatever the example has there: the owner's own words, a level or
+# a word where the example shows a switch, a map with keys of its own.
+FREE = {("model", "think"), ("webhook", "template"), ("webhook", "headers"), ("profiles",)}
+# ...and what a blank means where it is not "not set": an action listed with nothing to say about it
+BLANK = {("model", "persona"): "", ("actions", "catalog", "*"): {}}
+# What guards something: only a plain `false` switches it off, and what cannot be read is the
+# safe side, not lanowl's default
+GUARDS = {("web", "login"): True, ("webhook", "verify_tls"): True, ("mikrotik", "verify_tls"): True,
+          ("mqtt", "tls"): True, ("web", "host"): "127.0.0.1"}
 # paths inside the container and other plumbing: under "Advanced" in their section
 ADVANCED = {("telegram", "outbox_file"), ("state", "db_path"), ("logging", "file"),
             ("access", "known_hosts"), ("hostlog", "ssh"), ("shell", "socket"),
@@ -100,6 +111,94 @@ def example_path(name: str) -> str:
         if os.path.exists(p):
             return os.path.abspath(p)
     return ""
+
+
+@functools.lru_cache(maxsize=1)
+def _example() -> dict:
+    p = example_path("config.example.yaml")
+    if not p:
+        return {}
+    with open(p, encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+PATHS = re.compile(r"(path|file|socket)$")          # a path is text, also one that is a number
+_ON, _OFF = ("true", "yes", "on", "1"), ("false", "no", "off", "0")
+
+
+def _as(v, ex, path: tuple) -> tuple:
+    """(the value as its key is read, "") — or (None, what it should be). `ex`: the example's."""
+    if isinstance(ex, dict):
+        if isinstance(v, bool) and ("enabled" in ex or path[:2] == ("actions", "catalog")):
+            return {"enabled": v}, ""                    # `drift: false`, `nmap_scan: false`
+        return (v, "") if isinstance(v, dict) else (None, "a section with keys of its own")
+    if isinstance(ex, bool):
+        word = str(v).strip().lower()
+        if path in GUARDS and v is not False and word not in _ON:
+            return None, "true or false, without quotes"
+        if isinstance(v, bool) or word in _ON + _OFF:
+            return v if isinstance(v, bool) else word in _ON, ""
+        return None, "true or false"
+    if isinstance(ex, (int, float)):
+        if isinstance(v, bool):
+            return int(v), ""                            # `max_per_day: off`
+        try:
+            n = v if isinstance(v, (int, float)) else float(str(v).strip())
+        except ValueError:
+            n = None
+        if n is None or not math.isfinite(n):
+            return None, "a number"
+        return int(n) if n == int(n) and not isinstance(v, float) else n, ""
+    if isinstance(ex, list):
+        if path[-1] == "deny_groups" and isinstance(v, (str, dict)):
+            # every word of it, and the whole (a group's name may have a space): never fewer than meant
+            return (list(map(str, v)) if isinstance(v, dict) else
+                    list(dict.fromkeys([v.strip(), *re.split(r"\s*[,;]\s*", v.strip()), *re.split(r"[\s,;]+", v)]))), ""
+        if isinstance(v, (dict, bool)):
+            return None, "a list"
+        words = ex and all(isinstance(x, str) for x in ex)
+        if words and isinstance(v, str):
+            v = [x.strip() for x in v.split(",") if x.strip()]        # `llm_times: 08:00, 20:00`
+        v = v if isinstance(v, list) else [v]            # one value: a list of one
+        return [str(x) for x in v if x is not None] if words else v, ""
+    if isinstance(v, (dict, list)):
+        return None, "one value"
+    return str(v) if PATHS.search(path[-1]) else v, ""
+
+
+def fit(cfg: dict) -> list:
+    """config.yaml's data made what its readers expect, in place: a key left blank is not set, a
+    number in quotes is a number, one value where a list goes is a list of one. What cannot be read
+    is taken out, so lanowl's own default holds: one word in the wrong place must not stop the
+    monitor. Returns [(key, what is wrong and what holds instead)] of those, for `--check` and the
+    log (never the value: it may be a secret in the wrong place)."""
+    odd: list = []
+
+    def walk(data: dict, ex: dict, path: tuple):
+        for k in list(data):
+            p = path + (str(k),)
+            if data[k] is None:
+                # a switch left blank is off, as it always was
+                blank = False if p[-1] == "enabled" else BLANK.get(p, BLANK.get(path + ("*",)))
+                if blank is None:
+                    del data[k]
+                else:
+                    data[k] = type(blank)(blank)
+            elif p not in FREE and k in ex:
+                v, should = _as(data[k], ex[k], p)
+                if should and p in GUARDS:
+                    data[k] = GUARDS[p]
+                    odd.append((".".join(p), f"should be {should}: {str(GUARDS[p]).lower()} is used"))
+                    continue
+                if should:
+                    odd.append((".".join(p), f"should be {should}: lanowl's own default is used"))
+                    del data[k]
+                    continue
+                data[k] = v
+                if isinstance(v, dict):
+                    walk(v, ex[k], p)
+    walk(cfg, _example(), ())
+    return odd
 
 
 def _comment(line: str) -> Optional[str]:

@@ -28,7 +28,6 @@ no CVE — listed, never judged).
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import time
@@ -37,6 +36,7 @@ from typing import Optional
 from . import containers as ct
 from .access import sudo_sh
 from .gone import drop_rows, managed, say
+from .model import parse_json
 from .report import label
 
 log = logging.getLogger("lanowl.cves")
@@ -464,7 +464,7 @@ class Cves:
         """(status, the JSON it answered or None)."""
         st, _, data = await self.a.updates._http("GET", url, cap=ANSWER_CAP)
         try:
-            return st, json.loads(data) if st == 200 else None
+            return st, parse_json(data) if st == 200 else None
         except ValueError:
             return st, None
 

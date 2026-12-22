@@ -38,6 +38,7 @@ from typing import Optional
 
 from .devread import LIMIT, LIMIT_MAX, line_limit, shown
 from .mask import mask_secrets, secret_field, secret_name
+from .model import parse_json
 from .report import label
 
 log = logging.getLogger("lanowl.devcmd")
@@ -384,7 +385,7 @@ def _ubus(args):
         arg = {}
         if len(rest) == 4:
             try:
-                arg = json.loads(rest[3])
+                arg = parse_json(rest[3])
             except ValueError:
                 arg = None
             if not isinstance(arg, dict):
@@ -692,7 +693,7 @@ def _json_param(s: str):
     if not s:
         return {}
     try:
-        v = json.loads(s)
+        v = parse_json(s)
     except ValueError:
         return None
     return v if isinstance(v, dict) else None

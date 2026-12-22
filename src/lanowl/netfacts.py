@@ -22,6 +22,8 @@ import time
 from collections import Counter
 from typing import Callable, Optional
 
+from .report import plural
+
 # a Cloudflare tunnel route as TUNNEL_ROUTES prints it: "route: <host or *> <path or -> -> <service>",
 # the three fields without an ASCII space in them (TUNNEL_ROUTES turns every one into "_"; any other
 # whitespace — a no-break space — is part of the field, never a separator), and the one
@@ -423,7 +425,7 @@ def connections(rows: list, net: dict, name_of: Callable, earlier: list, total: 
     for ip, e in sorted(out_by.items(), key=lambda x: (-x[1]["n"], x[0]))[:DEVICES_MAX]:
         new = (len(seen_before) >= NEW_AFTER and not any(ip in s for s in seen_before))
         where_w = "" if e["iface"] in lan else f", network {e['iface']}"
-        lines.append(f"{who(ip, name_of)}{where_w}: {e['n']} connection{'s' if e['n'] != 1 else ''} — "
+        lines.append(f"{who(ip, name_of)}{where_w}: {plural(e['n'], 'connection')} — "
                      f"{_ports_words(e['ports'])} — {len(e['remotes'])} remote address"
                      f"{'es' if len(e['remotes']) != 1 else ''}"
                      + (f" — NEW: not calling out on the last {len(seen_before)} days lanowl read" if new else ""))
@@ -433,19 +435,18 @@ def connections(rows: list, net: dict, name_of: Callable, earlier: list, total: 
     if not out_by:
         lines.append("(none)")
     if len(seen_before) < NEW_AFTER:
-        lines.append(f"(lanowl has read this table on {len(seen_before)} earlier day{'s' if len(seen_before) != 1 else ''}: "
+        lines.append(f"(lanowl has read this table on {plural(len(seen_before), 'earlier day')}: "
                      f"a device is called new after {NEW_AFTER})")
     if in_by:
         lines.append("== reached FROM the internet now (connections a port forward or UPnP let in)")
         for ip, e in sorted(in_by.items(), key=lambda x: (-x[1]["n"], x[0]))[:DEVICES_MAX]:
-            lines.append(f"{who(ip, name_of)}: {e['n']} connection{'s' if e['n'] != 1 else ''} — "
-                         f"{_ports_words(e['ports'])} — from {len(e['remotes'])} internet address"
-                         f"{'es' if len(e['remotes']) != 1 else ''}")
+            lines.append(f"{who(ip, name_of)}: {plural(e['n'], 'connection')} — "
+                         f"{_ports_words(e['ports'])} — from {plural(len(e['remotes']), 'internet address')}")
     if cross:
         lines.append("== crossing between the router's networks now (new or open connections)")
         for (si, s, di, d), e in sorted(cross.items(), key=lambda x: (-x[1]["n"], x[0]))[:DEVICES_MAX]:
-            lines.append(f"from {si}: {who(s, name_of)} → {di}: {who(d, name_of)} — {e['n']} "
-                         f"connection{'s' if e['n'] != 1 else ''} — {_ports_words(e['ports'])}")
+            lines.append(f"from {si}: {who(s, name_of)} → {di}: {who(d, name_of)} — "
+                         f"{plural(e['n'], 'connection')} — {_ports_words(e['ports'])}")
     return lines, sorted(out_by)
 
 
@@ -536,7 +537,7 @@ def reolink_facts(items: list) -> str:
     if isinstance(v, dict):
         to = sum(1 for k in ("addr1", "addr2", "addr3") if str(v.get(k) or "").strip())
         lines.append(f"e-mail alerts: {_on(_sched(v))} — a mail server set: "
-                     f"{'yes' if str(v.get('smtpServer') or '').strip() else 'no'}, {to} recipient{'s' if to != 1 else ''} set")
+                     f"{'yes' if str(v.get('smtpServer') or '').strip() else 'no'}, {plural(to, 'recipient')} set")
     v = b("GetFtp")
     if isinstance(v, dict):
         lines.append(f"FTP upload: {_on(_sched(v))} — a server set: "

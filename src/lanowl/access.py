@@ -701,6 +701,14 @@ def report(cfg: dict, inv=None) -> tuple:
     if _open_to_others(f.path) and not f.path.startswith("/run/secrets/"):
         row("✗", "secrets.yaml", f"others can read it: chmod 600 {f.path}")
 
+    _report_tokens(cfg, row)
+    _report_services(cfg, row, router_host(cfg))
+    _report_key(cfg, d, row, lines)
+    _report_logins(inv, d, row)
+    return "\n".join(lines), bad
+
+
+def _report_tokens(cfg: dict, row):
     for name, what, need, why in (
             ("telegram", "Telegram token", (cfg.get("telegram") or {}).get("chat_id"), "telegram.chat_id"),
             ("homeassistant", "Home Assistant", (cfg.get("access") or {}).get("ha_url"), "access.ha_url")):
@@ -727,8 +735,10 @@ def report(cfg: dict, inv=None) -> tuple:
     row("✓" if where else "○", "webhook token",
         f"from {where}" if where else "none: the webhook sends no Authorization header")
 
+
+def _report_services(cfg: dict, row, host: str):
     lg, where = service_login_from(cfg, "mikrotik")
-    name, host = service_login_name(cfg, "mikrotik"), router_host(cfg)
+    name = service_login_name(cfg, "mikrotik")
     if lg.user and lg.password:
         row("✓", "router login", f"{lg.user}, from {where}")
     elif host:
@@ -749,6 +759,8 @@ def report(cfg: dict, inv=None) -> tuple:
     else:
         row("○", "MQTT login", "none: the broker is used without one")
 
+
+def _report_key(cfg: dict, d: dict, row, lines: list):
     key = ssh_key(cfg)
     src = KEY_ENV if os.environ.get(KEY_ENV, "").strip() else "secrets.yaml"
     wants = (any(x.key == "default" for x in d["logins"].values())
@@ -775,6 +787,8 @@ def report(cfg: dict, inv=None) -> tuple:
     else:
         row("○", "ssh key", "not used: no login with `key: true`")
 
+
+def _report_logins(inv, d: dict, row):
     for n, x in d["logins"].items():
         if x.key not in ("", "default") and not os.path.exists(x.key):
             row("✗", "ssh key", f"login {n!r}: its key {x.key} does not exist")
@@ -790,4 +804,3 @@ def report(cfg: dict, inv=None) -> tuple:
     if d["odd"]:
         row("✗", "login", f"devices: {d['odd']} line(s) with no address: each is `address: a login's name`, "
                           "and a password or a token there is not read")
-    return "\n".join(lines), bad

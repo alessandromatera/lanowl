@@ -48,6 +48,11 @@ def hhmm(v, default: str = "") -> str:
     return f"{int(m[1]):02d}:{int(m[2]):02d}" if m and int(m[1]) < 24 and int(m[2]) < 60 else default
 
 
+def times(v) -> list:
+    """The times of day of a list in config.yaml (or of one alone), "HH:MM", in the day's order."""
+    return sorted({hhmm(t) for t in (v if isinstance(v, (list, tuple)) else [v])} - {""})
+
+
 def today_at(at: str, now: float) -> float:
     """That time of the day `now` is in; midnight when it is no time of day."""
     h, m = hhmm(at, "00:00").split(":")

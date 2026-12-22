@@ -309,7 +309,7 @@ def length(event: dict, ev: Optional[dict]) -> dict:
     n = int((ev or {}).get("rounds_n") or max(1, round(s / iv)))
     lo, hi = max(1.0, (n - 1) * iv), (n + 1) * iv
     return {"s": s, "text": "~" + human_duration(round(s)), "lo": lo, "hi": hi,
-            "how": f"{n} round{'s' if n != 1 else ''} of pings {iv:g} s apart got no answer: "
+            "how": f"{plural(n, 'round')} of pings {iv:g} s apart got no answer: "
                    f"it lasted between ~{human_duration(lo)} and ~{human_duration(hi)}"}
 
 
@@ -319,54 +319,56 @@ def verdict(event: dict, ev: Optional[dict], netwatch: Optional[dict] = None,
     is what else happened at that moment: the blackouts inside a main-link outage, the standby
     link. `links`: model.wan_links, for the names."""
     L = links or wan_links({})
-    n = _names(L)
-    main, backup = n["main"], n["backup"]
-    kind = event.get("kind")
-    lines: list = []
     ctx = ctx or {}
     sb = ctx.get("standby") or (ev or {}).get("standby") or {}
     story = standby_story(sb.get("reads"), sb.get("down_at"), links=L) if sb else None
+    if event.get("kind") == "main-outage":
+        where, lines = _main_outage(float(event.get("s") or 0), float(ctx.get("dark_s") or 0), story, _names(L))
+    elif ev is None:
+        where, lines = _no_evidence(event, netwatch)
+    else:
+        where, lines = _by_evidence(ev, story, L)
+    return {"where": where, "short": short(where, L), "lines": lines}
 
-    def done(where):
-        return {"where": where, "short": short(where, L), "lines": lines}
 
-    if kind == "main-outage":
-        # Not "the backup carried it" by default: the router's own pings may have failed all
-        # along, and then nothing did.
-        s = float(event.get("s") or 0)
-        dark = float(ctx.get("dark_s") or 0)
-        lines.append(f"The router logged the {main} down and back up (its own timing).")
-        if story and story["where"] in STANDBY_TROUBLE:
-            where = story["where"]
-        elif s and dark >= 0.8 * s:
-            where = "main-dark"
-            lines.append(f"Nothing carried the traffic in between: lanowl's pings got no answer "
-                         f"for {human_duration(dark)} of it.")
-        else:
-            where = "main-covered"
-            if dark:
-                lines.append(f"Nothing answered for {human_duration(dark)}, until the {backup} took over.")
-        if story:
-            lines.append(story["line"])
-        elif where == "main-covered" and not dark:
-            lines.append(f"Its failover moved the network onto the {backup} in between.")
-        return done(where)
-    if ev is None:
-        clean = nw_since_clean(netwatch, event["ts"])
-        if clean:
-            every = _every(netwatch, clean["hosts"])
-            lines += [f"The router's own pings to {_hosts(clean['hosts'])}"
-                      + (f" — every {every} —" if every else "") + " have not failed "
-                      f"once since {_dm(clean['since'])}, which covers this moment: the network had internet.",
-                      "No evidence was kept for this one, so whether lanowl's own link or its "
-                      "traffic through the router dropped can no longer be told."]
-            return done("lanowl-path")
-        lines.append("No evidence was kept for this one, and the router's counters have been "
-                     "reset since: nothing left says where it broke.")
-        return done("unknown")
+def _main_outage(s: float, dark: float, story: Optional[dict], n: dict) -> tuple:
+    """The main link was down `s` seconds, `dark` of them with nothing in its place. Not "the backup
+    carried it" by default: the router's own pings may have failed all along, and then nothing did."""
+    lines = [f"The router logged the {n['main']} down and back up (its own timing)."]
+    if story and story["where"] in STANDBY_TROUBLE:
+        where = story["where"]
+    elif s and dark >= 0.8 * s:
+        where = "main-dark"
+        lines.append(f"Nothing carried the traffic in between: lanowl's pings got no answer "
+                     f"for {human_duration(dark)} of it.")
+    else:
+        where = "main-covered"
+        if dark:
+            lines.append(f"Nothing answered for {human_duration(dark)}, until the {n['backup']} took over.")
+    if story:
+        lines.append(story["line"])
+    elif where == "main-covered" and not dark:
+        lines.append(f"Its failover moved the network onto the {n['backup']} in between.")
+    return where, lines
 
-    rounds = ev.get("rounds") or []
-    hops = ev.get("hops") or {}
+
+def _no_evidence(event: dict, netwatch: Optional[dict]) -> tuple:
+    clean = nw_since_clean(netwatch, event["ts"])
+    if not clean:
+        return "unknown", ["No evidence was kept for this one, and the router's counters have been "
+                           "reset since: nothing left says where it broke."]
+    every = _every(netwatch, clean["hosts"])
+    return "lanowl-path", [f"The router's own pings to {_hosts(clean['hosts'])}"
+                           + (f" — every {every} —" if every else "") + " have not failed "
+                           f"once since {_dm(clean['since'])}, which covers this moment: the network had internet.",
+                           "No evidence was kept for this one, so whether lanowl's own link or its "
+                           "traffic through the router dropped can no longer be told."]
+
+
+def _by_evidence(ev: dict, story: Optional[dict], L: dict) -> tuple:
+    """What the rounds of pings, the router's own and its log say of where it broke."""
+    main, backup = _names(L)["main"], _names(L)["backup"]
+    rounds, hops = ev.get("rounds") or [], ev.get("hops") or {}
     router_ip, isp_ip = hops.get("router", "the router"), hops.get("isp")
     r_known = [r for r in rounds if "router" in r]
     router_fail = bool(r_known) and all(r["router"] is False for r in r_known)
@@ -374,85 +376,86 @@ def verdict(event: dict, ev: Optional[dict], netwatch: Optional[dict] = None,
     isp_fail = bool(i_known) and all(r["isp"] is False for r in i_known)
     isp_ok = any(r.get("isp") is True for r in i_known)
     nw = nw_delta(ev)
-    # the longest a round of pings waits: `pings` per target (1 before they were recorded),
-    # each up to the timeout, 0.25 s apart (probes.ping)
-    pings = int(ev.get("pings") or 1)
-    tmo = pings * float(ev.get("timeout_ms") or 1500) / 1000 + (pings - 1) * 0.25
-    slow = max((float(r.get("took") or 0) for r in rounds), default=0)
-
+    own = "(The router's own pings cannot confirm the network lost it too.)"
     if ev.get("main"):
-        f = ev["main"][0]
-        where = "main"
-        lines.append(f"The router logged the {main} down at {_hm(f['down'])} and back up at {_hm(f['up'])}.")
-        if story and story["where"] in STANDBY_TROUBLE:
-            where = story["where"]
-            lines.append(story["line"])
-        elif story:
-            lines.append(story["line"])
-        elif nw is not None and nw["tests"] >= 10 and nw["failed"] >= 0.9 * nw["tests"]:
-            where = "main-dark"
-            lines.append(f"The {backup} did not carry it either: the router's own pings failed "
-                         f"{nw['failed']} of {nw['tests']} times while it lasted.")
-        else:
-            lines.append(f"Nothing answered until the failover moved the network onto the {backup}, "
-                         f"or the {main} came back.")
+        where, lines = _main_failed(ev["main"][0], nw, story, main, backup)
     elif router_fail:
-        where = "lanowl"
-        lines.append(f"The router ({router_ip}) did not answer lanowl either: it was lanowl's own "
-                     "connection that dropped — its host, the host's network, or the cable and "
-                     "switch between it and the router.")
+        where, lines = "lanowl", [
+            f"The router ({router_ip}) did not answer lanowl either: it was lanowl's own "
+            "connection that dropped — its host, the host's network, or the cable and "
+            "switch between it and the router."]
     elif nw is not None and nw["tests"] > 0 and nw["failed"] == 0:
-        where = "lanowl-path"
-        lines.append(f"The network kept its internet: the router's own pings to {_hosts(nw['hosts'])} "
-                     f"ran {plural(nw['tests'], 'test')} in that time and none failed.")
+        where, lines = "lanowl-path", [
+            f"The network kept its internet: the router's own pings to {_hosts(nw['hosts'])} "
+            f"ran {plural(nw['tests'], 'test')} in that time and none failed."]
         if any(r.get("router") is True for r in r_known):
             lines.append("The router answered lanowl all along, so it is not lanowl's "
                          "cable either: only lanowl's own traffic out through the router was "
                          "lost for a moment.")
     elif nw is not None and nw["failed"] > 0:
-        if isp_fail:
-            where = "isp-link"
-            lines.append(f"The {main}'s first hop ({isp_ip}, the provider's gateway) stopped "
+        where, line = (
+            ("isp-link", f"The {main}'s first hop ({isp_ip}, the provider's gateway) stopped "
                          f"answering: the break was on the {main} or at the provider's "
-                         "nearest equipment.")
-        elif isp_ok:
-            where = "isp-beyond"
-            lines.append(f"The {main}'s first hop ({isp_ip}) kept answering, so the line itself "
-                         "stayed up: the break was further into the provider's network.")
-        else:
-            where = "home"
-            lines.append("The router lost the internet too.")
-        lines.append(f"The router's own pings failed {nw['failed']} of {plural(nw['tests'], 'time')} in "
-                     "that span" + (f", not long enough for its failover to switch to the {backup}."
-                                    if L["failover"] else "."))
+                         "nearest equipment.") if isp_fail else
+            ("isp-beyond", f"The {main}'s first hop ({isp_ip}) kept answering, so the line itself "
+                           "stayed up: the break was further into the provider's network.") if isp_ok else
+            ("home", "The router lost the internet too."))
+        lines = [line, f"The router's own pings failed {nw['failed']} of {plural(nw['tests'], 'time')} in "
+                       "that span" + (f", not long enough for its failover to switch to the {backup}."
+                                      if L["failover"] else ".")]
     elif isp_fail:
-        where = "isp-link"
-        lines.append(f"The router answered, the {main}'s first hop ({isp_ip}) did not: the break "
-                     f"was on the {main} or at the provider's nearest equipment. (The router's "
-                     "own pings cannot confirm the network lost it too.)")
+        where, lines = "isp-link", [
+            f"The router answered, the {main}'s first hop ({isp_ip}) did not: the break "
+            f"was on the {main} or at the provider's nearest equipment. {own}"]
     elif isp_ok:
-        where = "isp-beyond"
-        lines.append(f"The router and the {main}'s first hop ({isp_ip}) both answered: the break "
-                     "was further into the provider's network. (The router's own pings cannot "
-                     "confirm the network lost it too.)")
+        where, lines = "isp-beyond", [
+            f"The router and the {main}'s first hop ({isp_ip}) both answered: the break "
+            f"was further into the provider's network. {own}"]
     else:
-        where = "unknown"
-        lines.append("The evidence kept does not say where it broke.")
+        where, lines = "unknown", ["The evidence kept does not say where it broke."]
+    return where, lines + _also(ev, nw, router_fail, backup)
 
+
+def _main_failed(f: dict, nw: Optional[dict], story: Optional[dict], main: str, backup: str) -> tuple:
+    """The router's log has the main link down in this one."""
+    where = "main"
+    lines = [f"The router logged the {main} down at {_hm(f['down'])} and back up at {_hm(f['up'])}."]
+    if story:
+        lines.append(story["line"])
+        where = story["where"] if story["where"] in STANDBY_TROUBLE else where
+    elif nw is not None and nw["tests"] >= 10 and nw["failed"] >= 0.9 * nw["tests"]:
+        where = "main-dark"
+        lines.append(f"The {backup} did not carry it either: the router's own pings failed "
+                     f"{nw['failed']} of {nw['tests']} times while it lasted.")
+    else:
+        lines.append(f"Nothing answered until the failover moved the network onto the {backup}, "
+                     f"or the {main} came back.")
+    return where, lines
+
+
+def _also(ev: dict, nw: Optional[dict], router_fail: bool, backup: str) -> list:
+    """What else the evidence says, whatever broke."""
+    lines = []
     if nw is not None and nw["tests"] == 0:
         every = _every(ev.get("nw_before"))
         lines.append("The router's own pings did not run while it lasted"
-                     + (f" (they run every {every})" if every else "") + ", so they cannot say whether the network had internet.")
+                     + (f" (they run every {every})" if every else "")
+                     + ", so they cannot say whether the network had internet.")
     if router_fail and nw is not None and nw["tests"] > 0:
         lines.append(f"Meanwhile the router's own pings ran {plural(nw['tests'], 'test')} and "
                      + ("none failed: the network had internet all along."
                         if nw["failed"] == 0 else f"{nw['failed']} failed: the network lost it too."))
+    # the longest a round of pings waits: `pings` per target (1 before they were recorded),
+    # each up to the timeout, 0.25 s apart (probes.ping)
+    pings = int(ev.get("pings") or 1)
+    tmo = pings * float(ev.get("timeout_ms") or 1500) / 1000 + (pings - 1) * 0.25
+    slow = max((float(r.get("took") or 0) for r in ev.get("rounds") or []), default=0)
     if slow > tmo + 2:
         lines.append(f"lanowl itself was slow: a round of pings took {slow:.1f} s where "
                      f"{tmo:g} s is the most it waits — its host may have stalled.")
     if (ev.get("path") or {}).get("on_backup"):
         lines.append(f"The network was already on the {backup} when it began.")
-    return done(where)
+    return lines
 
 
 def _sweep(a, t0: float, t1: float) -> Optional[dict]:

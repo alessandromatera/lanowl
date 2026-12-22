@@ -56,7 +56,7 @@ from typing import Optional
 from . import access
 from .checks import _exec
 from .gone import drop_rows, managed, say
-from .model import num
+from .model import last_line, num, parse_json
 from .reboot import ros7, ros_export_failed, routeros_field
 from .report import _html, blabel
 from .reviews import hhmm, month_day, today_at
@@ -151,9 +151,6 @@ def _paths_ok(m) -> list:
 def slug(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", name or "").strip("-").lower()[:48] or "machine"
 
-
-def _last(text: str) -> str:
-    return ((text or "").strip().splitlines() or [""])[-1][:160]
 
 
 def human_size(n: Optional[int]) -> str:
@@ -292,7 +289,7 @@ class Backups:
         rc, _, err = await self._store_run(
             f"umask 007; mkdir -p {Q(self.base)} || exit 1; {grp}[ ! -e {Q(d)} ] || exit 17; mkdir -p {Q(d)}")
         if rc not in (0, 17):
-            raise BackupError(f"cannot create {d} on the store: {_last(err)}")
+            raise BackupError(f"cannot create {d} on the store: {last_line(err)}")
         return rc != 17
 
     async def _put_bytes(self, d: str, fname: str, data: bytes) -> tuple:
@@ -302,7 +299,7 @@ class Backups:
             f"umask 007; cat > {part} && [ $(wc -c < {part}) -eq {len(data)} ] && mv {part} {Q(f)}",
             120, stdin=data)
         if rc != 0:
-            raise BackupError(f"writing {fname} on the store failed: {_last(err) or 'it did not arrive whole'}")
+            raise BackupError(f"writing {fname} on the store failed: {last_line(err) or 'it did not arrive whole'}")
         return fname, len(data)
 
     async def _put_stream(self, d: str, fname: str, src_argv: list, src_env: Optional[dict] = None,
@@ -338,12 +335,12 @@ class Backups:
         s_said, d_said = s_err.decode(errors="replace"), d_err.decode(errors="replace")
         if dst.returncode != 0:              # first: a store that stops writing ends the source too
             d_said = self.a.access.heard(self.store_ip, dst.returncode, d_said, "hostlog")
-            raise BackupError(f"writing {fname} on the store failed: {_last(d_said)}")
+            raise BackupError(f"writing {fname} on the store failed: {last_line(d_said)}")
         if src.returncode not in ok_rcs:
-            raise BackupError(f"{fname}: the source failed (rc {src.returncode}): {_last(s_said)}")
+            raise BackupError(f"{fname}: the source failed (rc {src.returncode}): {last_line(s_said)}")
         size = int((d_out.split() or [b"0"])[0])
         if not size:
-            raise BackupError(f"{fname}: nothing came out of it" + (f": {_last(s_said)}" if s_said.strip() else ""))
+            raise BackupError(f"{fname}: nothing came out of it" + (f": {last_line(s_said)}" if s_said.strip() else ""))
         await self._keep_part(d, fname)
         self._notes += [ln.strip() for ln in s_said.splitlines() if ln.strip().startswith(MISSING)]
         return fname, size
@@ -358,7 +355,7 @@ class Backups:
         rc, _, err = await self._store_run(f"{whole} && mv {part} {Q(f'{d}/{fname}')}", 600)
         if rc != 0:
             raise BackupError(f"{fname}: what arrived holds nothing, or is not whole"
-                              + (f": {_last(err)}" if (err or "").strip() else ""))
+                              + (f": {last_line(err)}" if (err or "").strip() else ""))
 
     # --- one machine ------------------------------------------------------------------
     async def backup(self, m: dict, kind: str) -> dict:
@@ -408,12 +405,12 @@ class Backups:
         A, ip = self.a.access, m["ip"]
         rc, out, err = await A.ssh(ip, "/system resource print", user_suffix="+ct", timeout_s=20)
         if rc != 0 or "version" not in out:
-            raise BackupError(f"cannot log in: {_last(err) or 'no answer'}")
+            raise BackupError(f"cannot log in: {last_line(err) or 'no answer'}")
         rc, exp, err = await A.ssh(
             ip, "/export show-sensitive" if ros7(routeros_field(out, "version")) else "/export",
             user_suffix="+ct", timeout_s=120, raw=True)
         if rc != 0 or "/" not in exp:
-            raise BackupError(f"the configuration export failed: {_last(err) or 'empty'}")
+            raise BackupError(f"the configuration export failed: {last_line(err) or 'empty'}")
         if ros_export_failed(exp):           # the binary backup, below, still has it
             self._notes.append(f"export.rsc is not whole: {ros_export_failed(exp)}")
         files = [await self._put_bytes(d, "export.rsc", exp.encode())]
@@ -440,7 +437,7 @@ class Backups:
             os.remove(tmp)
             await A.ssh(ip, f'/file remove [find name="{path}"]', user_suffix="+ct", timeout_s=20)
         if not data:
-            raise BackupError(f"could not copy the binary backup off the device: {_last(err)}")
+            raise BackupError(f"could not copy the binary backup off the device: {last_line(err)}")
         files.append(await self._put_bytes(d, "system.backup", data))
         return files
 
@@ -450,9 +447,9 @@ class Backups:
             ip, f"touch /tmp/lanowl-mark && ha backups new --name lanowl-{stamp} --raw-json",
             timeout_s=1200)
         try:
-            bslug = json.loads(out)["data"]["slug"]
+            bslug = parse_json(out)["data"]["slug"]
         except (ValueError, KeyError, TypeError):
-            raise BackupError(f"Home Assistant did not make the backup: {_last(out or err)}")
+            raise BackupError(f"Home Assistant did not make the backup: {last_line(out or err)}")
         try:
             rc, out, err = await A.ssh(
                 ip, "find /backup -maxdepth 1 -name '*.tar' -newer /tmp/lanowl-mark", timeout_s=20)
@@ -505,7 +502,7 @@ class Backups:
                                                    timeout_s=1800)
         rcm = re.search(r"RC=(\d+)", out or "")
         if rc is None or not rcm or rcm.group(1) not in ("0", "1"):      # 1 = files changed
-            raise BackupError(f"tar on the store failed: {_last(err) or (rcm and 'rc ' + rcm.group(1))}")
+            raise BackupError(f"tar on the store failed: {last_line(err) or (rcm and 'rc ' + rcm.group(1))}")
         size = (out or "").strip().splitlines()[-1].strip()
         if not size.isdigit() or not int(size):
             raise BackupError(f"tar on the store failed: {fname} is empty")
@@ -530,7 +527,7 @@ class Backups:
                                        "vim-cmd hostsvc/firmware/backup_config", timeout_s=180)
         found = re.search(r"/downloads/([^/\s]+)/(configBundle-\S+?\.tgz)", out or "")
         if not found:
-            raise BackupError(f"the host did not make its configuration bundle: {_last(out or err)}")
+            raise BackupError(f"the host did not make its configuration bundle: {last_line(out or err)}")
         cmd = A.command(ip, "cat " + Q(f"/scratch/downloads/{found.group(1)}/{found.group(2)}"))
         files = [await self._put_stream(d, "configBundle.tgz", cmd[0], cmd[1], timeout_s=300)]
         rc, out, _ = await A.ssh(ip, "vim-cmd vmsvc/getallvms; for f in /vmfs/volumes/*/*/*.vmx; "
@@ -706,7 +703,7 @@ class Backups:
                 continue
             rc, out, err = await self._vim(vm, f"vim-cmd vmsvc/snapshot.remove $id {hit['id']}", 900)
             if rc != 0:
-                return False, f"could not remove the older snapshot {old}: {_last(err or out)}"
+                return False, f"could not remove the older snapshot {old}: {last_line(err or out)}"
             log.info("backups: snapshot %s of %s removed (replaced, as approved)", old, vm)
         name = time.strftime(SNAP + STAMP)
         rc, out, err = await self._vim(
@@ -715,7 +712,7 @@ class Backups:
         if "NOVM" in (out or ""):
             return False, f"no VM called {vm} on the ESXi"
         if name not in (out or ""):
-            return False, _last(err or out) or "not created"
+            return False, last_line(err or out) or "not created"
         log.info("backups: snapshot %s of %s taken", name, vm)
         return True, name
 
@@ -740,7 +737,7 @@ class Backups:
                         log.info("backups: snapshot %s of %s removed (older than %d days)", sname,
                                  vm, self.snapshot_s / 86400)
                     else:
-                        log.warning("backups: snapshot %s of %s not removed: %s", sname, vm, _last(err or o))
+                        log.warning("backups: snapshot %s of %s not removed: %s", sname, vm, last_line(err or o))
 
     # --- the monthly run, and the daily look ---------------------------------------------
     def _past(self, key: str, now: float) -> bool:

@@ -15,7 +15,7 @@ import re
 import time
 from typing import Optional
 
-from .model import model_cfg, model_name, num, temperature_setting, think_setting, think_words
+from .model import model_cfg, model_name, num, parse_json, temperature_setting, think_setting, think_words
 from .prompts import DEFAULT_PERSONA, call_block, network_block, persona_block
 from .tools import TOOL_SPECS, ToolExecutor
 
@@ -40,13 +40,13 @@ def _loads(text: str):
     """(object, "") or (None, why): `strict=False` accepts a line break written as-is inside
     a string — models do that in multi-line values (a fix's commands, one per line)."""
     try:
-        return json.loads(text, strict=False), ""
+        return parse_json(text, strict=False), ""
     except ValueError as e:
         why = str(e)
     for mend in (lambda s: _BAD_ESCAPE.sub(r"\\\\", s), lambda s: _TRAILING_COMMA.sub(r"\1", s)):
         text = mend(text)
         try:
-            return json.loads(text, strict=False), ""
+            return parse_json(text, strict=False), ""
         except ValueError:
             pass
     return None, why
@@ -175,7 +175,7 @@ async def _refused(resp):
         return
     raw = (await resp.content.read(4000)).decode("utf-8", "replace")
     try:
-        raw = str(json.loads(raw)["error"])
+        raw = str(parse_json(raw)["error"])
     except (ValueError, KeyError, TypeError):
         pass
     raise OllamaRefused(f"Ollama refused: {' '.join(raw.split())[:200] or 'no reason given'} (HTTP {resp.status})")
@@ -448,7 +448,7 @@ class LlmAgent:
                 raw = raw.strip()
                 if not raw:
                     continue
-                last = json.loads(raw)
+                last = parse_json(raw)
                 if last.get("error"):
                     raise OllamaRefused(f"Ollama refused: {last['error']}")
                 m = last.get("message") or {}
@@ -470,7 +470,7 @@ class LlmAgent:
     def _parse_args(raw) -> dict:
         if isinstance(raw, str):
             try:
-                raw = json.loads(raw)
+                raw = parse_json(raw)
             except ValueError:
                 return {}
         return raw if isinstance(raw, dict) else {}

@@ -47,7 +47,7 @@ from typing import Optional
 from .conversations import apply_event
 from .login import MAX_LEN, MIN_LEN, WAIT_S as PW_WAIT_S, hash_password
 from .memory import strip_footer
-from .model import NO_MODEL, num
+from .model import NO_MODEL, num, parse_json
 from .pause import find_devices
 from .prompts import (CALL_ANSWER, QA_SYSTEM, QA_SYSTEM_CHAT, QA_SYSTEM_TELEGRAM, build_qa_context,
                       investigation_brief, owl_question, with_actions, with_device_commands,
@@ -209,7 +209,7 @@ class LiveReply:
         head = [self.head] if self.head else []
         cut = 0
         while True:
-            more = [f"{OWL_MARK} …{cut} earlier check{'s' if cut != 1 else ''}"] if cut else []
+            more = [f"{OWL_MARK} …{plural(cut, 'earlier check')}"] if cut else []
             out = "\n".join(head + [top] + more + lines[cut:] + tail)
             if len(out) <= LIVE_MAX or cut >= len(lines):
                 return out
@@ -297,7 +297,7 @@ class LiveReply:
             return ""
         n = len(steps)
         took = _took(time.time() - (t.get("started") or t["ts"]))
-        return (f"\n\n<blockquote expandable>{n} check{'s' if n != 1 else ''} · {took}\n"
+        return (f"\n\n<blockquote expandable>{plural(n, 'check')} · {took}\n"
                 + "\n".join(f"{OWL_MARK} {_html(s['text'])}" for s in steps) + "</blockquote>")
 
     async def close(self):
@@ -703,8 +703,7 @@ class Chat:
         q = (payload or "").strip()
         if q.startswith("{"):
             try:
-                import json
-                q = str(json.loads(q).get("q") or "").strip()
+                                q = str(parse_json(q).get("q") or "").strip()
             except ValueError:
                 pass
         if not q:
@@ -748,24 +747,8 @@ class Chat:
         async with a.model_turn():
             if on_event is not None:
                 on_event("start")
-            now = time.time()
             acts = a.actions.enabled and source is not None
-            ctx = build_qa_context(
-                question, a._last_report, wan_note=a.wanwatch._wan_context(now),
-                findings=a.executor._findings(24), logbook=a.state.logbook(now - 86400, limit=40),
-                now=now, host_logs=a.hostlog.snapshot_state() if a.hostlog.enabled else None,
-                proposals=a.actions.context(now) if acts else None,
-                security=a.records.security_line() if getattr(a, "records", None) else "",
-                site_of=((lambda ip: (a.sites.get(a.sites.of(ip)) or {}).get("name", "?"))
-                         if getattr(a, "sites", None) else None),
-                audit=(getattr(a, "_last_llm_report", None) or {}).get("llm"),
-                audit_at=getattr(a, "_last_llm_at", 0.0) or 0.0,
-                # a reply to one of lanowl's messages answers ITS question, not the latest's
-                replying_to=owl_question(
-                    [{"role": "assistant", "content": (source or {})["replied_owl"]}]
-                    if (source or {}).get("replied_owl") else history, question)
-                if session is None else "",
-                replied=(source or {}).get("replied", ""))
+            ctx = self._context(question, history, source or {}, acts, session is not None)
             via = (source or {}).get("via")
             # The owner's own question: its checks run at once (asking was the approval), and
             # it may write the memory. Not an investigation session's turn (it follows up an
@@ -813,6 +796,25 @@ class Chat:
             if owned and text:
                 text = strip_footer(text) or None
             return "\n\n".join(x for x in (text, foot) if x) or None
+
+    def _context(self, question: str, history: Optional[list], source: dict, acts: bool, session: bool) -> str:
+        """What the model is told with the question: the network as it is now, and its last day."""
+        a, now = self.a, time.time()
+        return build_qa_context(
+            question, a._last_report, wan_note=a.wanwatch._wan_context(now),
+            findings=a.executor._findings(24), logbook=a.state.logbook(now - 86400, limit=40),
+            now=now, host_logs=a.hostlog.snapshot_state() if a.hostlog.enabled else None,
+            proposals=a.actions.context(now) if acts else None,
+            security=a.records.security_line() if getattr(a, "records", None) else "",
+            site_of=((lambda ip: (a.sites.get(a.sites.of(ip)) or {}).get("name", "?"))
+                     if getattr(a, "sites", None) else None),
+            audit=(getattr(a, "_last_llm_report", None) or {}).get("llm"),
+            audit_at=getattr(a, "_last_llm_at", 0.0) or 0.0,
+            # a reply to one of lanowl's messages answers ITS question, not the latest's
+            replying_to="" if session else owl_question(
+                [{"role": "assistant", "content": source["replied_owl"]}]
+                if source.get("replied_owl") else history, question),
+            replied=source.get("replied", ""))
 
     def _system(self, system: str, acts: str, owned: bool, shell: bool, cmds: bool) -> str:
         """The question's system prompt, with what this turn may use: the actions (`acts`, the kind

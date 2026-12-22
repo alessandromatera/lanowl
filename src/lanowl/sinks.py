@@ -23,7 +23,7 @@ import re
 import time
 from typing import Optional
 
-from .model import num
+from .model import num, parse_json
 
 log = logging.getLogger("lanowl.sinks")
 
@@ -503,7 +503,7 @@ async def telegram_call(cfg: dict, method: str, payload: dict,
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s)) as s:
             async with s.post(url, json=payload) as r:
                 body = await r.text()
-        return json.loads(body)
+        return parse_json(body)
     except _TRANSPORT_ERRORS + (aiohttp.ClientError, ValueError) as e:
         log.debug("telegram %s: %s", method, type(e).__name__)      # never str(e): it may quote the token
         return None

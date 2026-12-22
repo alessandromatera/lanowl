@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+from .model import num
 from .pause import overlaps
 
 
@@ -50,7 +51,7 @@ class StatusTracker:
         failover costs it a couple of minutes while the tunnel re-keys on the new link, and
         that is not an outage anyone needs to hear about."""
         now = time.time() if now is None else now
-        fails = self.debounce_fails if debounce_fails is None else max(1, int(debounce_fails))
+        fails = max(1, num(debounce_fails, self.debounce_fails, int))
         st = self._s.setdefault(ip, _S())
         if reachable:
             st.ok += 1

@@ -48,6 +48,7 @@ from .discovery import held
 from .login import COOKIE, SESSION_S, verify
 from .model import Device, model_name, num, router_host, scan_state, wan_links
 from .report import label, match_diagnosis
+from .reviews import times
 from .settingsweb import SettingsRoutes
 from .sinks import _as_list
 
@@ -86,10 +87,30 @@ POSTS = {"/api/login": "api_login", "/api/logout": "api_logout", "/api/check": "
          "/api/scorecard": "api_scorecard"}
 
 
-def state_payload(a, now: float = 0.0) -> dict:
-    """Everything the page draws, from what lanowl already holds in memory."""
-    now = now or time.time()
-    rep = dict(a._last_report or {})
+_broken: dict = {}               # a feature's view that raised -> when it was last logged
+
+
+def _view(name: str, fn, none):
+    """A feature's part of the page; `none` when it breaks (an odd record of its own): the rest of
+    the page is still there. Written to the log once an hour."""
+    try:
+        return fn()
+    except Exception:
+        if time.time() - _broken.get(name, 0.0) > 3600:
+            _broken[name] = time.time()
+            log.exception("dashboard: %s could not be shown", name)
+        return none
+
+
+def _about(a) -> dict:
+    cad = a.cfg.get("cadence") or {}
+    return {"model": model_name(a.cfg), "llm_mode": cad.get("llm_mode", "interval"),
+            "llm_every_s": cad.get("llm_interval_s", 3600), "llm_times": times(cad.get("llm_times")),
+            "llm_incident": bool(cad.get("llm_on_incident", True))}
+
+
+def _llm_state(a, now: float) -> tuple:
+    """(the owl's last assessment as the page shows it, its issues when they are still fresh)"""
     llm_rep = a._last_llm_report or {}
     llm = llm_rep.get("llm") if llm_rep else None
     llm_at = getattr(a, "_last_llm_at", 0.0) or 0.0
@@ -98,7 +119,24 @@ def state_payload(a, now: float = 0.0) -> dict:
     unchanged = getattr(a, "_audit_skipped_at", 0.0) or 0.0
     unchanged = unchanged if unchanged > llm_at else 0.0
     fresh = bool(llm) and (now - max(llm_at, unchanged)) <= LLM_FRESH_S
-    issues, extra = _diagnosed(rep.get("issues") or [], list((llm or {}).get("issues") or []) if fresh else [])
+    audit = a._audit_task
+    auditing = audit is not None and not audit.done()
+    # asked but not started yet: the loop sweeps first. Older than 5 min = the loop is stuck,
+    # and a spinner forever would hide that
+    asked = bool(a._check_asked) and now - a._check_asked < 300
+    return {"health": llm_rep.get("overall_health") if llm else None,
+            "summary": (llm or {}).get("summary"), "at": llm_at or None,
+            "unchanged_at": unchanged or None, "fresh": fresh,
+            "running": auditing or asked, "queued": asked and not auditing,
+            "busy": bool(a._llm_busy)}, list((llm or {}).get("issues") or []) if fresh else []
+
+
+def state_payload(a, now: float = 0.0) -> dict:
+    """Everything the page draws, from what lanowl already holds in memory."""
+    now = now or time.time()
+    rep = dict(a._last_report or {})
+    llm, llm_issues = _llm_state(a, now)
+    issues, llm["also"] = _diagnosed(rep.get("issues") or [], llm_issues)
     st = _stories(a, now)            # before the WAN's moments: those say which are lanowl's own gaps
 
     # The WAN's own history (events start ts, value seconds). The page is told when the
@@ -106,20 +144,11 @@ def state_payload(a, now: float = 0.0) -> dict:
     # One per moment (wanexplain.merge); the last few with the code's reading of where it
     # broke, for the Internet card's list.
     wan_events, events_since = wan_moments(a, now)
-
-    audit = a._audit_task
-    auditing = audit is not None and not audit.done()
-    # asked but not started yet: the loop sweeps first. Older than 5 min = the loop is stuck,
-    # and a spinner forever would hide that
-    asked = bool(a._check_asked) and now - a._check_asked < 300
+    worse_at, worse = getattr(a, "_trends_shown", None) or (0, [])
     return {
         "now": now,
         "sweep": {"ts": rep.get("ts"), "sweeps": a._sweeps, "started": a._started},
-        "about": {"model": model_name(a.cfg),
-                  "llm_mode": (a.cfg.get("cadence") or {}).get("llm_mode", "interval"),
-                  "llm_every_s": (a.cfg.get("cadence") or {}).get("llm_interval_s", 3600),
-                  "llm_times": (a.cfg.get("cadence") or {}).get("llm_times") or [],
-                  "llm_incident": bool((a.cfg.get("cadence") or {}).get("llm_on_incident", True))},
+        "about": _about(a),
         "health": rep.get("overall_health"), "counts": rep.get("counts") or {},
         "summary": rep.get("summary"),
         "wan": {"state": rep.get("wan_state"), "ok": rep.get("wan_ok"),
@@ -128,11 +157,7 @@ def state_payload(a, now: float = 0.0) -> dict:
                 "events_since": events_since,
                 "links": wan_links(a.cfg)},
         "issues": issues,
-        "llm": {"health": llm_rep.get("overall_health") if llm else None,
-                "summary": (llm or {}).get("summary"), "at": llm_at or None,
-                "unchanged_at": unchanged or None, "fresh": fresh, "also": extra,
-                "running": auditing or asked, "queued": asked and not auditing,
-                "busy": bool(a._llm_busy)},
+        "llm": llm,
         # each device with its site (sites.py), and the sites themselves; a router that could
         # be a site of its own says so (its page offers "Make it a site")
         "devices": [{**x, "site": a.sites.of(x.get("ip")), **_listed(a, x.get("ip")), **_inv_ip(a, x.get("ip")),
@@ -153,30 +178,22 @@ def state_payload(a, now: float = 0.0) -> dict:
                       if k in ("unknown", "unknown_count", "ignored", "new", "recent_new", "moved", "ts")},
         "logbook": (a._logbook_cache or {}).get("entries", [])[:200],
         "sent": list(reversed(a._sent_log[-60:])),
-        "actions": a.actions.view(now),
-        "memory": a.memory.view(),
-        "shell": a.shell.view(),
-        "shell_audit": a.shell_audit.view(),
-        # a device whose ssh host key changed, waiting for the owner's Accept (hostkeys.py)
-        "hostkeys": a.hostkeys.view() if getattr(a, "hostkeys", None) is not None else [],
         "weekly_last": a._weekly_last or None,
-        "updates": a.updates.view(),
-        "exposure": a.exposure.view(),
-        "backups": a.backups.view(),
-        # what the logs showed about access, until the owner marks it handled (seclog.py)
-        "seclog": a.seclog.view(now),
-        # the model's own looks (reviews.py), the fixes it wrote, its track record
-        "drift": a.drift.view(),
-        "configwatch": a.configwatch.view(),
+        # what the model may do and did, the updates, the reviews, the backups...
+        **{name: _view(name, getattr(a, name).view, {}) for name in (
+            "memory", "shell", "shell_audit", "updates", "exposure", "backups", "drift", "configwatch",
+            "fixes", "scorecard")},
+        "actions": _view("actions", lambda: a.actions.view(now), {}),
+        # ...what the logs showed about access, until the owner marks it handled (seclog.py), and a
+        # device whose ssh host key changed, waiting for the owner's Accept (hostkeys.py)
+        "seclog": _view("seclog", lambda: a.seclog.view(now), {}),
+        "hostkeys": _view("hostkeys", a.hostkeys.view, []) if getattr(a, "hostkeys", None) is not None else [],
         # saved in Settings and not running yet: the dot on the gear
         "settings": {"pending": bool(a.settings.pending()) if getattr(a, "settings", None) else False},
-        "fixes": a.fixes.view(),
-        "scorecard": a.scorecard.view(),
         "login": a.login.view() if getattr(a, "login", None) is not None else {"on": False},
         "stories": st if isinstance(st, dict) else {},
         # Now's owl card: what is quietly getting worse (the digest's list), and its last changes of mind
-        "trends": {"ts": (getattr(a, "_trends_shown", None) or (0, []))[0],
-                   "items": (getattr(a, "_trends_shown", None) or (0, []))[1],
+        "trends": {"ts": worse_at, "items": worse,
                    # gear dark on schedule: its "getting worse" is the schedule, the owl's too
                    "asleep": [d.ip for d in a.inv.devices if d.attrs.get("expect_offline")]},
         "owl_history": owl_history(a, now),

@@ -42,6 +42,7 @@ import urllib.parse
 from typing import Optional
 
 from . import containers as ct, netfacts as nf
+from .model import parse_json
 
 log = logging.getLogger("lanowl.apppkgs")
 
@@ -844,7 +845,7 @@ class AppLookups(ct.Lookups):
             if st != 200:
                 return None
             try:
-                j = json.loads(data)
+                j = parse_json(data)
             except ValueError:
                 return None
             rs = j.get("results") if isinstance(j, dict) else None
@@ -885,7 +886,7 @@ class AppLookups(ct.Lookups):
         if st != 200:
             return None
         try:
-            return json.loads(data)
+            return parse_json(data)
         except ValueError:
             return None
 

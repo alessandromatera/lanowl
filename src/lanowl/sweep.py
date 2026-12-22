@@ -245,7 +245,7 @@ async def _sweep_device(dev: Device, cfg: dict, sem: asyncio.Semaphore,
         ip=dev.ip, name=dev.name, group=dev.group, criticality=dev.criticality,
         up=reachable or any_ok, reachable=reachable, latency_ms=latency,
         checks=list(results), attrs=dev.attrs,
-        expected_down=dev.attrs.get("expect_offline") in asleep_modes,
+        expected_down=str(dev.attrs.get("expect_offline")) in asleep_modes,
     )
 
 
@@ -286,7 +286,7 @@ def pv_night_at(cfg: dict, ts: float) -> bool:
 
 
 def wake_ts(cfg: dict, mode: str, ts: float) -> Optional[float]:
-    """Epoch on ts's local date when `mode` gear stops being expected offline: sunrise+margin
+    """Epoch, on the solar day `ts` is in, when `mode` gear stops being expected offline: sunrise+margin
     for PV gear, sunset+margin for dusk-to-dawn gear. None when site is unset (or polar)."""
     site, lat, lon = _site(cfg)
     if lat is None or lon is None or mode not in OFFLINE_MODES:
@@ -348,7 +348,7 @@ def apply_offline_grace(cfg: dict, snap: "Snapshot", tracker) -> None:
 
 async def run_sweep(cfg: dict, inv: Inventory, lease_index: Optional[dict] = None,
                     iface_index: Optional[dict] = None) -> Snapshot:
-    sem = asyncio.Semaphore(cfg.get("probes", {}).get("concurrency", 32))
+    sem = asyncio.Semaphore(max(1, int(cfg.get("probes", {}).get("concurrency", 32))))     # 0 would wait for ever
     asleep = asleep_modes_at(cfg, time.time())
     dev_tasks = [_sweep_device(d, cfg, sem, lease_index, asleep, iface_index)
                  for d in inv.devices]

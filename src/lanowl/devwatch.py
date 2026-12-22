@@ -56,7 +56,7 @@ from typing import Callable, Optional
 from .gone import drop_rows, say
 from .hostlog import HEAD, PROG, last_addr
 from .mask import mask_log
-from .model import router_host
+from .model import num, router_host
 from .prompts import CALL_SUMMARY
 from .records import kept_lines
 from .report import _html, blabel, human_duration, label, plural
@@ -847,8 +847,8 @@ class DevWatch:
         self.timeout_s = float(t.get("timeout_s", 120))
         self.max_lines = int(t.get("max_lines", 60))
         rc = c.get("routine") if isinstance(c.get("routine"), dict) else {}
-        self.routine_after = max(0, _num(rc.get("after"), ROUTINE_AFTER, int))     # 0: learns nothing
-        self.routine_forget_s = _num(rc.get("forget_days"), ROUTINE_FORGET_D, float) * 86400
+        self.routine_after = max(0, num(rc.get("after"), ROUTINE_AFTER, int))     # 0: learns nothing
+        self.routine_forget_s = num(rc.get("forget_days"), ROUTINE_FORGET_D, float) * 86400
         self.notify = [str(x) for x in (t.get("notify_severities") or ["critical", "warning"])]
         try:
             self.rec = self.a.state.load_record("devwatch") or {}
@@ -1838,13 +1838,6 @@ class DevWatch:
 
 
 _TAGGED = re.compile(r"^\[[a-z,-]+\] ")        # a line the code tagged, as the owl is given it
-
-
-def _num(v, default, cast):
-    try:
-        return cast(default if v is None else v)
-    except (TypeError, ValueError):
-        return cast(default)
 
 
 def _nth(n: int) -> str:

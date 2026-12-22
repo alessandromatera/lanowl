@@ -349,7 +349,7 @@ def derive(cfg: dict, inv, access, profiles: dict) -> list:
     for d in inv.devices:
         kind = str(d.attrs.get("kind") or "").strip().lower()
         manage = d.attrs.get("manage") or []
-        manage = [str(m).strip().lower() for m in ([manage] if isinstance(manage, str) else manage)]
+        manage = [str(m).strip().lower() for m in (manage if isinstance(manage, (list, tuple)) else [manage])]
         if not kind and not manage:
             continue
         lg = access.login(d.ip) if access is not None else None
@@ -415,13 +415,31 @@ def apply(cfg: dict, inv, access, plans: list, profiles: dict) -> list:
         for f, how in pl.features.items():
             by[f].append((pl, how, devs[pl.ip]))
 
-    def row(pl, how, **kw):
-        return {"ip": pl.ip, "name": pl.name, "via": how, **kw}
+    _node(cfg, "updates")["hosts"] = [_row(pl, h) for pl, h, _ in by["updates"]]
+    _node(cfg, "exposure")["hosts"] = [_row(pl, h) for pl, h, _ in by["security"]]
+    _node(cfg, "configwatch")["machines"] = [_row(pl, h) for pl, h, _ in by["config"]]
+    _node(cfg, "hostlog")["hosts"] = _key_hosts(inv, access, plans)
+    _node(cfg, "backups")["machines"] = _backup_rows(cfg, by["backup"])
+    reboot, shelly = _reboot_rows(by["reboot"], profiles)
+    _node(cfg, "actions.catalog.reboot")["devices"] = reboot
+    _node(cfg, "actions.catalog.shelly_reboot")["devices"] = shelly
+    apt, ros = _upgrade_rows(by["upgrade"])
+    _node(cfg, "actions.catalog.apt_upgrade")["hosts"] = apt
+    _node(cfg, "actions.catalog.routeros_upgrade")["hosts"] = ros
+    rs = _node(cfg, "actions.catalog.restart_service")
+    rs.pop("host", None)
+    rs.pop("units", None)
+    rs["hosts"] = {pl.ip: {"via": how, "units": [str(u) for u in _opts(d, "restart")["units"]]}
+                   for pl, how, d in by["restart"]}
+    (cfg.get("actions") or {}).get("catalog", {}).pop("vps_restart", None)
+    return warns
 
-    _node(cfg, "updates")["hosts"] = [row(pl, h) for pl, h, _ in by["updates"]]
-    _node(cfg, "exposure")["hosts"] = [row(pl, h) for pl, h, _ in by["security"]]
-    _node(cfg, "configwatch")["machines"] = [row(pl, h) for pl, h, _ in by["config"]]
 
+def _row(pl, how, **kw) -> dict:
+    return {"ip": pl.ip, "name": pl.name, "via": how, **kw}
+
+
+def _key_hosts(inv, access, plans: list) -> list:
     # every device whose login is lanowl's key gets the key's shared connection; its log is
     # read only with `logs`
     hosts = []
@@ -437,15 +455,17 @@ def apply(cfg: dict, inv, access, plans: list, profiles: dict) -> list:
                       **{k: o[k] for k in ("public", "about", "trusted", "burst",
                                            "max_established", "tunnel_from", "tunnel_names")
                          if k in o}})
-    _node(cfg, "hostlog")["hosts"] = hosts
+    return hosts
 
+
+def _backup_rows(cfg: dict, rows: list) -> list:
     machines, shellies = [], []
-    for pl, how, d in by["backup"]:
+    for pl, how, d in rows:
         if how == "shellies":
             shellies.append(pl.ip)
             continue
         o = _opts(d, "backup")
-        machines.append(row(pl, how, **{k: o[k] for k in ("paths", "snapshot", "sudo", "name")
+        machines.append(_row(pl, how, **{k: o[k] for k in ("paths", "snapshot", "sudo", "name")
                                         if k in o}))
     if shellies:
         machines.append({"ip": "shellies", "name": "Shellies", "via": "shellies",
@@ -454,10 +474,13 @@ def apply(cfg: dict, inv, access, plans: list, profiles: dict) -> list:
     if me:
         machines.append({"ip": "lanowl", "name": "lanowl", "via": "lanowl",
                          "daily": int(me.get("daily", 7)) if isinstance(me, dict) else 7})
-    _node(cfg, "backups")["machines"] = machines
+    return machines
 
+
+def _reboot_rows(rows: list, profiles: dict) -> tuple:
+    """({address: how it is restarted}, [the Shellys, by their own way])"""
     reboot, shelly = {}, []
-    for pl, how, d in by["reboot"]:
+    for pl, how, d in rows:
         if how == "shelly":
             shelly.append(pl.ip)
             continue
@@ -468,11 +491,13 @@ def apply(cfg: dict, inv, access, plans: list, profiles: dict) -> list:
         if how == "profile":
             v["back_s"] = profiles[pl.kind].ops["reboot"]["back_s"]
         reboot[pl.ip] = v
-    _node(cfg, "actions.catalog.reboot")["devices"] = reboot
-    _node(cfg, "actions.catalog.shelly_reboot")["devices"] = shelly
+    return reboot, shelly
 
+
+def _upgrade_rows(rows: list) -> tuple:
+    """(the Linux machines by apt, the MikroTiks): {address: options} each"""
     apt, ros = {}, {}
-    for pl, how, d in by["upgrade"]:
+    for pl, how, d in rows:
         # what it puts at risk; for a router, also how long its alerts and those of what goes
         # dark with it ("wan", the tunnels) are held while it installs
         o = {k: v for k, v in _opts(d, "upgrade").items() if k in ("risk", "hold_min", "also_hold")}
@@ -480,16 +505,7 @@ def apply(cfg: dict, inv, access, plans: list, profiles: dict) -> list:
             ros[pl.ip] = o
         else:
             apt[pl.ip] = {"via": how, **({"risk": o["risk"]} if "risk" in o else {})}
-    _node(cfg, "actions.catalog.apt_upgrade")["hosts"] = apt
-    _node(cfg, "actions.catalog.routeros_upgrade")["hosts"] = ros
-
-    rs = _node(cfg, "actions.catalog.restart_service")
-    rs.pop("host", None)
-    rs.pop("units", None)
-    rs["hosts"] = {pl.ip: {"via": how, "units": [str(u) for u in _opts(d, "restart")["units"]]}
-                   for pl, how, d in by["restart"]}
-    (cfg.get("actions") or {}).get("catalog", {}).pop("vps_restart", None)
-    return warns
+    return apt, ros
 
 
 # --- running a profile's operation -----------------------------------------------------------

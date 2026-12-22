@@ -8,8 +8,8 @@ Cadence: a deterministic sweep every `sweep_interval_s` (owns detection + immedi
 critical alerts); the LLM audit runs on a schedule (interval or fixed times) AND on a
 new incident (with cooldown). The LLM never gates alerts.
 
-Three clocks, none of which can stall another:
-    sweep loop     `cadence.sweep_interval_s`   devices, services, the report, digests
+Clocks of their own, none of which can stall another:
+    sweep loop     `cadence.sweep_interval_s`   devices, services, the report; starts what is due
     WAN watcher    `wan.watch.interval_s`       wanwatch.py, its own task
     host logs      `hostlog.interval_s`         hostlog.py, its own task
     device rounds  `devwatch.every_h`           devwatch.py, its own task (ports + logs)
@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import sys
 import time
 from typing import Optional
@@ -49,8 +50,8 @@ from .devwatch import DevWatch
 from .selfupdate import SelfUpdate
 from .memory import Memory
 from .names import Names, clean as clean_name, mac_key
-from .model import (NO_MODEL, load_config, load_inventory, model_name, model_report, model_set,
-                    router_host)
+from .model import (NO_MODEL, device_problems, load_config, load_inventory, model_name, model_report, model_set,
+                    num, router_host)
 from .oui import vendor
 from .pause import Pauses, event_detail, intervals, overlaps
 from .prompts import (CALL_AUDIT, CALL_WEEKLY, WEEKLY_SYSTEM, build_user_context, call_block,
@@ -60,6 +61,7 @@ from .report import (_SEV_RANK, check_summary, _html, blabel, build_report, dige
                      wan_words)
 from .exposure import Exposure
 from .records import Records
+from .reviews import times, today_at
 from .seclog import SecLog
 from .shell import Shell
 from .sites import HOUSE, ROS_LIVE, Sites, heard_map, ros_secs
@@ -100,6 +102,8 @@ WATCHER_OWNED_KINDS = ("wan", "wan-path")
 # to notice the WAN is back, which turned every WAN blip into a multi-minute 'outage'.
 NO_LLM_KINDS = ("wan", "wan-path")
 
+WATCH_AGAIN_S = 60          # a watcher that broke is started again after this long
+
 
 class Lanowl:
     def __init__(self, cfg, inv, mqtt, state, tracker, executor, agent, no_llm=False,
@@ -117,25 +121,7 @@ class Lanowl:
         self.tracker = tracker
         self.executor = executor
         self.agent = agent
-        # `--no-llm`: no model for this run, whatever the switch below says
-        self._no_llm_cli = no_llm
-        # no `model:` in config.yaml (a new install): no model to ask, nothing to probe —
-        # the owl is off until Settings → The model says where Ollama runs
-        self._no_model = not model_set(cfg)
-        if self._no_model and not no_llm:
-            log.info("%s", NO_MODEL)
-        # The owner's switch for the local model (set_model): {"since", "by"} while
-        # it is off, None while on. Read in every mode; written, like a pause, only once
-        # resume_alerts() has turned persistence on.
-        rec = self.state.load_record("model") or {}
-        self._model_off = ({"since": float(rec.get("since") or 0), "by": str(rec.get("by") or "")}
-                           if rec.get("off") else None)
-        if self._model_off:
-            log.info("the local model is switched off (since %s, by %s)",
-                     time.strftime("%d/%m %H:%M", time.localtime(self._model_off["since"])),
-                     self._model_off["by"] or "?")
-        if agent is not None:
-            agent.off = self.no_llm
+        self._read_model_switch(no_llm)
         # A rehearsal (`--once --no-telegram`, the container's smoke run) must be able to
         # do everything a real sweep does EXCEPT reach the phone. With lanowl now
         # sending to Telegram itself, --no-mqtt alone no longer guarantees that.
@@ -165,6 +151,7 @@ class Lanowl:
         # user has been told. resume_alerts() takes it back from SQLite and turns this on;
         # a `--once` rehearsal never does, so it can never overwrite the live record.
         self._persist_alerts = False
+        self._alerts_saved: Optional[dict] = None      # that record, as last written
         # Devices the owner switched off on purpose (pause.py). Read in every mode, so
         # a rehearsal shows them paused too; written, like the alert record, only once
         # resume_alerts() has turned persistence on.
@@ -183,7 +170,6 @@ class Lanowl:
         # expected, like a device asleep on schedule — never an alert. Memory only: a restart
         # mid-reboot just reports what it finds.
         self._holds: dict = {}
-        self._ran_times: set[str] = set()
         self._last_report = None
         # Raw (un-debounced) WAN reachability of the current sweep. Whether an alert can leave
         # the network depends on the WAN as probed *right now*, not on the debounced status —
@@ -212,8 +198,9 @@ class Lanowl:
         # route flip, and two in flight at once could deliver a recovery before the
         # alert it recovers from.
         self._tg_lock = asyncio.Lock()
-        # Fast WAN detection on its own clock and its own task. The sweep is too slow to see
-        # a 57s failover and stalls for minutes behind the LLM audit; see wanwatch.py.
+        # the tasks a message leaves by: held here (asyncio itself keeps only a weak hold on a
+        # task), and waited for when lanowl stops (finish)
+        self._sends: set = set()
         self._llm_busy = False    # an audit is holding the model right now
         # One model, one job at a time: the audit, the weekly review and the owner's
         # questions take turns through this (see model_turn). The log triages do not queue
@@ -221,6 +208,7 @@ class Lanowl:
         self._llm_lock = asyncio.Lock()
         self._audit_task = None   # the in-flight audit; the sweep never awaits it
         self._pending_digest_reason = None   # a digest asked for while an audit was running
+        self._digest_owed = False            # the audit running has not come to its digest yet
         # when a 'Check now' was asked, until the loop has started its audit: the sweep that
         # runs first takes ~6s, and without this the dashboard saw nothing happen meanwhile
         self._check_asked: Optional[float] = None
@@ -232,6 +220,10 @@ class Lanowl:
         self._weekly_last = 0.0
         self._weekly_since = 0.0      # when lanowl began watching: set by resume_alerts()
         self._incident_issues: dict = {}     # key -> issue, raised this sweep (see _diff_criticals)
+        self._triage: dict = {}              # ...and those the owl has not looked into yet (_start_due_audit)
+        self._job_errors: dict = {}          # the loop's jobs: name -> (its last error, when written)
+        self._last_prune = 0.0
+        self._drain_failed = 0.0             # when the outbox last could not be emptied
         # --- for lanowl's own dashboard (web.py) ---
         # What Telegram was told, newest last — part of the alert record, so it survives a
         # restart.
@@ -247,11 +239,38 @@ class Lanowl:
         self._audit_fp_at = 0.0
         self._audit_skipped_at = 0.0     # the last check that found nothing changed (Now says so)
         self._logbook_cache: Optional[dict] = None
-        self._started = time.time()
+        self._started = self._times_seen = time.time()     # (_times_seen: _due_for_scheduled_llm)
         self._sweeps = 0          # published in the heartbeat: proof the loop is turning
         self._logbook_sent = False   # lanowl/logbook goes out once at startup, then per change
         # `agent` also lets it triage odd router-log lines; None when --no-llm, so the
         # ping/flap detection keeps working with the model out of the picture entirely.
+        self._build_watchers(no_llm)
+        self._build_features(no_llm)
+
+    def _read_model_switch(self, no_llm: bool):
+        # `--no-llm`: no model for this run, whatever the switch below says
+        self._no_llm_cli = no_llm
+        # no `model:` in config.yaml (a new install): no model to ask, nothing to probe —
+        # the owl is off until Settings → The model says where Ollama runs
+        self._no_model = not model_set(self.cfg)
+        if self._no_model and not no_llm:
+            log.info("%s", NO_MODEL)
+        # The owner's switch for the local model (set_model): {"since", "by"} while
+        # it is off, None while on. Read in every mode; written, like a pause, only once
+        # resume_alerts() has turned persistence on.
+        rec = self.state.load_record("model") or {}
+        self._model_off = ({"since": float(rec.get("since") or 0), "by": str(rec.get("by") or "")}
+                           if rec.get("off") else None)
+        if self._model_off:
+            log.info("the local model is switched off (since %s, by %s)",
+                     time.strftime("%d/%m %H:%M", time.localtime(self._model_off["since"])),
+                     self._model_off["by"] or "?")
+        if self.agent is not None:
+            self.agent.off = self.no_llm
+
+    def _build_watchers(self, no_llm: bool):
+        """The internet's and the hosts' logs, each on a task of its own (loop)."""
+        cfg, agent = self.cfg, self.agent
         # What the logs showed about access, kept until the owner marks it handled
         # (seclog.py) — both watchers write to it, the Security tab reads it.
         self.seclog = SecLog(self.state)
@@ -288,6 +307,10 @@ class Lanowl:
         # the model's tools read what the watchers already hold
         self.executor.wanwatch = self.wanwatch
         self.executor.hostlog = self.hostlog
+
+    def _build_features(self, no_llm: bool):
+        """Everything else, in the order each needs the ones before it."""
+        cfg, inv, agent = self.cfg, self.inv, self.agent
         # the dashboard's password and the browsers logged in with it (login.py)
         self.login = Login(self)
         # config.yaml and inventory.yaml, changed from the dashboard (settings.py): a save is
@@ -452,6 +475,34 @@ class Lanowl:
 
         snap.wan_path = await self._check_wan_path(snap)
 
+        self._record(snap)
+
+        # Scheduled-offline gear dozing off / waking late is still 'asleep', not an outage.
+        # Needs the tracker (how long it has been dark), so it runs after the debounce update
+        # and before anything reads expected_down. History above keeps the raw truth.
+        apply_offline_grace(self.cfg, snap, self.tracker)
+        self._heartbeat(snap)
+
+        self.executor.snapshot = snap   # forensics needs the current picture
+        report = self._make_report(snap)
+
+        # WAN is back: deliver what was queued during the outage. Not awaited: a Telegram that
+        # does not answer takes most of a minute to give up on, and no sweep would run meanwhile.
+        # What this cycle has to say comes after it all the same (_direct_or_queue). Gate on the
+        # raw probe, not the debounced status: the send happens now, so what matters is whether
+        # the internet answers now.
+        if self.outbox.pending and self._wan_raw_ok and not self.no_telegram:
+            self._spawn_send(self._drain(self._open_incident_keys()))
+
+        incident = self._diff_criticals(report, snap)
+        self.actions.tick()        # a proposal nobody answered expires, and its buttons go
+        self.shell.tick()          # the sandboxes' isolation: at start, then daily at most
+        self.shell_audit.tick()    # (the security review proves it every morning too)
+        self.sites.tick()          # the remote sites' DHCP, every half hour
+        return snap, report, incident
+
+    def _record(self, snap):
+        """The sweep in the history: a sample for each device, and the ones that went down or up."""
         new_transitions = []
         for d in snap.devices:
             # a device may carry its own `debounce_fails` (the WireGuard sites do)
@@ -466,17 +517,13 @@ class Lanowl:
         if new_transitions or not self._logbook_sent:
             self._publish_logbook(snap.ts)
 
-        # Scheduled-offline gear dozing off / waking late is still 'asleep', not an outage.
-        # Needs the tracker (how long it has been dark), so it runs after the debounce update
-        # and before anything reads expected_down. History above keeps the raw truth.
-        apply_offline_grace(self.cfg, snap, self.tracker)
-
-        # Dead man's switch. A supervisor restarts a process that CRASHES; nothing notices
-        # one that is merely stuck — a wedged socket, a hung ping subprocess, a host asleep —
-        # and a monitor that has quietly stopped monitoring looks exactly like a network where
-        # nothing is wrong. This is the one fact that cannot be self-reported: somebody else
-        # has to observe its absence, so it is published retained for a watchdog on ANOTHER
-        # machine (`<base_topic>/heartbeat`).
+    def _heartbeat(self, snap):
+        """Dead man's switch. A supervisor restarts a process that CRASHES; nothing notices
+        one that is merely stuck — a wedged socket, a hung ping subprocess, a host asleep —
+        and a monitor that has quietly stopped monitoring looks exactly like a network where
+        nothing is wrong. This is the one fact that cannot be self-reported: somebody else
+        has to observe its absence, so it is published retained for a watchdog on ANOTHER
+        machine (`<base_topic>/heartbeat`)."""
         self._sweeps += 1
         self.mqtt.publish("heartbeat", {
             "ts": snap.ts, "pid": os.getpid(), "sweeps": self._sweeps,
@@ -484,24 +531,6 @@ class Lanowl:
             "interval_s": self.cad.get("sweep_interval_s", 60),
             "devices": len(snap.devices),
         }, retain=True)
-
-        self.executor.snapshot = snap   # forensics needs the current picture
-        report = self._make_report(snap)
-
-        # WAN is back: deliver criticals queued during the outage BEFORE this cycle's
-        # recovery message, so Telegram shows the events in the order they happened.
-        # Gate on the raw probe, not the debounced status: the send happens now, so what
-        # matters is whether the internet answers now.
-        if self.outbox.pending and self._wan_raw_ok and not self.no_telegram:
-            await self.outbox.flush(self.cfg, self._open_incident_keys(),
-                                    on_sent=self._remember_alert)
-
-        incident = self._diff_criticals(report, snap)
-        self.actions.tick()        # a proposal nobody answered expires, and its buttons go
-        self.shell.tick()          # the sandboxes' isolation: at start, then daily at most
-        self.shell_audit.tick()    # (the security review proves it every morning too)
-        self.sites.tick()          # the remote sites' DHCP, every half hour
-        return snap, report, incident
 
     def _hold_flapping(self, report: dict):
         """A degraded service that fails every other sweep (a smart plug's http/80: failed,
@@ -688,8 +717,8 @@ class Lanowl:
         self._told = {nk(k) for k in self._told}
         self._digest_news = {nk(k) for k in self._digest_news}
         self._alert_msgs = {nk(k): v for k, v in self._alert_msgs.items()}
-        self._incident_issues = {nk(k): ({**v, "device": new} if nk(k) != k else v)
-                                 for k, v in self._incident_issues.items()}
+        self._incident_issues, self._triage = ({nk(k): ({**v, "device": new} if nk(k) != k else v)
+                                                for k, v in d.items()} for d in (self._incident_issues, self._triage))
         self.outbox.rekey(nk)
         if n:
             log.info("carried %d open incident(s) of %s over to its new name", n, ip)
@@ -786,6 +815,7 @@ class Lanowl:
             self._digest_news.discard(k)
             self._alert_msgs.pop(k, None)
             self._incident_issues.pop(k, None)
+            self._triage.pop(k, None)
         if keys:
             log.info("closed %d open incident(s) for %s without a recovery", len(keys), what)
             self._save_alert_record()
@@ -907,8 +937,8 @@ class Lanowl:
         #   warning/high -> never pages. It only earns the *next* digest the right to be
         #                sent. A standing problem is therefore reported once, not every
         #                hour for as long as it lasts.
-        # A device paused while this sweep was in flight (the outbox flush above awaits)
-        # is left out too: its incident was just forgotten, and must not reopen as NEW.
+        # A device paused while this sweep was in flight is left out too: its incident was just
+        # forgotten, and must not reopen as NEW.
         current = {self._key(i): i for i in report["issues"]
                    if i.get("kind") not in WATCHER_OWNED_KINDS
                    and not self.pauses.is_paused(i.get("ip"))
@@ -918,17 +948,20 @@ class Lanowl:
         crit = [e for e in events if e.issue.get("severity") == "critical"]
         rest = [e for e in events if e.issue.get("severity") != "critical"]
 
-        for e in events:
-            if e.kind == RECOVERED:
-                log.info("RECOVERED %s (down %.0fs, %d flap(s))",
-                         e.issue["device"], e.duration_s, e.flaps)
-            else:
-                # log level follows the issue's own severity: a switched-off TV is an
-                # INFO event and must not show up when grepping the log for WARNING
-                sev = e.issue.get("severity", "info")
-                emit = log.warning if sev in ("critical", "high") else log.info
-                emit("%s%s %s: %s", sev.upper(), " (still)" if e.kind == STILL else "",
-                     e.issue["device"], e.issue["detail"])
+        _log_events(events)
+        self._tell_criticals(crit, snap)
+        self._note_digest_events(events, rest, snap)
+        self._save_alert_record()
+
+        # incident LLM candidate: a critical was actually announced this cycle — except
+        # for the WAN kinds, which are reported deterministically and must never hold up
+        # the loop (see NO_LLM_KINDS). A device outage in the same cycle still triages.
+        # A suppressed (already-known) issue produces no event, so it no longer re-triggers
+        # the model either — the noise reduction is the same for the LLM as for Telegram.
+        return any(e.kind in (NEW, STILL) and e.issue.get("kind") not in NO_LLM_KINDS
+                   for e in crit)
+
+    def _tell_criticals(self, crit: list, snap):
         # A batched message covers several incidents and so belongs to no single one; only a
         # message about exactly one incident can be tagged with its key (which is what lets
         # the outbox notice later that it has already healed). Every key it announces is
@@ -948,6 +981,8 @@ class Lanowl:
         self._incident_issues = {e.episode.key: e.issue for e in raised
                                  if e.issue.get("kind") not in NO_LLM_KINDS}
 
+    def _note_digest_events(self, events: list, rest: list, snap):
+        """What does not page: news for the next digest, and a word when it is over."""
         # A problem the user was told about earns a note when it goes away — otherwise the
         # last thing they heard about the boiler is that it was unreachable. Criticals
         # already get this from `crit` above; this is the same courtesy for everything that
@@ -979,15 +1014,6 @@ class Lanowl:
         for msg in format_alerts(healed, snap):
             # it closes what a digest told: the webhook says it only if it got that digest
             self._emit_telegram("digest", msg, event={**gate_event(healed), "follows": "digest"})
-        self._save_alert_record()
-
-        # incident LLM candidate: a critical was actually announced this cycle — except
-        # for the WAN kinds, which are reported deterministically and must never hold up
-        # the loop (see NO_LLM_KINDS). A device outage in the same cycle still triages.
-        # A suppressed (already-known) issue produces no event, so it no longer re-triggers
-        # the model either — the noise reduction is the same for the LLM as for Telegram.
-        return any(e.kind in (NEW, STILL) and e.issue.get("kind") not in NO_LLM_KINDS
-                   for e in crit)
 
     # --- the alert record, across restarts ---------------------------------
     def resume_alerts(self, now: Optional[float] = None):
@@ -1029,7 +1055,8 @@ class Lanowl:
         for name in ("updates", "cves", "exposure", "configwatch", "backups", "devwatch", "drift"):
             mod = getattr(self, name, None)       # a test's Lanowl may be half built
             if mod is not None:
-                mod.drop_gone()
+                with self._job(f"{name}: dropping what is no longer watched"):
+                    mod.drop_gone()
         # an incident still open for a device that is gone ends without a "back online": the
         # gate restored it, and its issue will never come back to close it the usual way
         self._forget(lambda i: i.get("kind") in ("down", "degraded") and bool(i.get("ip"))
@@ -1039,16 +1066,20 @@ class Lanowl:
     def _save_alert_record(self):
         if not self._persist_alerts:
             return
+        rec = {
+            "gate": self.gate.dump(),
+            "told": sorted(self._told),
+            "digest_news": sorted(self._digest_news),
+            "new_devices_told": dict(self._newdev_told),
+            "last_digest_fp": self._last_digest_fp,
+            "last_digest_sent": self._last_digest_sent,
+            "sent_log": self._sent_log[-80:],
+        }
+        if rec == self._alerts_saved:        # every sweep comes here; most have nothing new to write
+            return
         try:
-            self.state.save_record("alerts", {
-                "gate": self.gate.dump(),
-                "told": sorted(self._told),
-                "digest_news": sorted(self._digest_news),
-                "new_devices_told": self._newdev_told,
-                "last_digest_fp": self._last_digest_fp,
-                "last_digest_sent": self._last_digest_sent,
-                "sent_log": self._sent_log[-80:],
-            })
+            self.state.save_record("alerts", rec)
+            self._alerts_saved = rec
         except Exception as e:     # losing the record must never cost a sweep
             log.warning("alert record not saved: %s", e)
 
@@ -1136,7 +1167,23 @@ class Lanowl:
             self.outbox.add(text, key, keys=keys)
             return
         self.mqtt.publish(channel, {"text": text, "ts": time.time()}, retain=False)
-        asyncio.create_task(self._direct_or_queue(text, key, keys))
+        self._spawn_send(self._direct_or_queue(text, key, keys))
+
+    def _spawn_send(self, coro):
+        t = asyncio.ensure_future(coro)
+        self._sends.add(t)
+        t.add_done_callback(self._sends.discard)
+
+    async def _drain(self, open_keys: Optional[set] = None):
+        """What waits in the outbox, before anything newer (the lock: one send at a time). A send
+        that fails takes most of a minute to: whoever was waiting for it does not try again."""
+        async with self._tg_lock:
+            if time.time() - self._drain_failed < 10:
+                return
+            await self.outbox.flush(self.cfg, self._open_incident_keys() if open_keys is None else open_keys,
+                                    on_sent=self._remember_alert)
+            if self.outbox.pending:
+                self._drain_failed = time.time()
 
     def _webhook_say(self, channel: str, text: str, key: str = "",
                      event: Optional[dict] = None) -> bool:
@@ -1159,15 +1206,27 @@ class Lanowl:
         return str(d.attrs.get("mac") or "").upper() if d is not None else ""
 
     async def _direct_or_queue(self, text: str, key: str = "", keys=None):
-        """Send from this process; if the path fails, park the message in the outbox.
-        A message Telegram itself rejects is logged and dropped — see TelegramRejected."""
+        """Send from this process; if the path fails, or lanowl stops meanwhile, the message goes
+        to the outbox. What already waits there leaves first: the queue is full of messages from
+        the outage that just ended ("no internet at all") and this one is very often "the internet
+        is back" — it must not reach the phone before the outage it recovers from. A message
+        Telegram itself rejects is logged and dropped — see TelegramRejected."""
         ids: list = []
-        async with self._tg_lock:
-            try:
-                ok = await telegram_direct(self.cfg, text, ids=ids)
-            except TelegramRejected as e:
-                log.error("telegram: message rejected and dropped (%s): %.160s", e, text)
-                return
+        try:
+            if self.outbox.pending:
+                await self._drain()
+            async with self._tg_lock:
+                ok = not self.outbox.pending and await telegram_direct(self.cfg, text, ids=ids)
+        except TelegramRejected as e:
+            log.error("telegram: message rejected and dropped (%s): %.160s", e, text)
+            return
+        except asyncio.CancelledError:
+            if not ids:                    # stopped (finish) before any of it was delivered
+                self.outbox.add(text, key, keys=keys)
+            raise
+        except Exception:
+            log.exception("telegram: a send broke; the message waits in the outbox")
+            ok = False
         if not ok:
             self.outbox.add(text, key, keys=keys)
         elif keys and ids:
@@ -1255,8 +1314,8 @@ class Lanowl:
             self._emit_telegram("critical", text, key=key, wan_ok=True, event=event)   # logs, sends nothing
             return
         # The webhook is not held back by the outbox, which waits for Telegram's route: it
-        # takes the message now, and `_emit_telegram` is told what it answered (webhook=hooked)
-        # for the paths below that reach it later, so the record says where the message went.
+        # takes the message now, and `_emit_telegram` is told what it answered (webhook=hooked),
+        # so the record says where the message went.
         hooked = self._webhook_say("critical", text, key, event)
         if self.wanwatch.blackout:
             # Held like a sweep's message with no route out: recorded now, so the dashboard shows
@@ -1264,24 +1323,10 @@ class Lanowl:
             # Telegram is set up: never queued for a chat that does not exist yet.
             self._emit_telegram("critical", text, key=key, wan_ok=False, event=event, webhook=hooked)
             return
-        if self.outbox.pending:
-            # Drain first, then speak. The queue is full of messages from the outage that
-            # just ended — "no internet at all", raised when nothing could leave the network —
-            # and this one is very often "the internet is back". Publishing to MQTT is
-            # instant while the flush is an await, so sending in the natural order puts the
-            # recovery on the phone BEFORE the outage it recovers from.
-            asyncio.create_task(self._flush_then_send(text, key, event, hooked))
-            return
         # wan_ok=True: the watcher got an answer from the internet less than `interval_s`
         # ago. The sweep's own view stays False for a sweep or two after the line is back,
         # and parking "the internet is back" in the outbox for a minute — to be delivered
         # with a "this was delayed" banner — is precisely the lateness being fixed here.
-        self._emit_telegram("critical", text, key=key, wan_ok=True, event=event, webhook=hooked)
-
-    async def _flush_then_send(self, text: str, key: str = "", event: Optional[dict] = None,
-                               hooked: bool = False):
-        await self.outbox.flush(self.cfg, self._open_incident_keys(),
-                                on_sent=self._remember_alert)
         self._emit_telegram("critical", text, key=key, wan_ok=True, event=event, webhook=hooked)
 
     def _publish_logbook(self, now: float):
@@ -1401,10 +1446,9 @@ class Lanowl:
         self._audit_skipped_at = now
         last = (self._last_llm_report or {}).get("llm") or {}
         report = merge_llm(self._last_report or report, last)
-        pending, self._pending_digest_reason = self._pending_digest_reason, None
-        digest = (self._maybe_send_digest(report, pending or reason) if send_digest or pending
-                  else "no digest: not asked for")
-        d = {"reason": pending or reason, "skipped": True, "digest": digest,
+        reason, digest = self._digest_after(report, send_digest, reason)
+        digest = digest or "no digest: not asked for"
+        d = {"reason": reason, "skipped": True, "digest": digest,
              "result": f"skipped: nothing changed since the {since} audit — its words stand"}
         if digest.startswith("sent"):
             # so the Timeline still shows the digest, under the words it carried
@@ -1434,44 +1478,9 @@ class Lanowl:
         # turn: the 27b is dense and ~18GB, and two callers interleaving means reload churn
         # that shows up directly as latency.
         async with self.model_turn():
-            now = time.time()
-            since = now - 6 * 3600
-            transitions, flaps = self._llm_history(since)
-            mqtt_hint = self.mqtt.last("#", max_items=8) if self.mqtt.enabled else []
-            ctx = build_user_context(snap.to_dict(), snap.anomalies(), transitions,
-                                     flaps, self.inv.groups, mqtt_hint,
-                                     discovery=self._discovery,
-                                     new_devices=self.sites.recent_new(),
-                                     shadowed=(report or {}).get("shadowed"),
-                                     wan_note=self.wanwatch._wan_context(now),
-                                     findings=self.executor._findings(6),
-                                     proposals=(self.actions.context(now)
-                                                if self.actions.enabled else None),
-                                     told={k[-17:]: t for k, t in self._newdev_told.items()})
-            log.info("Running LLM audit (%s) ...", reason)
             t0 = time.time()
-            # the persona's voice and the network's description: added by LlmAgent
-            system = system_prompt("")
-            if self.actions.enabled:
-                system = with_actions(system, "audit", self.actions.live)
-            # what the audit looked at by itself: passive checks and its offline shell
-            ran: list = []
-            shell = await self.shell_audit.ready()
-            if shell:
-                system = with_shell_offline(system)
-            with self.actions.source("audit", ran=ran), \
-                    (self.shell_audit.turn("audit", reason, ran) if shell
-                     else contextlib.nullcontext()):
-                llm = await self.agent.run_audit(system, ctx, call=CALL_AUDIT)
-        num_ctx = int(self.agent.options.get("num_ctx") or 0)
-        peak = self.agent.last_ctx_peak
-        log.info("LLM audit done in %.1fs (tool calls=%s, ok=%s, ctx peak=%s/%s)",
-                 time.time() - t0, self.agent.last_tool_calls, llm is not None, peak, num_ctx)
-        if num_ctx and peak >= 0.9 * num_ctx:
-            # At the ceiling Ollama has already been truncating from the front, i.e.
-            # eating the system prompt. Raise model.num_ctx, not max_tool_iters.
-            log.warning("LLM context peak %d is within 10%% of num_ctx %d — the model was "
-                        "almost certainly working from a truncated prompt", peak, num_ctx)
+            llm, ran = await self._ask_audit(snap, report, reason)
+        self._log_audit(llm, time.time() - t0)
         # Merge onto the FRESHEST deterministic report, not the one this audit started from.
         # The audit no longer blocks the sweep, so several sweeps have run underneath it and
         # `_last_report` knows about devices this snapshot has never heard of. The narrative
@@ -1509,28 +1518,75 @@ class Lanowl:
         # what the audit proposed, AFTER the diagnosis: onto the incident's alert when there
         # is one, so the edit that adds the diagnosis cannot drop the buttons
         await self.actions.flush_audit()
-        # A 'Check now' pressed while this audit was already running is answered by this
-        # one — the button must always produce a reply, even if it is not the audit it
-        # nominally started.
-        pending = self._pending_digest_reason
-        self._pending_digest_reason = None
-        digest = (self._maybe_send_digest(report, pending or reason) if send_digest or pending
-                  else "no digest: a look at a device new on a network" if reason == "new device"
-                  else "no digest: an incident's triage — its diagnosis goes onto the alert")
-        self._record_audit(llm, pending or reason, digest, time.time() - t0, ran)
+        why = reason
+        reason, digest = self._digest_after(report, send_digest, reason)
+        digest = digest or ("no digest: a look at a device new on a network" if why == "new device"
+                            else "no digest: an incident's triage — its diagnosis goes onto the alert")
+        self._record_audit(llm, reason, digest, time.time() - t0, ran)
         return report
 
-    def _digest_without_model(self, report, send_digest: bool, reason: str):
-        """No model: what the audit would have sent still goes, the monitor's own report alone
-        — otherwise no model would mean no digests either, since they leave from the end of
-        the audit."""
+    async def _ask_audit(self, snap, report, reason: str) -> tuple:
+        """(the model's assessment or None, what it looked at by itself: passive checks and its
+        offline shell), in the model's turn."""
+        now = time.time()
+        transitions, flaps = self._llm_history(now - 6 * 3600)
+        mqtt_hint = self.mqtt.last("#", max_items=8) if self.mqtt.enabled else []
+        ctx = build_user_context(snap.to_dict(), snap.anomalies(), transitions,
+                                 flaps, self.inv.groups, mqtt_hint,
+                                 discovery=self._discovery,
+                                 new_devices=self.sites.recent_new(),
+                                 shadowed=(report or {}).get("shadowed"),
+                                 wan_note=self.wanwatch._wan_context(now),
+                                 findings=self.executor._findings(6),
+                                 proposals=(self.actions.context(now)
+                                            if self.actions.enabled else None),
+                                 told={k[-17:]: t for k, t in self._newdev_told.items()})
+        log.info("Running LLM audit (%s) ...", reason)
+        # the persona's voice and the network's description: added by LlmAgent
+        system = system_prompt("")
+        if self.actions.enabled:
+            system = with_actions(system, "audit", self.actions.live)
+        ran: list = []
+        shell = await self.shell_audit.ready()
+        if shell:
+            system = with_shell_offline(system)
+        with self.actions.source("audit", ran=ran), \
+                (self.shell_audit.turn("audit", reason, ran) if shell
+                 else contextlib.nullcontext()):
+            return await self.agent.run_audit(system, ctx, call=CALL_AUDIT), ran
+
+    def _log_audit(self, llm: Optional[dict], secs: float):
+        num_ctx = int(self.agent.options.get("num_ctx") or 0)
+        peak = self.agent.last_ctx_peak
+        log.info("LLM audit done in %.1fs (tool calls=%s, ok=%s, ctx peak=%s/%s)",
+                 secs, self.agent.last_tool_calls, llm is not None, peak, num_ctx)
+        if num_ctx and peak >= 0.9 * num_ctx:
+            # At the ceiling Ollama has already been truncating from the front, i.e.
+            # eating the system prompt. Raise model.num_ctx, not max_tool_iters.
+            log.warning("LLM context peak %d is within 10%% of num_ctx %d — the model was "
+                        "almost certainly working from a truncated prompt", peak, num_ctx)
+
+    def _digest_after(self, report, send_digest: bool, reason: str) -> tuple:
+        """(why, what became of the digest; "" when none was asked for) at the end of an audit. One
+        asked for while it was running is answered by this one, and a 'Check now' stays one
+        whatever else came due meanwhile — the button must always produce a reply, even if it is
+        not the audit it nominally started."""
+        asked, self._pending_digest_reason = self._pending_digest_reason, None
+        self._digest_owed = False
+        reason = "check-now" if "check-now" in (asked, reason) else asked or reason
+        return reason, self._maybe_send_digest(report, reason) if send_digest or asked else ""
+
+    def _digest_without_model(self, report, send_digest: bool, reason: str, why: str = ""):
+        """No model, or an audit that was cut: what it would have sent still goes, the monitor's
+        own report alone — otherwise no model would mean no digests either, since they leave from
+        the end of the audit."""
         report = self._last_report or report
-        pending, self._pending_digest_reason = self._pending_digest_reason, None
-        if send_digest or pending:
-            digest = self._maybe_send_digest(report, pending or reason)
+        reason, digest = self._digest_after(report, send_digest, reason)
+        why = why or ("no model is set" if self._no_model else "lanowl was started without the model"
+                      if self._no_llm_cli else "the local model is switched off")
+        if digest:
             self._on_event("audit", None, json.dumps(
-                {"reason": pending or reason, "digest": digest,
-                 "result": "the local model is switched off — the monitor's own report alone"},
+                {"reason": reason, "digest": digest, "result": f"{why} — the monitor's own report alone"},
                 ensure_ascii=False))
         return report
 
@@ -1553,45 +1609,11 @@ class Lanowl:
                 continue
             self._newdev_told[key] = now
             told_any = True
-            maker = x.get("vendor") or ""
-            what = x.get("host") or ("a device with a private address" if maker.startswith("private")
-                                     else maker or "a device with no name")
-            when = time.strftime("%H:%M", time.localtime(x["first_seen"]))
-            if time.strftime("%Y%m%d", time.localtime(x["first_seen"])) != time.strftime("%Y%m%d"):
-                when = time.strftime("%d/%m %H:%M", time.localtime(x["first_seen"]))
             sev = str(i.get("severity") or "info").lower()
-            # the owl's one text about it (its `note`); a model that wrote none still has its
-            # cause and advice, as two plain lines
-            note = str(i.get("note") or "").strip()
-            # blocks with a blank line between: the header; the device (its name in bold, the
-            # severity beside it) and what is known of it, a fact a line; the owl's words
-            item = [f"<b>{_html(what)}</b> ({_html(x.get('ip') or '')})"
-                    + (f" · <b>{_html(sev)}</b>" if sev not in ("info", "") else ""),
-                    f"MAC {_html(mac)}"]
-            if x.get("site") not in (None, HOUSE):
-                item.append(f"At <b>{_html(x.get('site_name'))}</b>")
-            if x.get("guest"):
-                item.append("Guest Wi-Fi")
-            if x.get("stale"):
-                item.append("Stale ARP entry, no DHCP lease")
-            elif x.get("how") in ("arp", "scan"):
-                item.append("Fixed address, no DHCP")
-            if x.get("host") and maker:
-                item.append(f"<i>{_html(maker)}</i>")
-            item.append(f"First on the network at {when} — never seen here before.")
-            if note:
-                said = f"🦉 {_html(note)}"
-            else:                  # no note: its cause quoted, its advice on its own line
-                said = "\n".join(
-                    ([f"<blockquote>{_html(str(i.get('root_cause') or ''))}</blockquote>"]
-                     if i.get("root_cause") else [])
-                    + ([f"→ {_html(str(i.get('recommendation') or ''))}"]
-                       if i.get("recommendation") else []))
-            self._emit_telegram("digest", (
-                f"🆕 <b>NEW DEVICE</b> {time.strftime('%H:%M:%S')}\n\n" + "\n".join(item)
-                + ("\n\n" + said if said else "")
-            ), event={"category": "new_device", "severity": sev if sev in _SEV_RANK else "info",
-                      "device": {"name": what, "ip": str(x.get("ip") or ""), "mac": mac}})
+            what, text = new_device_text(x, i, mac, now)
+            self._emit_telegram("digest", text, event={
+                "category": "new_device", "severity": sev if sev in _SEV_RANK else "info",
+                "device": {"name": what, "ip": str(x.get("ip") or ""), "mac": mac}})
         if told_any:
             # a device is new for a day: a week of record is plenty to never repeat one
             self._newdev_told = {m: t for m, t in self._newdev_told.items() if now - t < 7 * 86400}
@@ -1623,6 +1645,10 @@ class Lanowl:
                              for i in (llm.get("issues") or [])[:10]])
         self._on_event("audit", None, json.dumps(d, ensure_ascii=False, default=str))
 
+    @property
+    def _audit_running(self) -> bool:
+        return self._audit_task is not None and not self._audit_task.done()
+
     def _start_llm_audit(self, snap, report, send_digest: bool, reason: str,
                          incident_issues: Optional[dict] = None) -> bool:
         """Run an audit as its OWN task, so the sweep loop keeps its 60s clock.
@@ -1635,8 +1661,8 @@ class Lanowl:
         time (a second one would only fight the first for the model server) and still
         bounded, but by a wall-clock ceiling of its own rather than by the patience of the
         sweep loop."""
-        if self._audit_task is not None and not self._audit_task.done():
-            if send_digest:
+        if self._audit_running:
+            if send_digest and self._pending_digest_reason != "check-now":
                 # ...but do not lose a request. The running audit will answer it.
                 self._pending_digest_reason = reason
             log.info("LLM audit (%s) skipped: one is already running", reason)
@@ -1650,8 +1676,10 @@ class Lanowl:
         """Wrapper for the background audit: nothing it does may reach the loop.
 
         A background task that raises would otherwise disappear into asyncio's
-        'exception was never retrieved' and take that audit's digest with it silently."""
-        ceiling = float(self.cad.get("llm_max_wall_s", 600))
+        'exception was never retrieved' and take that audit's digest with it silently: the
+        digest, or the answer to a 'Check now', goes without the model instead."""
+        ceiling = num(self.cad.get("llm_max_wall_s"), 600)
+        self._digest_owed, cut = True, ""
         try:
             await asyncio.wait_for(
                 self.run_llm_audit(snap, report, send_digest, reason, incident_issues),
@@ -1659,10 +1687,12 @@ class Lanowl:
         except asyncio.TimeoutError:
             log.warning("LLM audit (%s) abandoned after %.0fs — the deterministic report "
                         "stands, as it did throughout", reason, ceiling)
+            cut = f"the audit was cut: the owl had not finished after {ceiling / 60:.0f} min"
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("LLM audit (%s) failed", reason)
+            cut = "the audit was cut: something in it broke (lanowl's log says what)"
         finally:
             # an audit abandoned half-way may already have proposed something: still the
             # owner's to answer (a no-op when the audit finished and delivered them itself)
@@ -1670,6 +1700,11 @@ class Lanowl:
                 await self.actions.flush_audit()
             except Exception:
                 log.exception("delivering the audit's proposals failed")
+        if cut and self._digest_owed:          # not when it broke after its digest had gone
+            try:
+                self._digest_without_model(report, send_digest, reason, cut)
+            except Exception:
+                log.exception("the digest after a cut audit failed")
 
     def _maybe_send_digest(self, report: dict, reason: str) -> str:
         """A scheduled digest is sent only when it has something new to say.
@@ -1684,35 +1719,31 @@ class Lanowl:
 
         'Check now' bypasses everything — the button must always answer. Returns what it
         decided, in words, for the audit's record (records.py)."""
-        forced = reason == "check-now"
-        healthy = report.get("overall_health") == "ok" and not report.get("issues")
         now = time.time()
+        why, held = self._digest_why(report, reason, now)
+        if not why:
+            log.info("scheduled digest held back: %s", held)
+            return f"held back: {held}"
+        self._send_digest(report, now, why)
+        return f"sent: {why}"
+
+    def _digest_why(self, report: dict, reason: str, now: float) -> tuple:
+        """(why a digest goes out now, "") or ("", why it does not)."""
+        if reason == "check-now":
+            return "the owner asked for it (Check now)", ""
+        healthy = report.get("overall_health") == "ok" and not report.get("issues")
         # what the model's scheduled looks found that no digest has carried yet (reviews.py):
         # news of its own, once — the network may be healthy and still slowly getting worse
-        news = self._review_news()
+        n_news = sum(len(v) for v in self._review_news().values())
+        news = f"{n_news} new from the model's reviews" if n_news else ""
         # what a device's log showed, from a device that does not page (devwatch.py): it rides
         # any digest, and sends one only when it has waited since before this morning
-        logs_due = self.devwatch.digest_due(now)
-        logs_why = "device-log notes waiting since before this morning"
-
-        if forced:
-            self._send_digest(report, now, "requested")
-            return "sent: the owner asked for it (Check now)"
-        n_news = sum(len(v) for v in news.values())
+        logs = "device-log notes waiting since before this morning" if self.devwatch.digest_due(now) else ""
         if healthy:
-            if n_news:
-                self._send_digest(report, now, f"{n_news} new from the model's reviews")
-                return f"sent: {n_news} new from the model's reviews"
-            if logs_due:
-                self._send_digest(report, now, logs_why)
-                return "sent: " + logs_why
-            if self.cad.get("digest_when_ok", False):
-                self._send_digest(report, now, "all-clear (digest_when_ok)")
-                return "sent: all clear (digest_when_ok)"
-            log.info("all healthy — scheduled digest held back: nothing to tell")
-            return "held back: all healthy, nothing to tell"
+            clear = "all clear (digest_when_ok)" if self.cad.get("digest_when_ok", False) else ""
+            return news or logs or clear, "all healthy, nothing to tell"
 
-        repeat_s = float(self.cfg.get("alerts", {}).get("digest_repeat_s", 86400))
+        repeat_s = num((self.cfg.get("alerts") or {}).get("digest_repeat_s"), 86400)
         # The daily re-state is a safety net for a real problem nobody has fixed. It must
         # not resurrect an `info` issue: "the TV is still off" is not worth a message a
         # day later, which is the whole point of reporting it once.
@@ -1732,25 +1763,13 @@ class Lanowl:
         # a device coming back online sent a digest of its own — the exact repeat this
         # whole policy exists to prevent.
         pending = self._digest_news & {self._key(i) for i in report.get("issues", [])}
-
-        if pending:
-            self._send_digest(report, now, f"{len(pending)} new issue(s)")
-            return f"sent: {len(pending)} new issue(s)"
-        if n_news:
-            self._send_digest(report, now, f"{n_news} new from the model's reviews")
-            return f"sent: {n_news} new from the model's reviews"
-        if logs_due:
-            self._send_digest(report, now, logs_why)
-            return "sent: " + logs_why
-        if stale:
-            self._send_digest(report, now, "daily reminder, still open")
-            return "sent: the daily reminder of a problem still open"
+        opened = f"{len(pending)} new issue(s)" if pending else ""
+        reminder = "the daily reminder of a problem still open" if stale else ""
         # _last_digest_sent is 0.0 until this process sends one, and formatting the
         # epoch printed a confusing "since the 01:00 digest" after every restart
         since = (time.strftime("the %H:%M digest", time.localtime(self._last_digest_sent))
                  if self._last_digest_sent else "startup")
-        log.info("nothing new since %s — digest held back: the open issues were already told", since)
-        return f"held back: nothing new since {since} — the open issues were already told"
+        return opened or news or logs or reminder, f"nothing new since {since} — the open issues were already told"
 
     def _trends(self, report: dict) -> list:
         """Devices degrading against their own baseline, named for the digest.
@@ -1813,17 +1832,20 @@ class Lanowl:
         news = self._review_news()
         report["review_news"] = [{"title": r.TITLE, "icon": r.ICON, "lines": [ln for _, ln in items]}
                                  for r, items in news.items()]
-        for r, items in news.items():
-            r.mark_told([k for k, _ in items])
         report["log_news"] = self.devwatch.digest_news()
-        self.devwatch.digest_told(now)
         # a newer lanowl release: one line, once a version (it never sends a digest by itself)
         report["lanowl_news"] = self.selfupdate.digest_news()
-        self.selfupdate.digest_told()
         self._date_issues(report)
+        text = format_digest(report, now)
+        # it is written: only now is what it holds marked as told
+        for r, items in news.items():
+            r.mark_told([k for k, _ in items])
+        self.devwatch.digest_told(now)
+        self.selfupdate.digest_told()
         self._last_digest_fp = digest_fingerprint(report)
         self._last_digest_sent = now
-        self._digest_news.clear()
+        # what opened while the audit was finishing is not on this report: still news
+        self._digest_news -= {self._key(i) for i in report.get("issues", [])}
         # Everything this digest names is now something the user has been told about, so it
         # has earned a recovery message later (see _diff_criticals). Recorded here, at the
         # send, rather than when the issue opened: a digest that is suppressed tells nobody
@@ -1831,7 +1853,7 @@ class Lanowl:
         self._told |= {self._key(i) for i in report.get("issues", [])
                        if i.get("severity") != "critical"}
         log.info("sending digest (%s)", why)
-        self._emit_telegram("digest", format_digest(report, now), event={"category": "digest"})
+        self._emit_telegram("digest", text, event={"category": "digest"})
         self._save_alert_record()
 
     # --- the weekly review ------------------------------------------------
@@ -1854,13 +1876,16 @@ class Lanowl:
                                      paused=self._pause_intervals(now),
                                      paused_now=self._last_report.get("paused")
                                      if self._last_report else None)
-        # a list of plain lines per section; the review puts a blank line between sections
-        sections = [self.updates.weekly_lines(), self.exposure.weekly_lines(),
-                    *(r.weekly_lines() for r in self.reviews), self.scorecard.weekly_lines()]
-        facts["updates"] = [sec for sec in sections if sec]
-        facts["model_diagnoses_checked"] = self.scorecard.weekly(now)
-        facts["by_hand"] = self.actions.by_hand(now)
-        facts["security_events"] = self.seclog.weekly(now)
+        # a list of plain lines per section; the review puts a blank line between sections. A
+        # feature that breaks is left out of it: the week is still told
+        facts["updates"] = []
+        for part in (self.updates, self.exposure, *self.reviews, self.scorecard):
+            with self._job(f"the week in {type(part).__name__}"):
+                facts["updates"] += [sec for sec in [part.weekly_lines()] if sec]
+        for key, count in (("model_diagnoses_checked", self.scorecard.weekly), ("by_hand", self.actions.by_hand),
+                           ("security_events", self.seclog.weekly)):
+            with self._job(f"the week's {key}"):
+                facts[key] = count(now)
         if self._model_off:
             facts["model_off"] = dict(self._model_off)
         narrative = None
@@ -1880,11 +1905,11 @@ class Lanowl:
 
     async def run_discovery(self, now: float):
         """Pull DHCP leases from the MikroTik and detect unknown devices (throttled)."""
-        interval = self.cfg.get("mikrotik", {}).get("discovery_interval_s", 300)
+        interval = num((self.cfg.get("mikrotik") or {}).get("discovery_interval_s"), 300)
         if now - self._last_discovery < interval:
             return
         self._last_discovery = now
-        from .discovery import build_mac_index, compute, fetch_arp, fetch_leases, held, reconcile, static_from_arp
+        from .discovery import build_mac_index, compute, fetch_arp, fetch_leases, static_from_arp
         leases = await fetch_leases(self.cfg)
         if leases is None:
             return
@@ -1894,90 +1919,37 @@ class Lanowl:
         self._mac_index = build_mac_index(leases)
         # give the LLM's device_forensics tool the infrastructure view
         self.executor.leases = leases
-        self.executor.arp = await fetch_arp(self.cfg)
-        moves = reconcile(self.inv, self._mac_index)
-        for m in moves:
-            # carry debounce state across the move so the device isn't re-reported as new
-            self.tracker.rename(m["old_ip"], m["new_ip"])
-            self.pauses.rename(m["old_ip"], m["new_ip"])   # ...and a pause, likewise
-        if moves:
-            self._save_pauses()
-        disc_cfg = self.cfg.get("discovery", {})
-        if moves and disc_cfg.get("notify_address_changes", True):
-            lines = "\n".join(f"• <b>{_html(m['name'])}</b>: {m['old_ip']} → {m['new_ip']}" for m in moves)
-            self._emit_telegram("digest", f"🔁 <b>DHCP address change</b>\n\n{lines}")
+        arp = await fetch_arp(self.cfg)
+        if arp is not None:                  # one failed read: the last table stands
+            self.executor.arp = arp
+        moves = self._rebind()
 
         # The devices with a FIXED address, which no DHCP lists: on one of the main site's
         # networks in the router's ARP table, holding no
         # lease — and the ones the monthly scan found (sites.py), until the next scan.
-        house = self.sites.get(HOUSE)
-        lan = self.sites._lan(house)
+        lan = self.sites._lan(self.sites.get(HOUSE))
         static = [x for x in static_from_arp(self.executor.arp, leases, lan)
                   if x["ip"] != self._self_ip]     # lanowl's own host is not a stranger
         sc = self.sites.rec["scan"].get(HOUSE) or {}
         static += [{"ip": r["ip"], "mac": r["mac"].upper(), "how": "scan", "found": sc.get("ts")}
                    for r in sc.get("rows") or [] if r["mac"].upper() not in self._mac_index and r["ip"] != self._self_ip]
         disc = compute(leases, self.inv, self.cfg, known_macs=self.sites.known_macs(HOUSE), static=static)
-        disc["ts"] = now
-        disc["moved"] = moves
 
         # New-device detection: first run establishes a silent baseline (no alert for the
         # devices already on the LAN); afterwards a brand-new MAC is worth telling you about.
         # The same, separately, the first time the fixed addresses are looked at.
         baseline = self.sites.first_look(HOUSE, "dhcp")
-        # when the router last heard from each: a live ARP entry is now, a lease says (last-seen)
-        heard = heard_map(now, [{"mac": x.get("mac-address"), "ago": 0.0} for x in self.executor.arp or []
-                                if x.get("status") in ROS_LIVE],
-                          [{"mac": held(l)[1], "ago": ros_secs(l.get("last-seen"))} for l in leases])
-        hd = lambda mac: {"heard": heard[str(mac).lower()]} if str(mac).lower() in heard else {}   # noqa: E731
-        all_bound = [{"ip": ip, "mac": mac, "host": l.get("host-name", "") or l.get("comment", ""), **hd(mac)}
-                     for l in leases if l.get("status") == "bound" for ip, mac in [held(l)]]
-        self.sites.listening(HOUSE, now)
-        new_devs = self.sites.remember(HOUSE, all_bound, "dhcp", now)
-        if self.executor.arp and lan:              # not read, or no network to keep: no baseline from nothing
-            # the networks looked at are part of it: give the main site its networks later,
-            # and what was on them all along is not "new" (a silent first look again)
-            new_devs += self.sites.remember(HOUSE, [{**x, **hd(x["mac"])} for x in static if x.get("how") == "arp"],
-                                            "arp", now, scope=",".join(sorted(str(n) for n in lan)))
-        # a device the owner already watches (inventory.yaml) did not "join": they put it there
-        inv_macs = {str(d.attrs.get("mac") or "").upper() for d in self.inv.devices} - {""}
-        new_devs = [d for d in new_devs if self.inv.get(str(d.get("ip") or "")) is None
-                    and str(d.get("mac") or "").upper() not in inv_macs]
-        disc["new"] = new_devs
-        disc["baseline"] = baseline
-        # When each was FIRST on the main site's DHCP, the guest Wi-Fi included — remembered for
-        # good (a friend back after months is recognised, not announced as new). New = never
-        # seen before; anything else is "here since" that day,
-        # however long it was away. The audit is told the new ones apart (prompts.py).
-        rows = disc["unknown"] + disc["ignored"]
-        info = self.sites.info(HOUSE, [x.get("mac") for x in rows])
-        for x in rows:
-            i = info.get(str(x.get("mac") or "").lower()) or {}
-            x["first_seen"], x["before"], x["heard"] = i.get("first_seen"), bool(i.get("before")), i.get("heard")
-        disc["recent_new"] = sorted(
-            (x for x in disc["unknown"] if (info.get(str(x.get("mac") or "").lower()) or {}).get("new")),
-            key=lambda x: -x["first_seen"])
+        new_devs = self._remember_seen(leases, arp, static, lan, now)
+        disc.update(ts=now, moved=moves, new=new_devs, baseline=baseline)
+        self._date_unknown(disc)
 
         self._discovery = disc
         self.mqtt.publish("discovery", disc, retain=True)
         if baseline:
-            log.info("discovery: baseline established with %d known-on-network devices", len(all_bound))
+            log.info("discovery: baseline established with %d known-on-network devices",
+                     sum(1 for x in leases if x.get("status") == "bound"))
         elif new_devs:
-            names = [d.get("host") or d["ip"] for d in new_devs]
-            log.warning("discovery: %d NEW device(s) joined: %s", len(new_devs), names)
-            self.new_device_seen(now)
-            # Still recorded in history and shown on the dashboard's Discovered panel;
-            # only the Telegram ping is opt-in (phones/guests join constantly = noise).
-            if disc_cfg.get("notify_new_devices", False):
-                lines = "\n".join(f"• <b>{_html(d.get('host') or '(no name)')}</b> ({d['ip']}) · {d['mac']}"
-                                  + (f" — {_html(vendor(d['mac']))}" if vendor(d['mac']) else "")
-                                  for d in new_devs[:8])
-                one = new_devs[0] if len(new_devs) == 1 else None
-                self._emit_telegram("digest", f"🆕 <b>New device{'' if len(new_devs) == 1 else 's'} on the network</b>"
-                                              f"\n\n{lines}", event={
-                    "category": "new_device",
-                    **({"device": {"name": str(one.get("host") or ""), "ip": str(one["ip"]),
-                                   "mac": str(one.get("mac") or "")}} if one else {})})
+            self._tell_joined(new_devs, now)
         # Logged on CHANGE only. As a per-run line it was ~9,000 of the log's 11,655 INFO
         # entries — the same sentence every five minutes, drowning the events worth grepping
         # for. The number is on the dashboard continuously; the log wants the transitions.
@@ -1985,6 +1957,74 @@ class Lanowl:
             log.info("discovery: %d DHCP device(s) not in inventory (was %d)",
                      disc["unknown_count"], self._last_unknown_count)
             self._last_unknown_count = disc["unknown_count"]
+
+    def _rebind(self) -> list:
+        """The inventory's devices moved to the addresses their MACs hold now; which moved."""
+        from .discovery import reconcile
+        moves = reconcile(self.inv, self._mac_index)
+        for m in moves:
+            # carry debounce state across the move so the device isn't re-reported as new
+            self.tracker.rename(m["old_ip"], m["new_ip"])
+            self.pauses.rename(m["old_ip"], m["new_ip"])   # ...and a pause, likewise
+        if moves:
+            self._save_pauses()
+            if (self.cfg.get("discovery") or {}).get("notify_address_changes", True):
+                lines = "\n".join(f"• <b>{_html(m['name'])}</b>: {m['old_ip']} → {m['new_ip']}" for m in moves)
+                self._emit_telegram("digest", f"🔁 <b>DHCP address change</b>\n\n{lines}")
+        return moves
+
+    def _remember_seen(self, leases: list, arp: Optional[list], static: list, lan: list, now: float) -> list:
+        """What is on the main site's network now, remembered; the ones never seen before that the
+        inventory does not have."""
+        from .discovery import held
+        # when the router last heard from each: a live ARP entry is now, a lease says (last-seen)
+        heard = heard_map(now, [{"mac": x.get("mac-address"), "ago": 0.0} for x in arp or []
+                                if x.get("status") in ROS_LIVE],
+                          [{"mac": held(l)[1], "ago": ros_secs(l.get("last-seen"))} for l in leases])
+        hd = lambda mac: {"heard": heard[str(mac).lower()]} if str(mac).lower() in heard else {}   # noqa: E731
+        bound = [{"ip": ip, "mac": mac, "host": l.get("host-name", "") or l.get("comment", ""), **hd(mac)}
+                 for l in leases if l.get("status") == "bound" for ip, mac in [held(l)]]
+        self.sites.listening(HOUSE, now)
+        new_devs = self.sites.remember(HOUSE, bound, "dhcp", now)
+        if arp and lan:              # not read, or no network to keep: no baseline from nothing
+            # the networks looked at are part of it: give the main site its networks later,
+            # and what was on them all along is not "new" (a silent first look again)
+            new_devs += self.sites.remember(HOUSE, [{**x, **hd(x["mac"])} for x in static if x.get("how") == "arp"],
+                                            "arp", now, scope=",".join(sorted(str(n) for n in lan)))
+        # a device the owner already watches (inventory.yaml) did not "join": they put it there
+        inv_macs = {str(d.attrs.get("mac") or "").upper() for d in self.inv.devices} - {""}
+        return [d for d in new_devs if self.inv.get(str(d.get("ip") or "")) is None
+                and str(d.get("mac") or "").upper() not in inv_macs]
+
+    def _date_unknown(self, disc: dict):
+        """When each unknown device was FIRST on the main site's DHCP, the guest Wi-Fi included —
+        remembered for good (a friend back after months is recognised, not announced as new). New =
+        never seen before; anything else is "here since" that day, however long it was away. The
+        audit is told the new ones apart (prompts.py)."""
+        rows = disc["unknown"] + disc["ignored"]
+        info = self.sites.info(HOUSE, [x.get("mac") for x in rows])
+        of = lambda x: info.get(str(x.get("mac") or "").lower()) or {}      # noqa: E731
+        for x in rows:
+            i = of(x)
+            x["first_seen"], x["before"], x["heard"] = i.get("first_seen"), bool(i.get("before")), i.get("heard")
+        disc["recent_new"] = sorted((x for x in disc["unknown"] if of(x).get("new")), key=lambda x: -x["first_seen"])
+
+    def _tell_joined(self, new_devs: list, now: float):
+        names = [d.get("host") or d["ip"] for d in new_devs]
+        log.warning("discovery: %d NEW device(s) joined: %s", len(new_devs), names)
+        self.new_device_seen(now)
+        # Still recorded in history and shown on the dashboard's Discovered panel;
+        # only the Telegram ping is opt-in (phones/guests join constantly = noise).
+        if not (self.cfg.get("discovery") or {}).get("notify_new_devices", False):
+            return
+        lines = "\n".join(f"• <b>{_html(d.get('host') or '(no name)')}</b> ({d['ip']}) · {d['mac']}"
+                          + (f" — {_html(vendor(d['mac']))}" if vendor(d['mac']) else "")
+                          for d in new_devs[:8])
+        one = new_devs[0] if len(new_devs) == 1 else None
+        self._emit_telegram("digest", f"🆕 <b>New device{'' if one else 's'} on the network</b>\n\n{lines}", event={
+            "category": "new_device",
+            **({"device": {"name": str(one.get("host") or ""), "ip": str(one["ip"]),
+                           "mac": str(one.get("mac") or "")}} if one else {})})
 
     def new_device_seen(self, now: float):
         """A device new on any site's network: the owl looks in a minute or two (sites.py calls
@@ -1999,7 +2039,7 @@ class Lanowl:
         at = self._newdev_look_at
         if at is None or now < at or now - self._newdev_look_last < 600:
             return False
-        if self._audit_task is not None and not self._audit_task.done():
+        if self._audit_running:
             return False
         self._newdev_look_at, self._newdev_look_last = None, now
         return True
@@ -2007,11 +2047,9 @@ class Lanowl:
     def _due_for_scheduled_llm(self, now: float) -> bool:
         mode = self.cad.get("llm_mode", "interval")
         if mode == "times":
-            hhmm = time.strftime("%H:%M", time.localtime(now))
-            if hhmm in (self.cad.get("llm_times") or []) and hhmm not in self._ran_times:
-                self._ran_times = {hhmm}   # reset per matching minute
-                return True
-            return False
+            # one of them has come since the last look: a sweep does not land on every minute
+            last, self._times_seen = self._times_seen, now
+            return any(last < today_at(t, day) <= now for t in times(self.cad.get("llm_times")) for day in (now, last))
         # interval
         return (now - self._last_digest) >= self.cad.get("llm_interval_s", 3600)
 
@@ -2032,6 +2070,13 @@ class Lanowl:
                 out.append(f"{d.name if d else ip} is rebooting (held until {time.strftime('%H:%M', time.localtime(until))})")
         return out
 
+    def stop_on_signals(self):
+        """SIGTERM (docker stop, systemd) ends the loop the way a restart does: everything closed
+        and saved. As a container's first process lanowl would not even hear it otherwise, and be
+        killed ten seconds later."""
+        with contextlib.suppress(NotImplementedError, RuntimeError):      # not on Windows
+            self._loop.add_signal_handler(signal.SIGTERM, self._restart_ev.set)
+
     def request_restart(self, by: str) -> dict:
         """Restart to apply: the loop ends, everything is closed and saved, and lanowl starts
         again in the same process (main). {"ok"} or {"ok": False, "waiting": [...]}."""
@@ -2045,26 +2090,20 @@ class Lanowl:
 
     # --- main loop --------------------------------------------------------
     async def loop(self):
-        interval = self.cad.get("sweep_interval_s", 60)
+        interval = num(self.cad.get("sweep_interval_s"), 60)
         log.info("lanowl %s started: %d devices, sweep=%ds, llm_mode=%s",
                  __version__, len(self.inv.devices), interval, self.cad.get("llm_mode"))
-        # Separate task on purpose: everything below can block for minutes behind an LLM
-        # audit, and that stall is exactly when a 57s failover goes unseen.
+        for key, why in self.cfg.get("_odd") or []:
+            log.warning("config.yaml: %s %s", key, why)
         from . import routeros
         routeros.shared(self.cfg).start()      # the kept router connection (routeros.py)
-        watcher = asyncio.ensure_future(self.wanwatch.run())
-        hostlogs = asyncio.ensure_future(self.hostlog.run())
-        devices = asyncio.ensure_future(self.devwatch.run())
-        chat = asyncio.ensure_future(self.poller.run()) if not self.no_telegram else None
-        # the webhook's deliveries: a task of their own, none on a rehearsal (nothing is sent)
-        hook = asyncio.ensure_future(self.webhook.run()) if not self.no_telegram else None
-        if self.dashboard.enabled and self.login.needed:
-            # on by default: the page asks for the setup code and a password until there is one
-            self.login.ensure_code()
-            log.warning("dashboard: closed until a password is set: open it and type the setup "
-                        "code (`lanowl --setup-code` prints it), or /password on Telegram, or "
-                        "web.password_hash in config.yaml")
-            self._emit_telegram("digest", self.login.needed_text(self.poller.enabled))
+        # Tasks of their own on purpose: a sweep can take a while, and that is exactly when a
+        # 57s failover would go unseen. The webhook's deliveries and the owner's questions: none
+        # on a rehearsal (nothing is sent).
+        watchers = [self.wanwatch, self.hostlog, self.devwatch,
+                    *([] if self.no_telegram else [self.poller, self.webhook])]
+        tasks = [asyncio.ensure_future(self._keep_running(w)) for w in watchers]
+        self._say_setup_needed()
         try:
             await self.dashboard.start()
         except Exception:        # a port clash must not take the monitor down with it
@@ -2073,110 +2112,157 @@ class Lanowl:
         body = asyncio.ensure_future(self._loop_body(interval))
         asked = asyncio.ensure_future(self._restart_ev.wait())
         try:
-            # until the loop dies, or Restart to apply ends it (request_restart)
+            # until the loop dies, Restart to apply ends it (request_restart), or lanowl is
+            # told to stop (_stop_on_signals)
             done, _ = await asyncio.wait({body, asked}, return_when=asyncio.FIRST_COMPLETED)
             if body in done:
                 body.result()
-            else:
+            elif self.restart_asked:
                 log.warning("restarting, asked from %s: config.yaml and inventory.yaml are read again",
-                            self.restart_asked or "?")
-                body.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await body
+                            self.restart_asked)
+            else:
+                log.info("stopping")
         finally:
-            asked.cancel()
             await self.dashboard.stop()
-            self.wanwatch.stop()
-            watcher.cancel()
-            self.hostlog.stop()
-            hostlogs.cancel()
-            self.devwatch.stop()
-            devices.cancel()
-            self.poller.stop()
-            if chat is not None:
-                chat.cancel()
-            if hook is not None:
-                self.webhook.stop()
-                hook.cancel()
-            if self._audit_task is not None and not self._audit_task.done():
-                self._audit_task.cancel()
+            for w in watchers:
+                w.stop()
+            for t in (asked, body, *tasks):
+                t.cancel()
+
+    async def _keep_running(self, watcher):
+        """A watcher's own loop for as long as lanowl runs. One that broke is started again: a
+        watcher that has quietly ended looks exactly like a network where nothing is wrong."""
+        while True:
+            try:
+                return await watcher.run()     # it ends by itself only when it is off, or stopped
+            except Exception:
+                log.exception("%s broke; starting it again in %gs", type(watcher).__name__, WATCH_AGAIN_S)
+            await asyncio.sleep(WATCH_AGAIN_S)
+
+    def _say_setup_needed(self):
+        if self.dashboard.enabled and self.login.needed:
+            # on by default: the page asks for the setup code and a password until there is one
+            self.login.ensure_code()
+            log.warning("dashboard: closed until a password is set: open it and type the setup "
+                        "code (`lanowl --setup-code` prints it), or /password on Telegram, or "
+                        "web.password_hash in config.yaml")
+            self._emit_telegram("digest", self.login.needed_text(self.poller.enabled))
+
+    async def finish(self, wait_s: float = 5.0):
+        """Before the database closes: the messages on their way are given a moment, then every
+        task still running is stopped. A message cut there goes to the outbox (_direct_or_queue),
+        for the next start to send."""
+        if self._sends:
+            await asyncio.wait(set(self._sends), timeout=wait_s)
+        rest = asyncio.all_tasks() - {asyncio.current_task()}
+        for t in rest:
+            t.cancel()
+        if rest:
+            await asyncio.wait(rest, timeout=2)
+
+    @contextlib.contextmanager
+    def _job(self, name: str):
+        """One job of the loop: what goes wrong in it is its own, and the next ones still run.
+        The same error every minute is written once an hour."""
+        try:
+            yield
+        except Exception as e:
+            what, now = f"{type(e).__name__}: {e}", time.time()
+            said, at = self._job_errors.get(name, ("", 0.0))
+            if what != said or now - at >= 3600:
+                self._job_errors[name] = (what, now)
+                log.exception("%s failed: %s", name, e)
+
+    def _start_due_audit(self, snap, report, now: float, forced: bool):
+        """The audit this sweep calls for, if any: the owner's Check now, the scheduled one, a new
+        critical, a new device. Started, not awaited (_start_llm_audit): the sweep continues on
+        its own clock while the model thinks, which is the whole point."""
+        # A critical whose alert went out while the owl was busy, or inside the cooldown, waits
+        # here for its diagnosis, as long as it is open
+        on_incident = self.cad.get("llm_on_incident", True)
+        held = {**self._triage, **self._incident_issues} if on_incident else dict(self._incident_issues)
+        open_now = set(self.gate.open_keys())
+        self._triage = held = {k: i for k, i in held.items() if k in open_now}
+        if forced:
+            ok = self._start_llm_audit(snap, report, True, "check-now", held)
+        elif self._due_for_scheduled_llm(now):
+            self._last_digest = now
+            # a new critical on this same sweep is not triaged by a second audit: this one
+            # explains it, into its alert
+            ok = self._start_llm_audit(snap, report, True, "scheduled", held)
+        elif held and on_incident and not self._audit_running \
+                and now - self._last_incident_llm >= num(self.cad.get("llm_incident_cooldown_s"), 600):
+            # cooldown-limited, and its digest suppressed, to avoid noise
+            self._last_incident_llm = now
+            ok = self._start_llm_audit(snap, report, False, "incident", held)
+        else:
+            if self._newdev_look_due(now):
+                self._start_llm_audit(snap, report, False, "new device")
+            return
+        if ok:
+            self._triage = {}
+
+    def _start_due_looks(self, now: float):
+        """Everything on a clock of its own. Each runs as a task, like the audit."""
+        with self._job("the weekly review"):
+            if weekly.is_due(self.cfg, now, self._weekly_last, self._weekly_since):
+                self._weekly_last = now      # claimed now: a slow review must not start twice
+                self.request_weekly("scheduled")
+        with self._job("the update check"):
+            if self.updates.due(now):
+                self.updates.start("scheduled")
+            # ten minutes after this start, an ESXi host that had just booted (an update's
+            # reboot): checked at once, so its new build and the VMs back are told
+            if self.updates.boot_due(now, self._started):
+                self.updates.start_boot_look(self._started)
+        with self._job("the monthly scan"):
+            if self.updates.scan_due(now):
+                self.updates.start_scan("scheduled")
+            # a scan whose matches were never checked (the check is newer than the scan, or
+            # was cut by a restart): once, ten minutes after a start, not in the scan's way
+            elif self.cves.stale() and not self.cves.running and not self.updates.running["scan"] \
+                    and now - self._started > 600 and now - float(self.cves.rec["run"].get("ts") or 0) > 6 * 3600:
+                self.cves.start("its matches had not been checked")
+        with self._job("the security review"):
+            if self.exposure.due(now):
+                self.exposure.start("scheduled")
+        for r in self.reviews:
+            with self._job(r.NAME):
+                if r.due(now):
+                    r.start("scheduled")
+        for name in ("scorecard", "backups", "selfupdate"):
+            with self._job(name):
+                getattr(self, name).tick(now)
+        if now - self._last_prune > 3600:
+            with self._job("the history's pruning"):
+                self._last_prune = now
+                self.state.prune()
 
     async def _loop_body(self, interval: float):
-        prune_every = 3600
-        last_prune = 0.0
+        again = False                         # a 'Check now' whose sweep broke: the next one takes it
         while True:
             t0 = time.time()
-            forced = self._trigger.is_set()   # a 'Check now' arrived
+            forced = self._trigger.is_set() or again   # a 'Check now' arrived
             self._trigger.clear()
-            try:
-                # discovery first: re-bind drifted addresses and refresh the lease index
-                # so the sweep probes correct IPs and lease-checks have fresh data
+            again = forced
+            # discovery first: re-bind drifted addresses and refresh the lease index
+            # so the sweep probes correct IPs and lease-checks have fresh data
+            with self._job("discovery"):
                 await self.run_discovery(t0)
-                snap, report, incident = await self.sweep_cycle()
-
-                # Started, not awaited: see _start_llm_audit. The sweep continues on its own
-                # clock while the model thinks, which is the whole point.
-                if forced:
-                    # on-demand full audit with digest
-                    self._start_llm_audit(snap, report, send_digest=True, reason="check-now",
-                                          incident_issues=dict(self._incident_issues) if incident else None)
-                elif self._due_for_scheduled_llm(t0):
-                    self._last_digest = t0
-                    # a new critical on this same sweep is not triaged by a second audit: this
-                    # one explains it, into its alert
-                    self._start_llm_audit(snap, report, send_digest=True, reason="scheduled",
-                                          incident_issues=dict(self._incident_issues) if incident else None)
-                # incident triage (cooldown-limited), digest suppressed to avoid noise
-                elif incident and self.cad.get("llm_on_incident", True) and \
-                        (t0 - self._last_incident_llm) >= self.cad.get("llm_incident_cooldown_s", 600):
-                    self._last_incident_llm = t0
-                    self._start_llm_audit(snap, report, send_digest=False, reason="incident",
-                                          incident_issues=dict(self._incident_issues))
-                elif self._newdev_look_due(t0):
-                    self._start_llm_audit(snap, report, send_digest=False, reason="new device")
-
-                if weekly.is_due(self.cfg, t0, self._weekly_last, self._weekly_since):
-                    self._weekly_last = t0      # claimed now: a slow review must not start twice
-                    self.request_weekly("scheduled")
-                # updates and the monthly scan run as tasks of their own, like the audit
-                if self.updates.due(t0):
-                    self.updates.start("scheduled")
-                # ten minutes after this start, an ESXi host that had just booted (an update's
-                # reboot): checked at once, so its new build and the VMs back are told
-                if self.updates.boot_due(t0, self._started):
-                    self.updates.start_boot_look(self._started)
-                if self.updates.scan_due(t0):
-                    self.updates.start_scan("scheduled")
-                # a scan whose matches were never checked (the check is newer than the scan, or
-                # was cut by a restart): once, ten minutes after a start, not in the scan's way
-                elif self.cves.stale() and not self.cves.running and not self.updates.running["scan"] \
-                        and t0 - self._started > 600 and t0 - float(self.cves.rec["run"].get("ts") or 0) > 6 * 3600:
-                    self.cves.start("its matches had not been checked")
-                if self.exposure.due(t0):
-                    self.exposure.start("scheduled")
-                for r in self.reviews:
-                    if r.due(t0):
-                        r.start("scheduled")
-                self.scorecard.tick(t0)
-                self.backups.tick(t0)
-                self.selfupdate.tick(t0)
-
-                if t0 - last_prune > prune_every:
-                    self.state.prune()
-                    last_prune = t0
-            except Exception as e:
-                log.exception("sweep cycle error: %s", e)
-            # answered (or lost to the error above); a 'Check now' that came in during this
-            # cycle is still asked, and the next cycle takes it
-            if forced and (self._check_asked or 0) <= t0:
+            with self._job("the sweep"):
+                snap, report, _ = await self.sweep_cycle()
+                self._start_due_audit(snap, report, t0, forced)
+                again = False
+            self._start_due_looks(t0)
+            # answered; a 'Check now' that came in during this cycle is still asked, and the
+            # next cycle takes it
+            if forced and not again and (self._check_asked or 0) <= t0:
                 self._check_asked = None
 
             # sleep until the next sweep, but wake immediately on a 'Check now'
             elapsed = time.time() - t0
-            try:
+            with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._trigger.wait(), timeout=max(1.0, interval - elapsed))
-            except asyncio.TimeoutError:
-                pass
 
     # --- one-shot for --once ----------------------------------------------
     async def once(self, run_llm: bool):
@@ -2186,6 +2272,53 @@ class Lanowl:
             report = await self.run_llm_audit(snap, report, send_digest=False, reason="--once")
         _print_table(snap, report, self.tracker.debounce_fails)
         return report
+
+
+def new_device_text(x: dict, issue: dict, mac: str, now: float) -> tuple:
+    """(what it is called, the one message) for a device new on a network. Blocks with a blank line
+    between: the header; the device (its name in bold, the severity beside it) and what is known of
+    it, a fact a line; the owl's words."""
+    maker = x.get("vendor") or ""
+    what = x.get("host") or ("a device with a private address" if maker.startswith("private")
+                             else maker or "a device with no name")
+    first, day = time.localtime(x["first_seen"]), "%Y%m%d"
+    today = time.strftime(day, first) == time.strftime(day, time.localtime(now))
+    sev = str(issue.get("severity") or "info").lower()
+    item = [f"<b>{_html(what)}</b> ({_html(x.get('ip') or '')})"
+            + (f" · <b>{_html(sev)}</b>" if sev not in ("info", "") else ""),
+            f"MAC {_html(mac)}"]
+    if x.get("site") not in (None, HOUSE):
+        item.append(f"At <b>{_html(x.get('site_name'))}</b>")
+    if x.get("guest"):
+        item.append("Guest Wi-Fi")
+    if x.get("stale"):
+        item.append("Stale ARP entry, no DHCP lease")
+    elif x.get("how") in ("arp", "scan"):
+        item.append("Fixed address, no DHCP")
+    if x.get("host") and maker:
+        item.append(f"<i>{_html(maker)}</i>")
+    item.append(f"First on the network at {time.strftime('%H:%M' if today else '%d/%m %H:%M', first)}"
+                " — never seen here before.")
+    # the owl's one text about it (its `note`); a model that wrote none still has its cause,
+    # quoted, and its advice, as two plain lines
+    note, cause, advice = (str(issue.get(k) or "").strip() for k in ("note", "root_cause", "recommendation"))
+    said = f"🦉 {_html(note)}" if note else "\n".join(
+        ([f"<blockquote>{_html(cause)}</blockquote>"] if cause else []) + ([f"→ {_html(advice)}"] if advice else []))
+    return what, (f"🆕 <b>NEW DEVICE</b> {time.strftime('%H:%M:%S', time.localtime(now))}\n\n" + "\n".join(item)
+                  + ("\n\n" + said if said else ""))
+
+
+def _log_events(events: list):
+    for e in events:
+        if e.kind == RECOVERED:
+            log.info("RECOVERED %s (down %.0fs, %d flap(s))", e.issue["device"], e.duration_s, e.flaps)
+            continue
+        # log level follows the issue's own severity: a switched-off TV is an
+        # INFO event and must not show up when grepping the log for WARNING
+        sev = e.issue.get("severity", "info")
+        emit = log.warning if sev in ("critical", "high") else log.info
+        emit("%s%s %s: %s", sev.upper(), " (still)" if e.kind == STILL else "",
+             e.issue["device"], e.issue["detail"])
 
 
 def _print_table(snap, report, debounce_fails=2):
@@ -2235,25 +2368,41 @@ def _setup_logging(cfg, level_override=None):
     lcfg = cfg.get("logging", {}) or {}
     level = level_override or lcfg.get("level", "INFO")
     handlers = []
-    logfile = lcfg.get("file")
+    logfile, why = lcfg.get("file"), ""
     if logfile:
         try:
             handlers.append(RotatingFileHandler(
                 logfile, maxBytes=int(lcfg.get("max_bytes", 5_000_000)),
                 backupCount=int(lcfg.get("backups", 3))))
-        except Exception:
-            pass
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
     if sys.stderr.isatty() or not handlers:
         handlers.append(logging.StreamHandler())
     logging.basicConfig(level=getattr(logging, str(level).upper(), logging.INFO),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=handlers)
+    if why:
+        log.warning("the log file %s cannot be written (%s): this is the only log", logfile, why)
+
+
+def _paths(args) -> tuple:
+    """--config, else LANOWL_CONFIG, else config.yaml where it runs; the same for the inventory."""
+    return (args.config or os.environ.get("LANOWL_CONFIG") or "config.yaml",
+            args.inventory or os.environ.get("LANOWL_INVENTORY") or "inventory.yaml")
+
+
+def _read(load, path: str):
+    """One of the two files, or the end, with a line that says what is wrong with it: a slip in a
+    file is not a crash."""
+    try:
+        return load(path)
+    except (OSError, ValueError) as e:
+        sys.exit(str(e))
 
 
 async def _amain(args):
-    # --config, else LANOWL_CONFIG, else config.yaml where it runs (the same for the inventory)
-    cfg = load_config(args.config or os.environ.get("LANOWL_CONFIG") or "config.yaml")
-    inv = load_inventory(args.inventory or os.environ.get("LANOWL_INVENTORY") or "inventory.yaml")
+    cfg_path, inv_path = _paths(args)
+    cfg, inv = _read(load_config, cfg_path), _read(load_inventory, inv_path)
     _setup_logging(cfg, args.log_level)
     from . import firstrun
     if firstrun.created:
@@ -2295,8 +2444,10 @@ async def _amain(args):
         if args.once:
             await lanowl.once(run_llm=not args.no_llm)
         else:
+            lanowl.stop_on_signals()
             await lanowl.loop()
     finally:
+        await lanowl.finish()
         from . import routeros
         await routeros.shared(cfg).stop()      # a clean logout, not a dropped socket
         mqtt.stop()
@@ -2305,15 +2456,17 @@ async def _amain(args):
 
 
 def checks_report(inv) -> tuple:
-    """(text, problems): a device's check that can only ever fail — a link check that names
-    no router port reads down for good. Nothing at all when every check is whole."""
-    lines = []
-    for d in inv.devices:
-        for c in d.checks or []:
-            if isinstance(c, dict) and c.get("type") == "link" and not (c.get("iface") or c.get("interface")):
-                lines.append(f"  ✗ {label(d.name, d.ip)}: a link check needs the router port it hangs off "
-                             "(`iface: ether3`); without one it reads down for good")
+    """(text, problems): what is written of a device that can only ever fail, or is not read
+    (model.device_problems). Nothing at all when every check is whole."""
+    lines = [f"  ✗ {label(d.name, d.ip)}: {why}" for d in inv.devices for why in device_problems(d)]
     return ("Checks:\n" + "\n".join(lines) if lines else ""), len(lines)
+
+
+def config_report(cfg: dict) -> tuple:
+    """(text, problems): the keys of config.yaml lanowl could not read (schema.fit). Nothing at
+    all when it read them all."""
+    lines = [f"  ✗ {key} {why}" for key, why in cfg.get("_odd") or []]
+    return ("config.yaml:\n" + "\n".join(lines) if lines else ""), len(lines)
 
 
 def check_report(cfg: dict, inv) -> tuple:
@@ -2328,7 +2481,7 @@ def check_report(cfg: dict, inv) -> tuple:
     from .shell import report as shell_report
     from .backups import report as backups_report
     from .webhook import report as webhook_report
-    for rep in (lambda: checks_report(inv), lambda: secrets_report(cfg, inv), lambda: model_report(cfg),
+    for rep in (lambda: config_report(cfg), lambda: checks_report(inv), lambda: secrets_report(cfg, inv), lambda: model_report(cfg),
                 lambda: webhook_report(cfg),
                 lambda: backups_report(cfg, inv, Access(cfg, inv)),
                 lambda: shell_report(cfg), lambda: actions_report(cfg), lambda: login_report(cfg)):
@@ -2355,12 +2508,12 @@ def _no_config(path: str) -> str:
 def _check(args) -> int:
     """`lanowl --check`: the plan for every device, read from the same files a start reads.
     1 when something is wrong, so it can gate a deploy."""
-    why = _no_config(args.config or os.environ.get("LANOWL_CONFIG") or "config.yaml")
+    cfg_path, inv_path = _paths(args)
+    why = _no_config(cfg_path)
     if why:
         print(why)
         return 1
-    cfg = load_config(args.config or os.environ.get("LANOWL_CONFIG") or "config.yaml")
-    inv = load_inventory(args.inventory or os.environ.get("LANOWL_INVENTORY") or "inventory.yaml")
+    cfg, inv = _read(load_config, cfg_path), _read(load_inventory, inv_path)
     logging.basicConfig(level=logging.ERROR)
     text, bad = check_report(cfg, inv)
     print(text)
@@ -2397,7 +2550,7 @@ def _hash_password() -> int:
 def _setup_code(args) -> int:
     """`lanowl --setup-code`: what the dashboard's first page asks for, while it has no password."""
     from .login import setup_code
-    cfg = load_config(args.config or os.environ.get("LANOWL_CONFIG") or "config.yaml")
+    cfg = _read(load_config, _paths(args)[0])
     code = setup_code(cfg)
     if code:
         print(f"The dashboard's setup code: {code[:4]}-{code[4:]}")
@@ -2440,8 +2593,8 @@ def main():
         sys.exit(_check(args))
     # a new install: lanowl writes its own files into its empty config folder (firstrun.py)
     from . import firstrun
-    cfg_path = args.config or os.environ.get("LANOWL_CONFIG") or "config.yaml"
-    firstrun.prepare(cfg_path, args.inventory or os.environ.get("LANOWL_INVENTORY") or "inventory.yaml")
+    cfg_path, inv_path = _paths(args)
+    firstrun.prepare(cfg_path, inv_path)
     why = _no_config(cfg_path)
     if why:
         sys.exit(why)

@@ -17,6 +17,12 @@ ports and logs with the logins you give lanowl.
 - **Changes need a restart** (`docker compose restart lanowl`), except `secrets.yaml`, which
   is read again when it changes.
 - `lanowl --check` reads this file the way a start does, and says what is wrong.
+- **A slip does not stop lanowl.** A key left blank is not set (`enabled:` left blank is off). A
+  value lanowl cannot read (a word where a number goes) is passed over: lanowl's own default is
+  used, and `--check` and the log name the key. What protects you takes the safe side instead:
+  `web.login`, `verify_tls` and `mqtt.tls` are switched off only by a plain `false`, and a
+  `web.host` lanowl cannot read leaves the dashboard on this machine alone. `drift: false` is short for
+  `drift: {enabled: false}`.
 
 The values below are the example's. Where leaving a key out gives something different, the
 last section says so.
@@ -125,6 +131,7 @@ cadence:
 
 The sweep and the model run on separate clocks: an audit never delays a sweep. With
 `llm_mode: times`, the audit runs at the listed times instead of every `llm_interval_s`.
+An audit abandoned after `llm_max_wall_s` still sends its digest, without the owl's words.
 A scheduled audit is skipped when nothing the owl would be told has changed since the last
 completed one (the issues, the devices down, asleep or paused, the internet, a new device, a
 log finding, a waiting proposal) and that one is under a day old, so at least one full audit

@@ -24,7 +24,7 @@ from typing import Optional
 
 from .access import LEGACY, Login
 from .checks import _exec
-from .model import is_lan
+from .model import is_lan, last_line
 
 TRY_S = 25                 # a try that has not answered by then is over, and its ssh with it
 SSH_KINDS = {"linux": "uname -sr", "openwrt": "uname -sr", "unifi": "uname -sr", "esxi": "uname -sr",
@@ -37,11 +37,6 @@ def allowed(ip: str) -> bool:
 
 def _scrub(text: str, secret: str) -> str:
     return text.replace(secret, "••••") if secret else text
-
-
-def _last(text: str) -> str:
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    return lines[-1][:200] if lines else ""
 
 
 async def _ssh(acc, ip: str, user: str, password: str, key: str, remote: str) -> dict:
@@ -61,9 +56,9 @@ async def _ssh(acc, ip: str, user: str, password: str, key: str, remote: str) ->
             b = re.search(r"board-name:\s*(.+)", out)
             what = " · ".join(x for x in (b.group(1).strip() if b else "", "RouterOS " + v.group(1) if v else "") if x)
         else:
-            what = _last(out)
+            what = last_line(out, 200)
         return {"ok": True, "what": what}
-    return {"ok": False, "said": _last(err) or _last(out) or f"ssh ended with {rc}"}
+    return {"ok": False, "said": last_line(err, 200) or last_line(out, 200) or f"ssh ended with {rc}"}
 
 
 async def _reolink(ip: str, user: str, password: str) -> dict:

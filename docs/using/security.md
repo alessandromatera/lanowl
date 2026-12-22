@@ -228,7 +228,7 @@ exposure:
   public_names: []                 # your own host names, looked at from outside
 ```
 
-After the update check, lanowl reads, read only, what decides how exposed each machine is: who
+After the update check (or at its hour, `updates.at`, when `updates` is off), lanowl reads, read only, what decides how exposed each machine is: who
 may log in and how, what listens, the firewall, which management services answer and from
 where, UPnP, an open resolver, the firmware's age; and, from the update check, the packages
 inside a Linux machine's containers ([above](#packages-inside-containers)), so that what lanowl

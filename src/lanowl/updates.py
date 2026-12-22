@@ -51,7 +51,7 @@ from .access import sudo_sh
 from .checks import _exec
 from .cves import DISTRO_BUILD, GENERIC_PRODUCTS
 from .gone import drop_rows, managed, say
-from .model import on_own_network, scan_deny, scan_state
+from .model import last_line, on_own_network, scan_deny, scan_state
 from .reboot import fmt_s, proc_uptime, routeros_field, routeros_uptime
 from .report import _html, blabel, label, plural
 from .reviews import hhmm, month_day, today_at
@@ -524,7 +524,7 @@ class Updates:
         """A Linux machine: apt, the reboot flag, its containers and what is installed in them."""
         rc, out, err = await self._shell(ip, LINUX, 60, via)
         if rc is None or "OS=" not in (out or ""):
-            return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
+            return {"error": f"cannot read it over ssh: {last_line(err) or 'no answer'}"}
         d = await self._docker(ip, via)
         if d["state"] == "ok":
             d["apps_raw"] = await self._apps_read(ip, d, via)
@@ -534,7 +534,7 @@ class Updates:
         tag = secrets.token_hex(6)
         rc, out, err = await self.a.access.ssh(ip, ex.esxi_read(tag), timeout_s=60)
         if rc is None or "VMware" not in (out or ""):
-            return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
+            return {"error": f"cannot read it over ssh: {last_line(err) or 'no answer'}"}
         f = ex.parse_esxi(out, tag)
         return {"kind": "esxi", **f, **(await ex.patch_level(self._http, self.rec, f["version"], f["build"]))}
 
@@ -568,7 +568,7 @@ class Updates:
         of the latest release for a given board: the security review judges the age (exposure.py)."""
         rc, out, err = await self.a.access.ssh(ip, OPENWRT, timeout_s=30)
         if rc is None or "DISTRIB" not in (out or ""):
-            return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
+            return {"error": f"cannot read it over ssh: {last_line(err) or 'no answer'}"}
         return {"kind": "openwrt", **parse_openwrt(out)}
 
     async def _read_unifi(self, ip: str, via: str) -> dict:
@@ -577,7 +577,7 @@ class Updates:
         rc, out, err = await self.a.access.ssh(ip, UNIFI, timeout_s=30)
         f = parse_unifi(out) if rc == 0 else {}
         if not f.get("os"):
-            return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
+            return {"error": f"cannot read it over ssh: {last_line(err) or 'no answer'}"}
         return {"kind": "unifi", **f}
 
     async def _read_routeros(self, ip: str, via: str) -> dict:
@@ -586,7 +586,7 @@ class Updates:
             user_suffix="+ct", timeout_s=30)
         f = parse_routeros(out) if rc == 0 else {}
         if not f.get("installed"):
-            return {"error": f"cannot read it over ssh: {_last(err) or 'no answer'}"}
+            return {"error": f"cannot read it over ssh: {last_line(err) or 'no answer'}"}
         latest = await self._mikrotik_latest(f["installed"], f["channel"])
         sec = []
         if ros_newer(latest, f["installed"]):
@@ -664,7 +664,7 @@ class Updates:
             rc, out, err, got = None, "", type(e).__name__, {}
         for cid, rt in targets:
             got.setdefault(cid, {"runtime": rt, "projects": [], "pkgs": [], "nr": [], "ports": None,
-                                 "done": False, "said": [_last(err) or "no answer"], "cut": False})
+                                 "done": False, "said": [last_line(err) or "no answer"], "cut": False})
         return got
 
     async def _apps(self, raws: dict, before: dict, kept: frozenset = frozenset()):
@@ -1063,8 +1063,8 @@ class Updates:
             n[k] = n.get(k, 0) + 1
         cves = sum(v for k, v in n.items() if k != "ref")
         parts = [f"{n[k]} {one if n[k] == 1 else many}" for k, one, many in self.CVE_WORDS if n.get(k)]
-        return (f"none of its {cves} CVE match{'' if cves == 1 else 'es'} ≥ CVSS {CVSS_PAGE:g} applies"
-                if not n.get("applies") else f"{cves} CVE match{'' if cves == 1 else 'es'}") + \
+        return (f"none of its {plural(cves, 'CVE match')} ≥ CVSS {CVSS_PAGE:g} applies"
+                if not n.get("applies") else f"{plural(cves, 'CVE match')}") + \
             (f" — {', '.join(parts)}" if parts else "") + \
             (f"; {n['ref']} exploit reference{'' if n['ref'] == 1 else 's'} without a CVE id" if n.get("ref") else "")
 
@@ -1201,7 +1201,7 @@ class Updates:
             timeout_s=3600)
         s = self.rec["scan"]
         if rc is None or rc != 0 or "<nmaprun" not in (out or ""):
-            s.update(ts=t0, error=f"nmap failed: {_last(err) or f'rc {rc}'}")
+            s.update(ts=t0, error=f"nmap failed: {last_line(err) or f'rc {rc}'}")
             self._save()
             log.warning("updates: the scan failed: %s", s["error"])
             return s
@@ -1245,7 +1245,7 @@ class Updates:
                 "apt-get update -q >/dev/null 2>&1; true", 300, root_cmd=True)
         rc, out, err = await self._remote(ip, LINUX, 60)
         if rc is None or "OS=" not in (out or ""):
-            return {"ok": False, "note": f"cannot read {name} over ssh: {_last(err) or 'no answer'}"}
+            return {"ok": False, "note": f"cannot read {name} over ssh: {last_line(err) or 'no answer'}"}
         f = parse_linux(out)
         # what the page listed (the morning's reading), then the row brought up to date: an
         # unattended upgrade half an hour after the morning check would otherwise leave the
@@ -1337,7 +1337,7 @@ class Updates:
         m = re.search(r"RC=(\d+)", out or "")
         if rc is None or not m:
             return {"ok": False, "ran": rc is not None,
-                    "error": f"the upgrade did not report back: {_last(err) or f'rc {rc}'}"}
+                    "error": f"the upgrade did not report back: {last_line(err) or f'rc {rc}'}"}
         _, out2, _ = await self._remote(ip, LINUX, 60)
         if "OS=" not in (out2 or ""):
             # apt's own end is known, what it left is not: no count is made up
@@ -1519,9 +1519,9 @@ class Updates:
                     return f
             elif rc == 255 and self._hostkey_changed(ip):
                 # no use asking again until the owner accepts the new key
-                return {**f, "timeout": True, "hostkey": True, "error": _last(err)}
+                return {**f, "timeout": True, "hostkey": True, "error": last_line(err)}
             if time.time() - t0 > wait_s:
-                return {**f, "timeout": True, "error": _last(err)}
+                return {**f, "timeout": True, "error": last_line(err)}
             await asyncio.sleep(ROS_POLL_S)
 
     def _hostkey_changed(self, ip: str) -> bool:
@@ -1976,9 +1976,6 @@ def tg_items(fs: list) -> str:
             blocks.append("• " + item)
     return "\n\n".join(blocks)
 
-
-def _last(text: str) -> str:
-    return ((text or "").strip().splitlines() or [""])[-1][:160]
 
 
 def _ros_log_says(before: Optional[list], after: Optional[list]) -> str:

@@ -14,6 +14,7 @@ import math
 import time
 from typing import Optional, Tuple
 
+DAY_S = 86400.0
 _ZENITH = 90.833   # official sunrise/sunset zenith, degrees
 
 
@@ -49,26 +50,32 @@ def _sun_event_utc_hours(y: int, m: int, d: int, lat: float, lon: float, rising:
     return (t_mean - lng_hour) % 24.0
 
 
+def _solar_day(ts: float, lat: float, lon: float) -> tuple:
+    """(sunrise_epoch, sunset_epoch) of the solar day `ts` is in: the sunrise before and the
+    sunset after the noon nearest to it. By the sun's noon at that longitude, not by a calendar
+    date: far from Greenwich one of the two falls on another UTC day (a Californian sunset is
+    past midnight there). "polar_day" or "polar_night" in place of one that does not happen."""
+    noon = (12.0 - lon / 15.0) * 3600.0
+    noon += round((ts - noon) / DAY_S) * DAY_S
+    d = time.gmtime(noon)
+    midnight_utc = calendar.timegm((d.tm_year, d.tm_mon, d.tm_mday, 0, 0, 0))
+    rise, sets = (_sun_event_utc_hours(d.tm_year, d.tm_mon, d.tm_mday, lat, lon, rising) for rising in (True, False))
+    return (rise if isinstance(rise, str) else noon - (noon - midnight_utc - rise * 3600.0) % DAY_S,
+            sets if isinstance(sets, str) else noon + (midnight_utc + sets * 3600.0 - noon) % DAY_S)
+
+
 def sun_times(ts: float, lat: float, lon: float) -> Tuple[Optional[float], Optional[float]]:
-    """(sunrise_epoch, sunset_epoch) for the LOCAL calendar date of `ts`.
-    A None means the sun never rises/sets that day (polar latitudes only)."""
-    lt = time.localtime(ts)
-    y, m, d = lt.tm_year, lt.tm_mon, lt.tm_mday
-    midnight_utc = calendar.timegm((y, m, d, 0, 0, 0))
-    out = []
-    for rising in (True, False):
-        uth = _sun_event_utc_hours(y, m, d, lat, lon, rising)
-        out.append(None if isinstance(uth, str) else midnight_utc + uth * 3600.0)
-    return out[0], out[1]
+    """_solar_day, with None for a sun that does not rise or set that day."""
+    rise, sets = _solar_day(ts, lat, lon)
+    return None if isinstance(rise, str) else rise, None if isinstance(sets, str) else sets
 
 
 def is_pv_night(ts: float, lat: float, lon: float, margin_min: float = 60.0) -> bool:
     """True when PV-powered gear is expected to be offline: from `margin` before
     sunset until `margin` after sunrise the next morning."""
-    sunrise, sunset = sun_times(ts, lat, lon)
-    if sunrise is None or sunset is None:
-        # polar edge cases: no sunrise -> permanent night; no sunset -> permanent day
-        return sunrise is None
+    sunrise, sunset = _solar_day(ts, lat, lon)
+    if isinstance(sunrise, str) or isinstance(sunset, str):
+        return "polar_night" in (sunrise, sunset)
     m = margin_min * 60.0
     return ts < sunrise + m or ts > sunset - m
 
@@ -81,9 +88,8 @@ def is_solar_day(ts: float, lat: float, lon: float, margin_min: float = 45.0) ->
     windows are generous, so each kind of device is only expected to answer in the
     solid middle of its own on-period. A twilight switch trips on falling light, not
     on the almanac, so the hour around each edge belongs to neither."""
-    sunrise, sunset = sun_times(ts, lat, lon)
-    if sunrise is None or sunset is None:
-        # polar edge cases: no sunset -> permanent day; no sunrise -> permanent night
-        return sunset is None
+    sunrise, sunset = _solar_day(ts, lat, lon)
+    if isinstance(sunrise, str) or isinstance(sunset, str):
+        return "polar_day" in (sunrise, sunset)
     m = margin_min * 60.0
     return sunrise - m <= ts <= sunset + m

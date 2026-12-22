@@ -52,6 +52,8 @@ import time
 import urllib.parse
 from typing import Optional
 
+from .model import parse_json
+
 log = logging.getLogger("lanowl.containers")
 
 # --- reading the machine ---------------------------------------------------------------------------
@@ -131,7 +133,7 @@ def parse_docker(out: str) -> dict:
             reason = _text(reason)
         elif k in ("CT", "IMG"):
             try:
-                j = json.loads(v)
+                j = parse_json(v)
             except ValueError:
                 continue
             if isinstance(j, dict):
@@ -613,7 +615,7 @@ class Lookups:
         if st != 200:
             return ""
         try:
-            j = json.loads(data)
+            j = parse_json(data)
         except ValueError:
             return ""
         tok = (j.get("token") or j.get("access_token")) if isinstance(j, dict) else ""
@@ -643,7 +645,7 @@ class Lookups:
         if DIGEST.fullmatch(ref) and ref != dg:
             return "", None, "the registry's answer did not match its digest"
         try:
-            j = json.loads(data)
+            j = parse_json(data)
         except ValueError:
             return "", None, "the registry's answer was not readable"
         return (dg, j, "") if isinstance(j, dict) else ("", None, "the registry's answer was not readable")
@@ -679,7 +681,7 @@ class Lookups:
             why = "" if st == 200 else _why(st)
             if st == 200 and "sha256:" + hashlib.sha256(blob).hexdigest() == cfg:
                 try:
-                    cj = json.loads(blob)
+                    cj = parse_json(blob)
                     conf = (cj.get("config") if isinstance(cj, dict) else None) or {}
                     labels = conf.get("Labels") if isinstance(conf, dict) else None
                     version = clean_version((labels or {}).get(L_VERSION)) if isinstance(labels, dict) else ""
@@ -701,7 +703,7 @@ class Lookups:
             if st != 200:
                 return out, _why(st)
             try:
-                j = json.loads(data)
+                j = parse_json(data)
             except ValueError:
                 return out, "the registry's answer was not readable"
             page = [t for t in (j.get("tags") or []) if isinstance(t, str)] if isinstance(j, dict) else []
@@ -743,7 +745,7 @@ async def osv_vulns(post, eco: str, pkg: str, version: str) -> tuple:
         if st != 200:
             return None, "OSV did not answer"
         try:
-            j = json.loads(data)
+            j = parse_json(data)
         except ValueError:
             j = None
         if not isinstance(j, dict):
@@ -1105,7 +1107,7 @@ def parse_state(out: str) -> list:
         if not line.startswith("S="):
             continue
         try:
-            j = json.loads(line[2:])
+            j = parse_json(line[2:])
         except ValueError:
             continue
         if isinstance(j, dict) and isinstance(j.get("id"), str) and re.fullmatch(r"[0-9a-f]{12,64}", j["id"]):

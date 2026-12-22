@@ -59,7 +59,6 @@ import re
 import secrets
 import shlex
 import time
-import xml.etree.ElementTree as ET
 from typing import Optional
 
 from . import containers as ct, probes
@@ -69,7 +68,7 @@ from .login import who_words
 from .reboot import Rebooter
 from .report import PROPOSAL_MARK, _html, blabel, label, plural
 from .reviews import MODEL_MAX
-from .sinks import TelegramRejected, telegram_call, telegram_direct, telegram_edit
+from .sinks import TelegramRejected, telegram_direct, telegram_edit
 from .model import on_main_lan, on_own_network, scan_choice
 
 log = logging.getLogger("lanowl.actions")
@@ -1632,7 +1631,7 @@ class Actions:
             why = {"time": "time up", "budget": "every check used", "owner": "ended by the owner",
                    "restart": "lanowl restarted"}.get(o.get("ended"), o.get("ended") or "closed")
             return (f"approved on {by} at {_hm(p['decided_ts'])}, closed at {_hm(p['done_ts'])} "
-                    f"({why}) after {n} check{'s' if n != 1 else ''}")
+                    f"({why}) after {plural(n, 'check')}")
         if st == "running" and p.get("queued"):
             return f"approved on {by} at {_hm(p['decided_ts'])}, {self._queue_words(p)}"
         if st == "running":

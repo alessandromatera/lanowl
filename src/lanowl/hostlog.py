@@ -53,6 +53,7 @@ from . import access
 from .checks import _exec
 from .logqueue import KEEP_S, LogQueue
 from .mask import mask_log
+from .model import last_line
 from .prompts import CALL_SUMMARY
 from .records import kept_lines
 from .report import _html, blabel, plural
@@ -455,7 +456,7 @@ class HostLogWatcher:
 
     async def _ssh(self, h: _Host, remote: str) -> Optional[str]:
         rc, out, err = await self._run(h, remote)
-        h.ok, h.last_error = rc == 0, "" if rc == 0 else _last(err)
+        h.ok, h.last_error = rc == 0, "" if rc == 0 else last_line(err, none="no answer")
         if rc != 0:
             log.warning("host-log: %s ssh rc=%s: %s", h.ip, rc, h.last_error)
             return None
@@ -1098,7 +1099,7 @@ class HostLogWatcher:
         cmd += f" | tail -n {limit + 20}; true"
         rc, out, err = await self._run(h, cmd)
         if rc != 0:
-            return {"error": f"could not read {h.name}'s log: {_last(err)}"}
+            return {"error": f"could not read {h.name}'s log: {last_line(err, none="no answer")}"}
         lines = [ln for ln in out.splitlines()
                  if ln.strip() and not ln.startswith("-- ") and not self._is_ours(ln, h)]
         lines = [_local_ts(mask_log(ln))[:240] for ln in lines[-limit:]]
@@ -1114,5 +1115,3 @@ class HostLogWatcher:
                             if len(lines) == limit else ""))}
 
 
-def _last(text: str) -> str:
-    return ((text or "").strip().splitlines() or ["no answer"])[-1][:160]
