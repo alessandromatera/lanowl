@@ -88,8 +88,8 @@ device, and nothing that changes a device runs without your button.
 - Each finding has a written fix for that machine: the steps in an order that cannot lock you
   out, how to check it, how to undo it. You apply it; nothing runs.
 - The auth logs of your Linux machines every two minutes, and the router's log: a burst of
-  failed logins, a login from an address you do not trust, a flood of connections is an
-  alert at once.
+  failed logins, a flood of connections, or a login to your public server from an address you
+  do not trust is an alert at once.
 - What changed since yesterday: a firewall rule, a user, an ssh key, a port forward, a
   crontab, a VPN peer, with the owl's word on how risky it is.
 - A monthly vulnerability scan of the devices you pick, on every site. Each CVE it matches is
@@ -362,7 +362,8 @@ puts the owl to sleep.
 
 ## Safety
 
-- Read-only unless you press a button; actions are a fixed catalog, validated before they run.
+- Read-only unless you press a button. Actions are a fixed catalog, validated before they run; a
+  command the owl writes itself is shown to you first, unless it only reads.
 - The model never sees a password; logins reach ssh through `SSH_ASKPASS`, never argv.
 - The model's shells are sandboxes beside lanowl, with no key, no config and no state; their
   walls are proven before the tool is offered.

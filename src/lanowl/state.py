@@ -224,18 +224,6 @@ class StateStore:
     def seen_count(self, site: str = "home") -> int:
         return self.conn.execute("SELECT COUNT(*) c FROM seen WHERE site=?", (site,)).fetchone()["c"]
 
-    def seen_first(self, macs, site: str = "home") -> dict:
-        """{MAC: first_seen} — when each of these was first seen on that site."""
-        macs = sorted({str(m or "").upper() for m in macs if m})
-        out = {}
-        for i in range(0, len(macs), 500):
-            part = macs[i:i + 500]
-            for r in self.conn.execute(
-                    f"SELECT mac, first_seen FROM seen WHERE site=? AND mac IN ({','.join('?' * len(part))})",
-                    [site] + part).fetchall():
-                out[r["mac"]] = r["first_seen"]
-        return out
-
     def seen_all(self, site: Optional[str] = None) -> list:
         """Every device ever seen — on one site, or all of them — newest first."""
         q = "SELECT site, mac, first_seen, last_seen, ip, host, how, heard FROM seen"

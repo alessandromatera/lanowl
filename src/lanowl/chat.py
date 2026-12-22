@@ -600,7 +600,7 @@ class Chat:
             notes.append(f"<i>Handled by you this week: {handled}.</i>")
         x = self.a.exposure.view()
         if x.get("reviewed"):
-            notes.append(f"<i>The owl's review {_clock(x['reviewed'])}: {_html(x.get('summary') or '')}</i>")
+            notes.append(f"<i>The owl's review {_clock(x['reviewed'], time.time())}: {_html(x.get('summary') or '')}</i>")
         if notes:
             blocks.append("\n".join(notes))
         return "\n\n".join(blocks)

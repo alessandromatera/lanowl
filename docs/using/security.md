@@ -228,6 +228,9 @@ exposure:
   public_names: []                 # your own host names, looked at from outside
 ```
 
+One of your `public_names` that leads to a private address from inside your network is shown as
+"not requested": lanowl asks only what answers on the internet.
+
 After the update check (or at its hour, `updates.at`, when `updates` is off), lanowl reads, read only, what decides how exposed each machine is: who
 may log in and how, what listens, the firewall, which management services answer and from
 where, UPnP, an open resolver, the firmware's age; and, from the update check, the packages
@@ -274,8 +277,9 @@ opens it adds the machine to their own network.
 The owl reads it all and names each problem with one of a fixed set of checks (ssh accepts
 passwords, a management service exposed, a firmware out of support, and so on), so the same
 problem keeps the same name every day. That is what lets you **Accept** it once, with a note.
-It is accepted until you undo it, or until the problem has been gone for three reviews. The
-review's summary leaves it out; the Security tab folds what you accepted into one line, grouped by
+It is accepted until you undo it, or until the problem has been gone for three reviews. A machine
+that could not be read keeps its findings, marked "kept from an earlier review": not read is not
+fixed. The review's summary leaves out what you accepted; the Security tab folds what you accepted into one line, grouped by
 kind, and each one's **Undo** is on its device's sheet.
 
 Pages start from `page_from` (watch what it finds for a couple of weeks first), and then
@@ -322,10 +326,11 @@ hostlog:
 ```
 
 For Linux machines with `manage: [logs]` (by lanowl's key), lanowl reads the auth log every two
-minutes: ssh logins, failed passwords, invalid users, sudo, and kernel warnings. A burst of
-failed logins, a login from an address you do not trust (`logs.trusted`), or a flood of
-connections is an alert at once, without waiting for the model; the owl reads the lines no rule
-explains. lanowl's own logins are recognised by user and address, so they are never mistaken
+minutes: ssh logins, failed passwords, invalid users, sudo, and kernel warnings. Two things are
+an alert at once, without waiting for the model: a burst of failed logins or a flood of
+connections. On a machine on the internet (`logs.public`), where failed logins never stop, a
+burst is not news: there, a login that worked from an address you do not trust (`logs.trusted`)
+is the alert. The owl reads the lines no rule explains. lanowl's own logins are recognised by user and address, so they are never mistaken
 for someone else. The router's log is read the same way.
 
 Every device with `manage: [logs]` — a MikroTik access point, OpenWrt, UniFi, ESXi, a Linux
@@ -360,6 +365,9 @@ actions, conversations, dismissals, pauses), its secrets, and the config it runs
 
 > **Not encrypted.** The backups hold your network's passwords and keys in the clear. Keep the
 > store's path as private as `secrets.yaml`.
+
+A copy that came out empty or was cut short is a failure, never a backup. One that went well but
+could not take everything (a path that is not there) says what is missing.
 
 One message when a monthly run had a failure, or when a machine has had no good backup for two
 months. **Back up everything now** on the Maintenance tab, `/backups` on Telegram.

@@ -104,8 +104,9 @@ only applies what a save already confirmed. Telegram is not told.
 Nothing is lost: open incidents and what Telegram was already told about them, paused devices,
 names, the model's switch, logins (nobody is logged out), proposals waiting for you, the
 login's lock, the history and the Timeline. The one thing it stops is an answer the owl is
-writing at that moment: the sheet says so when there is one, and you ask again once lanowl is
-back. It waits while an action, a backup or a device's reboot is running, and says which.
+writing at that moment, with the command or the investigation session that answer was waiting
+for: the sheet says so when there is one, and you ask again once lanowl is back. It waits while
+an action, a backup or a device's reboot is running, and says which.
 
 ## lanowl's own updates
 

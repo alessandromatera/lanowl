@@ -116,6 +116,34 @@ def mask_secrets(text: str, also=()) -> str:
     return _HASH_RE.sub("$***", text)
 
 
+# "name":"v", as JSON in a command line: quoted, so no `NOPASSWD: ALL` is one
+_JSON_RE = re.compile(r"(?i)((\\?[\"'])" + _WORDS + r"\2[ \t]*:[ \t]*\2)((?:(?!\2).)+)")
+# RouterOS names here WHOSE key is trusted, not a key
+_KEY_NAMES = re.compile(r"^/(?:ip[ /]ipsec|user[ /]ssh-keys)\b")
+
+
+def mask_settings(text: str) -> str:
+    """mask_secrets for a machine's configuration, which is compared from one day to the next: only
+    a value SET by a secret's name (`DB_PASSWORD=v`, `--password v`, `"password":"v"`) or sent as a
+    login. Not `name: v`, which in sudo's rules is `NOPASSWD: ALL`, nor a public key: those are the
+    change somebody has to see."""
+    return "\n".join(map(_mask_setting, text.split("\n")))
+
+
+def _mask_setting(text: str) -> str:
+    names = bool(_KEY_NAMES.match(text))
+
+    def hide(m) -> str:
+        name = m.group(1).lower()
+        return m.group(0) if "public" in name or names and name.rstrip("= ").endswith("key") else _hide(m)
+    text = _URL_RE.sub(lambda m: m.group(1) + "***", text)
+    text = _AUTH_RE.sub(lambda m: m.group(1) + "***", text)
+    for rx in (_ENV_RE, _ENV1_RE, _FLAGS_RE):
+        text = rx.sub(r"\1***", text)
+    text = _JSON_RE.sub(lambda m: m.group(0) if "public" in m.group(1).lower() else m.group(1) + "***", text)
+    return _FLAG_RE.sub(hide, _SET_RE.sub(hide, text))
+
+
 def mask_log(line: str) -> str:
     """mask_secrets for a line of a log. A sudo line's PWD= is the folder the command ran in, and
     that is worth reading: it stays."""

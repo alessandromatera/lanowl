@@ -91,7 +91,8 @@ its start time, an incident you were already told about is not announced again, 
 digest does not repeat itself. Messages that could not be sent are still in the outbox and go
 out when they can. Paused devices stay paused, the model's switch keeps its position,
 proposals still waiting for you keep their buttons until they expire, browsers stay logged in,
-and a locked login stays locked.
+and a locked login stays locked. Two things end with a restart, because the answer that asked for
+them is gone: a command the owl wrote that waits for you, and an open investigation session.
 
 lanowl is pre-alpha: read the release notes before upgrading, and keep `backups.self` on, so its
 own state can be put back.

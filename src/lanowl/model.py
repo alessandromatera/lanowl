@@ -85,9 +85,6 @@ class Inventory:
     def get(self, ip: str) -> Optional[Device]:
         return self.by_ip.get(ip)
 
-    def in_group(self, group: str) -> list:
-        return [d for d in self.devices if d.group == group]
-
 
 _RESERVED = {"ip", "name", "group", "criticality", "checks", "note"}
 

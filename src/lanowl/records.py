@@ -28,6 +28,7 @@ import time
 from typing import Optional
 
 from .actions import CATALOG
+from .mask import mask_settings
 from .seclog import SecLog
 from .report import label
 
@@ -146,6 +147,7 @@ _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
 
 
 def scrub(text: str) -> str:
+    text = mask_settings(text)
     for rx, sub in _SECRETS:
         text = rx.sub(sub, text)
     return text

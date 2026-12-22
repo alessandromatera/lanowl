@@ -1102,7 +1102,9 @@ class HostLogWatcher:
             return {"error": f"could not read {h.name}'s log: {last_line(err, none="no answer")}"}
         lines = [ln for ln in out.splitlines()
                  if ln.strip() and not ln.startswith("-- ") and not self._is_ours(ln, h)]
-        lines = [_local_ts(mask_log(ln))[:240] for ln in lines[-limit:]]
+        # again on the masked text: a line found by what is masked would confirm a guess at it
+        lines = [ln for ln in map(mask_log, lines) if search.lower() in ln.lower()]
+        lines = [_local_ts(ln)[:240] for ln in lines[-limit:]]
         return {"host": f"{h.name} ({h.ip})", "window": f"last {mins / 60:g}h",
                 "unit": unit or "all", "search": search or None,
                 "noise": ("included" if noise or not h.public else

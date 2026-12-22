@@ -66,7 +66,7 @@ The answer waits with it, up to 5 minutes, and gets the output when you approve.
 | kind | Takes | Read-only, at once |
 |---|---|---|
 | `openwrt`, `linux`, `unifi`, `esxi`, a profile | a shell command, as the device's login | one program in a known reading form, plain words: `iwinfo`, `iw dev`, `ubus call … status/dump/info`, `uci show`, `ip route` / `ip addr` / `ip link` (show), `logread -e …`, `journalctl` (no follow), `systemctl status`, `cat` of the state under `/proc/net`, `/sys`, `/var/log`, `/etc/config`, `ping -c` (10 at most), `esxcli … list/get`, `docker ps/logs/inspect`, and the like |
-| `mikrotik` | a RouterOS command | any `print`, `export`, `monitor … once`, a `ping` or `traceroute` with `count=`; never a file, `follow` or `show-sensitive` |
+| `mikrotik` | a RouterOS command | any `print`, `export`, `monitor … once`, a `ping` or `traceroute` with `count=`; never a file, `follow`, `show-sensitive`, the SNMP communities or a filter on a secret field |
 | `reolink` | an API command and its JSON param | its `Get…` commands |
 | `homeassistant` | `METHOD /api/…` and a JSON body | `GET` |
 | `shelly` | an RPC method (`Wifi.GetStatus`) or a Gen1 path | `…Get…` and `…List…` methods; `/status`, `/settings`, `/shelly` |
@@ -79,7 +79,7 @@ With actions switched off (`actions.enabled: false`) only the read-only list run
 
 | Feature | What lanowl does | Switch in config.yaml |
 |---|---|---|
-| `logs` | Reads its own log every hour, with one login: the routine is dropped (Wi-Fi clients, DHCP, lanowl's own logins), and the owl says something only when it is not normal — a power cut, a link that flaps, a disk error, a login that does not fit. A Linux machine by lanowl's key: its auth log every two minutes too (failed-login bursts, logins from unknown places, connection floods; `hostlog.enabled`). | `devwatch.enabled` |
+| `logs` | Reads its own log every hour, with one login: the routine is dropped (Wi-Fi clients, DHCP, lanowl's own logins), and the owl says something only when it is not normal — a power cut, a link that flaps, a disk error, a login that does not fit. A Linux machine by lanowl's key: its auth log every two minutes too (failed-login bursts, connection floods and, on a machine with `public`, logins from unknown places; `hostlog.enabled`). | `devwatch.enabled` |
 | `updates` | Checks its updates every morning. A security update waiting two days, or a reboot pending three, gets one message. | `updates.enabled` |
 | `upgrade` | May propose installing them. With backups on for that machine, it is backed up first, and a failed backup stops the update. | `actions.enabled` |
 | `reboot` | May propose a reboot. Its alerts, and those of the devices on its Wi-Fi or listed in `also_hold`, are held while it restarts. | `actions.enabled` |

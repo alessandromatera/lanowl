@@ -49,7 +49,9 @@ HTTP or SNMP.
 
 Only what you approve, with a button on Telegram or a confirm on the dashboard. Actions are
 off until you switch them on, and can run in shadow mode, which only records what would have
-run. The model never writes a command: it picks an action from a fixed list.
+run. The owl picks an action from a fixed list. It can
+also write a command for one device: it runs by itself only when it is on lanowl's read-only list,
+and waits for your approval, showing the exact command, when it is not.
 
 ### Is it a Home Assistant add-on?
 

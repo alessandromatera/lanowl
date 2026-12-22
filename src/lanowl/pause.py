@@ -144,10 +144,6 @@ def intervals(events: list, current: Optional[dict] = None,
     return out
 
 
-def paused_at(iv: dict, ip: str, ts: float) -> bool:
-    return any(a <= ts <= b for a, b in iv.get(ip, ()))
-
-
 def overlaps(iv: dict, ip: str, a: float, b: float) -> bool:
     """Did any pause of `ip` touch the span a..b? An outage the owner paused part-way
     through was, by their word, the device being off on purpose."""

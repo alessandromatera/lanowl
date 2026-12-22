@@ -635,12 +635,6 @@ def plural(n, word: str, many: str = "") -> str:
     return f"{n} {many or (word + 'es' if word.endswith(('s', 'x', 'ch', 'sh')) else word + 's')}"
 
 
-def format_critical(device_name: str, ip: str, detail: str, snapshot: Snapshot) -> str:
-    when = time.strftime("%H:%M:%S", time.localtime(snapshot.ts))
-    who = blabel(device_name, ip, _label_index(snapshot))
-    return f"{_EMOJI['critical']} <b>CRITICAL</b> {when}\n{who}\n{_html(detail)}"     # names inside: escaped
-
-
 def format_recovery(device_name: str, ip: str, kind: str = "down", idx=None, detail: str = "") -> str:
     if kind in ("wan-path", "wan-link"):
         return f"{_EMOJI['ok']} RECOVERED\nInternet is back on the MAIN link"

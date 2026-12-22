@@ -167,7 +167,7 @@ A feature's options sit under its own name on the device:
 | `reboot.ha_button` | Reboot it by pressing a Home Assistant button entity, such as its smart plug's. |
 | `logs.about` | A sentence for the owl about what this machine is. |
 | `logs.public` | It is on the internet: the scanners' constant knocking is filtered out. Linux by lanowl's key, in the two-minute auth log (`hostlog`). |
-| `logs.trusted` | Networks a login may come from without being news. Linux by lanowl's key, in the two-minute auth log (`hostlog`); the hourly read of the other devices leaves logins to the owl. |
+| `logs.trusted` | With `public`: networks a login may come from without being news. Linux by lanowl's key, in the two-minute auth log (`hostlog`); the hourly read of the other devices leaves logins to the owl. |
 
 A reboot through a Home Assistant button works for any device, but it still needs a `kind`
 (`generic` is enough), `manage: [reboot]`, and Home Assistant's address and token

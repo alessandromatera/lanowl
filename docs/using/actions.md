@@ -107,8 +107,8 @@ device kind's read-only list comes to you first, with the command itself:
 ```
 
 Approved, it runs exactly as written, as the device's login, and its output goes back to the
-owl's answer, which waits for it. Unanswered after 5 minutes, or when you stop the answer, it
-expires and nothing can run it later. These are not the catalog's actions: no device or group
+owl's answer, which waits for it. Unanswered after 5 minutes, when you stop the answer, or
+when lanowl restarts, it expires and nothing can run it later. These are not the catalog's actions: no device or group
 deny list applies, because you read the command itself. At most 3 an answer.
 
 ## Investigation sessions

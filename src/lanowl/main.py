@@ -96,7 +96,7 @@ WAN_KEY = "__wan__"
 WATCHER_OWNED_KINDS = ("wan", "wan-path")
 
 # Issue kinds that never trigger the LLM incident triage. Their alert and recovery text is
-# already fully deterministic (format_critical / format_recovery), so the model adds nothing —
+# already fully deterministic (format_alerts), so the model adds nothing —
 # and the audit is awaited inside the sweep loop, so running it here stalls every sweep for
 # the length of a cold model load. That stall lands exactly when the next sweep needs to run
 # to notice the WAN is back, which turned every WAN blip into a multi-minute 'outage'.

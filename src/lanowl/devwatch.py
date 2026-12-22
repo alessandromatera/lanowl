@@ -714,10 +714,6 @@ def in_window(window, minute: int) -> bool:
     return (minute - (a - (total - span) / 2)) % 1440 <= total
 
 
-def hours_words(window) -> str:
-    return f"{_hm(window[0])}–{_hm(window[1])}" if window else ""
-
-
 def _line_tags(line: str) -> list:
     """The tags a line reaches the owl with ("[link] ..."); tags_of for one that has no prefix."""
     m = _PREFIX.match(line or "")

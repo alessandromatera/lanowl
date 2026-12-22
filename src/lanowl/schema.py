@@ -129,8 +129,8 @@ _ON, _OFF = ("true", "yes", "on", "1"), ("false", "no", "off", "0")
 def _as(v, ex, path: tuple) -> tuple:
     """(the value as its key is read, "") — or (None, what it should be). `ex`: the example's."""
     if isinstance(ex, dict):
-        if isinstance(v, bool) and ("enabled" in ex or path[:2] == ("actions", "catalog")):
-            return {"enabled": v}, ""                    # `drift: false`, `nmap_scan: false`
+        if isinstance(v, bool) and "enabled" in ex:
+            return {"enabled": v}, ""                    # `drift: false`
         return (v, "") if isinstance(v, dict) else (None, "a section with keys of its own")
     if isinstance(ex, bool):
         word = str(v).strip().lower()
@@ -166,6 +166,17 @@ def _as(v, ex, path: tuple) -> tuple:
     return str(v) if PATHS.search(path[-1]) else v, ""
 
 
+def _action(v) -> tuple:
+    """An action of actions.catalog, (as it is read, whether its switch could be read): `reboot: off`,
+    or `reboot: {enabled: "off"}`. An action is on unless switched off, so a switch lanowl cannot read
+    is off."""
+    if isinstance(v, dict) and "enabled" not in v:
+        return v, True
+    said = v["enabled"] if isinstance(v, dict) else v
+    word = "off" if said is None else str(said).strip().lower()
+    return {**(v if isinstance(v, dict) else {}), "enabled": word in _ON}, word in _ON + _OFF
+
+
 def fit(cfg: dict) -> list:
     """config.yaml's data made what its readers expect, in place: a key left blank is not set, a
     number in quotes is a number, one value where a list goes is a list of one. What cannot be read
@@ -184,6 +195,11 @@ def fit(cfg: dict) -> list:
                     del data[k]
                 else:
                     data[k] = type(blank)(blank)
+            elif path == ("actions", "catalog"):
+                data[k], read = _action(data[k])
+                if not read:
+                    odd.append((".".join(p), "should be true, false or a section with keys of its own: it is off"))
+                walk(data[k], ex.get(k) or {}, p)
             elif p not in FREE and k in ex:
                 v, should = _as(data[k], ex[k], p)
                 if should and p in GUARDS:

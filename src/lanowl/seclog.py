@@ -112,10 +112,6 @@ class SecLog:
         self._save()
         return True
 
-    def sev_of(self, item_id: str) -> str:
-        it = self._get(item_id)
-        return it["sev"] if it else ""
-
     # --- the owner --------------------------------------------------------------------------
     def handle(self, item_id: str, pick: str = "", note: str = "", by: str = "dashboard") -> dict:
         it = self._get(item_id)

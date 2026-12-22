@@ -165,8 +165,8 @@ def clean_export(text: str) -> str:
 _COUNTER = re.compile(r"\bcounter packets \d+ bytes \d+")
 
 
-def _same(text: str) -> str:
-    return text
+def clean_profile(text: str) -> str:
+    return scrub(str(text or ""))
 
 
 def clean_linux(text: str) -> str:
@@ -174,7 +174,7 @@ def clean_linux(text: str) -> str:
 
 
 # how a kept snapshot is cleaned again before it is compared: a better cleaner is no change
-CLEAN = {"routeros": clean_export, "linux": clean_linux, "profile": _same}
+CLEAN = {"routeros": clean_export, "linux": clean_linux, "profile": clean_profile}
 
 
 def section_of(line: str, kind: str, header: str = "") -> str:
@@ -302,7 +302,7 @@ class ConfigWatch(Review):
                 return {"ok": True, "kind": "routeros", "text": clean_export(out)}
             if via == "profile":                      # the owner's own kind (kinds.py)
                 ok, v = await self.a.kinds.run(self.a, ip, "config")
-                return {"ok": True, "kind": "profile", "text": v} if ok else \
+                return {"ok": True, "kind": "profile", "text": clean_profile(v)} if ok else \
                     {"ok": False, "error": words(v, 160)}
             if via == "key":
                 rc, out, err = await self.a.actions._ssh_run(ip, "sh -c " + shlex.quote(LINUX), 90, root=True)
@@ -533,9 +533,6 @@ class ConfigWatch(Review):
         """The device and its risk, what changed, and the owl's why in a quote (owner, 2026-11-20)."""
         return (f"{blabel(c['name'], c['ip'])} · <b>{_html(c['risk'])}</b>\n{_html(c['what'])}"
                 + (f"\n<blockquote>{_html(c['why'])}</blockquote>" if c.get("why") else ""))
-
-    def start_now(self) -> bool:
-        return self.start("dashboard")
 
     def view(self) -> dict:
         ch = sorted(self.rec["changes"], key=lambda c: -c["ts"])

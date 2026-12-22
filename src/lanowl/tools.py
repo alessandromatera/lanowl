@@ -32,7 +32,7 @@ import time as _time
 from . import probes
 from .checks import standby_note
 from .discovery import held
-from .mask import mask_data
+from .mask import mask_data, mask_log
 from .model import Inventory, wan_links
 from .state import StateStore
 from .sinks import MqttBridge
@@ -307,7 +307,7 @@ class ToolExecutor:
                 if " assigned " in msg:
                     rejoins.append(ts)
         out = {"lines_24h": len(mine), "dhcp_rejoins": len(rejoins),
-               "recent": [{"time": t.strftime("%Y-%m-%d %H:%M:%S"), "message": m[:160]}
+               "recent": [{"time": t.strftime("%Y-%m-%d %H:%M:%S"), "message": mask_log(m[:2000])[:160]}
                           for t, m in mine[-8:]]}
         sig = [int(s) for _, m in mine for s in _SIGNAL.findall(m)]
         if sig:
