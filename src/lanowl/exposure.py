@@ -60,7 +60,7 @@ except Exception:  # pragma: no cover
     aiohttp = None
 from .records import scrub
 from .report import _html, blabel, label, plural
-from .reviews import MODEL_MAX
+from .reviews import MODEL_MAX, today_at
 
 log = logging.getLogger("lanowl.exposure")
 
@@ -704,7 +704,7 @@ class Exposure:
         if not self.enabled or self.running:
             return False
         U = self.a.updates
-        at = U._today_at(U.at, now)
+        at = today_at(U.at, now)
         return float(U.rec.get("last_done") or 0) >= at and float(self.rec.get("last") or 0) < at
 
     def start(self, reason: str) -> bool:

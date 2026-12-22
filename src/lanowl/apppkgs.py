@@ -726,6 +726,7 @@ OSV_VULN = "https://api.osv.dev/v1/vulns/"
 NPM_REG = "https://registry.npmjs.org/"
 _VID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}")
 BATCH = 1000
+MAX_BATCHES = 40                    # requests of one run's batch, the pages of long answers included
 MAX_VULN_READS = 300
 MAX_MODULE_READS = 40
 
@@ -827,12 +828,17 @@ class AppLookups(ct.Lookups):
     """OSV's batch query, its entries, and the npm registry — each asked once a run."""
 
     async def batch(self, queries: list) -> Optional[list]:
-        """[{name, ecosystem, version}] -> [[(id, modified)] for each], None if OSV did not answer."""
-        res: list = []
-        for i in range(0, len(queries), BATCH):
-            chunk = queries[i:i + BATCH]
-            body = {"queries": [{"package": {"name": q["name"], "ecosystem": q["ecosystem"]}, "version": q["version"]}
-                                for q in chunk]}
+        """[{name, ecosystem, version}] -> [[(id, modified)] for each], None if OSV did not answer. One
+        whose pages did not all fit in MAX_BATCHES requests is None by itself: the others stand."""
+        res: list = [[] for _ in queries]
+        todo = [(i, "") for i in range(len(queries))]      # (which query, its next page's token)
+        for _ in range(MAX_BATCHES):
+            if not todo:
+                return res
+            chunk, todo = todo[:BATCH], todo[BATCH:]
+            body = {"queries": [{"package": {"name": queries[i]["name"], "ecosystem": queries[i]["ecosystem"]},
+                                 "version": queries[i]["version"], **({"page_token": tok} if tok else {})}
+                                for i, tok in chunk]}
             st, _, data = await self._call("POST", OSV_BATCH, {"Content-Type": "application/json"}, ct.CAP,
                                            json.dumps(body).encode())
             if st != 200:
@@ -844,10 +850,14 @@ class AppLookups(ct.Lookups):
             rs = j.get("results") if isinstance(j, dict) else None
             if not isinstance(rs, list) or len(rs) != len(chunk):
                 return None
-            for r in rs:
-                vs = (r.get("vulns") if isinstance(r, dict) else None) or []
-                res.append([(x["id"], str(x.get("modified") or "")[:40]) for x in vs
-                            if isinstance(x, dict) and isinstance(x.get("id"), str) and _VID.fullmatch(x["id"])][:200])
+            for (i, _), r in zip(chunk, rs):
+                r = r if isinstance(r, dict) else {}
+                res[i] += [(x["id"], str(x.get("modified") or "")[:40]) for x in r.get("vulns") or []
+                           if isinstance(x, dict) and isinstance(x.get("id"), str) and _VID.fullmatch(x["id"])]
+                if isinstance(r.get("next_page_token"), str) and r["next_page_token"] and len(res[i]) < 200:
+                    todo.append((i, r["next_page_token"]))
+        for i, _ in todo:
+            res[i] = None
         return res
 
     async def vuln(self, vid: str) -> Optional[dict]:
@@ -1442,177 +1452,171 @@ class Audit:
     """The audit of one run: `run` for every machine's read containers."""
 
     def __init__(self, http, cache: dict):
-        self.web = AppLookups(http, budget=MAX_VULN_READS + MAX_MODULE_READS + 20)
+        self.web = AppLookups(http, budget=MAX_VULN_READS + MAX_MODULE_READS + MAX_BATCHES)
         self.unread = ""
         self.cache = cache            # the record's OSV entries, by id: read again only when modified
 
-    async def run(self, reads: dict, rows: dict, facts: dict, prev: Optional[dict] = None) -> dict:
+    async def run(self, reads: dict, rows: dict, facts: dict, unread: tuple = ()) -> dict:
         """reads: {ip: {container id: parse_read's}} · rows: {ip: [container rows]} · facts: {ip:
-        the review's facts text} · prev: {ip: [yesterday's rows]} -> {ip: {container name: result}}."""
+        the review's facts text} · unread: the machines with ways in from the internet whose facts are
+        missing today -> {ip: {container name: result}}."""
         machines = {ip: {"facts": _safe(parse_facts, facts.get(ip)) if facts.get(ip) else None,
                          "containers": rows.get(ip) or []} for ip in set(rows) | set(facts)}
         all_doors = _safe(doors, machines)
         broken = [ip for ip in facts if facts.get(ip) and machines[ip]["facts"] is None]
-        if all_doors is None or broken:
+        if all_doors is None or broken or unread:
             # the facts of a tunnel's machine say where the internet comes in, for every machine
             self.unread = "the security review's facts could not be read, so what reaches it is not known"
-        all_doors = all_doors or []
-        work = []                             # (ip, row, read, kind, project, pkg, parents, modules)
+        # the containers read that are still on a row: (ip, row, what was read)
+        ctrs = [(ip, c, per[c["id"]]) for ip, per in reads.items() for c in rows.get(ip) or [] if c["id"] in (per or {})]
         results: dict = {}
-        public_mods: set = set()              # top-level modules from the public registry: may be asked for
-        for ip, per in reads.items():
-            by_id = {c["id"]: c for c in rows.get(ip) or []}
-            for cid, rd in (per or {}).items():
-                c = by_id.get(cid)
-                if c is None:
-                    continue
-                results.setdefault(ip, {})[c["name"]] = self._read_state(rd)
-                if not rd["done"]:
-                    continue
-                projs = {p["i"]: p for p in rd["projects"]}
-                by_proj: dict = {}
-                for k in rd["pkgs"]:
-                    by_proj.setdefault(k["p"], []).append(k)
-                for i, p in projs.items():
-                    pk = by_proj.get(i, [])
-                    await asyncio.sleep(0)
-                    if p["kind"] == "npm":
-                        tr = tree(p, pk)
-                        if p["global"] and p["name"] and p["version"]:
-                            # a global install: from the registry unless npm recorded otherwise
-                            # (an older npm writes `_resolved`), or it is a link to a folder
-                            own = 0 if p["link"] or p.get("from") == 0 else 1
-                            pk = pk + [{"p": i, "path": "", "name": p["name"], "version": p["version"],
-                                        "reg": own, "deps": {}}]
-                            tr["modules"][""] = {p["name"]}
-                            if own:
-                                public_mods.add(p["name"])
-                        by_path = {k["path"]: k for k in pk}
-                        public_mods |= {m for m, path in tr["top"].items()
-                                        if path in by_path and sendable("npm", by_path[path], tr["parents"].get(path, []))}
-                    else:
-                        tr = {"parents": {}, "modules": {}, "top": {}}
-                    for k in pk:
-                        parents = tr["parents"].get(k["path"], [])
-                        work.append((ip, c, rd, p, k, parents, tr["modules"].get(k["path"], set()), tr["top"]))
-        # the questions: each name and version once
-        queries, idx = [], {}
-        for w in work:
-            p, k, parents = w[3], w[4], w[5]
-            if not sendable(p["kind"], k, parents):
-                continue
-            eco = "npm" if p["kind"] == "npm" else "PyPI"
-            q = (eco, k["name"], k["version"])
-            if q not in idx:
-                idx[q] = len(queries)
-                queries.append({"ecosystem": eco, "name": k["name"], "version": k["version"]})
-        got = await self.web.batch(queries) if queries else []
-        if got is None:
-            for ip, per in results.items():
-                for name, r in per.items():
+        for ip, c, rd in ctrs:
+            results.setdefault(ip, {})[c["name"]] = self._read_state(rd)
+        ctrs = [x for x in ctrs if x[2]["done"]]
+        work, public_mods = await self._work(ctrs)
+        vulns = await self._ask(work)
+        if vulns is None:
+            for per in results.values():
+                for r in per.values():
                     if r["state"] == "ok":
                         r.update(state="error", why="OSV.dev did not answer")
             return results
-        need = {vid for vs in got for vid, mod in vs
+        # a container with a package whose advisories did not all come: only that one is not checked
+        cut = {key for key, p, k, _, _ in work if vulns.get((_eco(p), k["name"], k["version"]), ()) is None}
+        for ip, name in cut:
+            results[ip][name].update(state="error", why="OSV.dev's answer about its packages is too long")
+        work = [w for w in work if w[0] not in cut]
+        ctrs = [x for x in ctrs if (x[0], x[1]["name"]) not in cut]
+        vul, sent, kept = self._affected(work, vulns)
+        asks = await self._modules(vul, public_mods)
+        attributed = self._attributed(ctrs, machines)
+        for ip, c, rd in ctrs:
+            await asyncio.sleep(0)
+            key, rc = (ip, c["name"]), _reach_safe(ip, c, rd, all_doors or [], attributed)
+            if self.unread:
+                rc["partial"] = self.unread
+            items = [self._item(e, rc, asks) for e in (vul.get(key) or {}).values()]
+            items.sort(key=lambda v: (ct._LEVEL_RANK[v["level"]], not v["fix"], _FACING_RANK[v["facing"]],
+                                      v["name"], v["version"]))
+            counts = {lv or "unrated": sum(1 for v in items if v["level"] == lv)
+                      for lv in ("critical", "high", "medium", "low", "")}
+            counts["fixable"] = sum(1 for v in items if v["fix"])
+            results[ip][c["name"]].update(
+                sent=sent.get(key, 0), kept=kept.get(key, 0), counts=counts, total=len(items),
+                vuln=items[:60], facing=rc["facing"], why_facing=rc["why"][:200], partial=rc.get("partial", "")[:200],
+                endpoints=rc["endpoints"], doors=rc["doors"])
+        return results
+
+    @staticmethod
+    async def _work(ctrs: list) -> tuple:
+        """([(container's key, project, package, its dependents, its modules)], the top-level modules from
+        the public registry: those whose newest version may be asked for)."""
+        work: list = []
+        public_mods: set = set()
+        for ip, c, rd in ctrs:
+            by_proj: dict = {}
+            for k in rd["pkgs"]:
+                by_proj.setdefault(k["p"], []).append(k)
+            for i, p in {p["i"]: p for p in rd["projects"]}.items():
+                pk = by_proj.get(i, [])
+                await asyncio.sleep(0)
+                tr: dict = {"parents": {}, "modules": {}}
+                if p["kind"] == "npm":
+                    tr = tree(p, pk)
+                    if p["global"] and p["name"] and p["version"]:
+                        # a global install: from the registry unless npm recorded otherwise
+                        # (an older npm writes `_resolved`), or it is a link to a folder
+                        own = 0 if p["link"] or p.get("from") == 0 else 1
+                        pk = pk + [{"p": i, "path": "", "name": p["name"], "version": p["version"],
+                                    "reg": own, "deps": {}}]
+                        tr["modules"][""] = {p["name"]}
+                        if own:
+                            public_mods.add(p["name"])
+                    by_path = {k["path"]: k for k in pk}
+                    public_mods |= {m for m, path in tr["top"].items()
+                                    if path in by_path and sendable("npm", by_path[path], tr["parents"].get(path, []))}
+                work += [((ip, c["name"]), p, k, tr["parents"].get(k["path"], []), tr["modules"].get(k["path"], set()))
+                         for k in pk]
+        return work, public_mods
+
+    async def _ask(self, work: list) -> Optional[dict]:
+        """{(ecosystem, name, version): [advisory ids], or None when they were not all read} of what may
+        be sent, each asked once, and the entries not read yet (or changed) read into the cache. None:
+        OSV did not answer."""
+        asked = list(dict.fromkeys((_eco(p), k["name"], k["version"]) for _, p, k, parents, _ in work
+                                   if sendable(p["kind"], k, parents)))
+        got = await self.web.batch([{"ecosystem": e, "name": n, "version": v} for e, n, v in asked]) if asked else []
+        if got is None:
+            return None
+        need = {vid for vs in got for vid, mod in vs or []
                 if vid not in self.cache or (mod and self.cache[vid].get("m") != mod)}
         todo = sorted(need)[:MAX_VULN_READS]
         for vid, v in zip(todo, await asyncio.gather(*(self.web.vuln(x) for x in todo))):
             cv = compact_vuln(v) if v is not None else None
             if cv is not None:
                 self.cache[vid] = cv
-        live = {vid for vs in got for vid, _ in vs}
+        live = {vid for vs in got for vid, _ in vs or []}
         for vid in list(self.cache):
             if vid not in live:
                 del self.cache[vid]
-        # each container's findings
-        reach: dict = {}
-        attributed = {}
-        for ip, per in reads.items():
-            by_id = {c["id"]: c for c in rows.get(ip) or []}
-            for cid, rd in (per or {}).items():
-                c = by_id.get(cid)
-                if c is not None and rd["done"]:
-                    nrp = [n["port"] for n in rd.get("nr") or [] if n.get("read") and n.get("port")]
-                    lp = rd.get("ports") or {}
-                    own = set(lp.get("own") or []) if lp.get("ok") else set()
-                    for p in set(nrp) | own:
-                        attributed[(ip, p)] = True
-                    for p in c.get("ports") or []:
-                        attributed[(ip, p.get("host"))] = True
-        for ip, m in machines.items():
-            f = m.get("facts") or {}
-            for port, proc in (f.get("behind") or {}).items():
-                if proc not in ("not", "not found", ""):
-                    attributed[(ip, port)] = True
+        return {q: None if vs is None else [vid for vid, _ in vs] for q, vs in zip(asked, got)}
+
+    def _affected(self, work: list, vulns: dict) -> tuple:
+        """({container's key: {(name, version): entry}}, packages asked for by container, packages
+        kept back by container)."""
         vul: dict = {}
-        sent, kept = {}, {}
-        for ip, c, rd, p, k, parents, mods, top in work:
-            key = (ip, c["name"])
-            if key not in reach:
-                reach[key] = _reach_safe(ip, c, rd, all_doors, attributed)
-                if self.unread:
-                    reach[key]["partial"] = self.unread
-                await asyncio.sleep(0)
-            eco = "npm" if p["kind"] == "npm" else "PyPI"
-            q = (eco, k["name"], k["version"])
-            if q not in idx:
+        sent: dict = {}
+        kept: dict = {}
+        for key, p, k, parents, mods in work:
+            eco = _eco(p)
+            vids = vulns.get((eco, k["name"], k["version"]))
+            if vids is None:
                 kept[key] = kept.get(key, 0) + 1
                 continue
             sent[key] = sent.get(key, 0) + 1
-            vids = got[idx[q]]
             if not vids:
                 continue
-            entries = []
-            for vid, _ in vids:
-                cv = self.cache.get(vid)
-                if cv is None:
-                    entries.append(({"id": vid, "ids": [vid], "level": "", "score": None,
-                                     "summary": "(the advisory could not be read)"}, ""))
-                    continue
-                fix, _ = fixed_for(cv, eco, k["name"], k["version"])
-                entries.append((cv, fix))
-            advs = merge_advisories(entries)
+            entries = [(self.cache[vid], fixed_for(self.cache[vid], eco, k["name"], k["version"])[0])
+                       if vid in self.cache else
+                       ({"id": vid, "ids": [vid], "level": "", "score": None,
+                         "summary": "(the advisory could not be read)"}, "") for vid in vids]
             ent = vul.setdefault(key, {}).setdefault((k["name"], k["version"]), {
-                "name": k["name"], "version": k["version"], "kind": p["kind"], "advs": advs,
-                "modules": set(), "parents": [], "top": False, "dirs": set(), "global": p["global"]})
-            ent["modules"] |= set(mods)
-            ent["parents"] += [(pp, r) for pp, r in parents]
+                "name": k["name"], "version": k["version"], "kind": p["kind"], "advs": merge_advisories(entries),
+                "modules": set(), "parents": [], "top": False, "global": p["global"]})
+            ent["modules"] |= mods
+            ent["parents"] += parents
             ent["top"] = ent["top"] or any(pp == "" for pp, _ in parents) or k["path"] == ""
-            ent["dirs"].add(p["dir"])
-        # what a module's newest version asks for, where an update of the tree alone does not fix it
+        return vul, sent, kept
+
+    async def _modules(self, vul: dict, public_mods: set) -> dict:
+        """Each package's fix, and {module: its newest version and what that asks for} where an update
+        of the tree alone does not bring it."""
         asks: dict = {}
-        for key, pk in vul.items():
+        for pk in vul.values():
             for e in pk.values():
-                e["fix"] = _fix_of(e["advs"])
+                e["fix"] = _fix_of(e["advs"], _eco(e))
                 e["in_range"] = _in_range(e)
                 if e["kind"] == "npm" and e["fix"] and e["in_range"] is not True:
-                    for mod in sorted(e["modules"] & public_mods)[:3]:
-                        asks.setdefault(mod, None)
+                    asks.update({mod: None for mod in sorted(e["modules"] & public_mods)[:3]})
         mods = sorted(asks)[:MAX_MODULE_READS]       # at once, four at a time (Lookups' semaphore)
         asks.update(zip(mods, await asyncio.gather(*map(self.web.module, mods))))
-        for ip, per in reads.items():
-            by_id = {c["id"]: c for c in rows.get(ip) or []}
-            for cid, rd in (per or {}).items():
-                c = by_id.get(cid)
-                if c is None or not rd["done"]:
-                    continue
-                key = (ip, c["name"])
-                r = results[ip][c["name"]]
-                rc = reach.get(key)
-                if rc is None:
-                    rc = reach[key] = _reach_safe(ip, c, rd, all_doors, attributed)
-                    if self.unread:
-                        rc["partial"] = self.unread
-                items = [self._item(e, rc, asks) for e in (vul.get(key) or {}).values()]
-                items.sort(key=lambda v: (ct._LEVEL_RANK[v["level"]], not v["fix"], _FACING_RANK[v["facing"]],
-                                          v["name"], v["version"]))
-                counts = {lv or "unrated": sum(1 for v in items if v["level"] == lv)
-                          for lv in ("critical", "high", "medium", "low", "")}
-                counts["fixable"] = sum(1 for v in items if v["fix"])
-                r.update(sent=sent.get(key, 0), kept=kept.get(key, 0), counts=counts, total=len(items),
-                         vuln=items[:60], facing=rc["facing"], why_facing=rc["why"][:200], partial=rc.get("partial", "")[:200],
-                         endpoints=rc["endpoints"], doors=rc["doors"])
-        return results
+        return asks
+
+    @staticmethod
+    def _attributed(ctrs: list, machines: dict) -> dict:
+        """{(ip, port): True} of the ports whose owner is known: a container read, or a process of the
+        machine the review named."""
+        known: dict = {}
+        for ip, c, rd in ctrs:
+            lp = rd.get("ports") or {}
+            ports = {n["port"] for n in rd.get("nr") or [] if n.get("read") and n.get("port")}
+            ports |= set(lp.get("own") or []) if lp.get("ok") else set()
+            ports |= {p.get("host") for p in c.get("ports") or []}
+            known.update({(ip, p): True for p in ports})
+        for ip, m in machines.items():
+            known.update({(ip, port): True for port, proc in ((m.get("facts") or {}).get("behind") or {}).items()
+                          if proc not in ("not", "not found", "")})
+        return known
 
     @staticmethod
     def _read_state(rd: dict) -> dict:
@@ -1654,14 +1658,18 @@ class Audit:
                 "how": _how(e, asks)}
 
 
-def _fix_of(advs: list) -> str:
+def _eco(p: dict) -> str:
+    return "npm" if p["kind"] == "npm" else "PyPI"
+
+
+def _fix_of(advs: list, eco: str = "npm") -> str:
     """The version that fixes every advisory of a package, "" when one of them has none."""
     if not advs or any(not a["fixes"] for a in advs):
         return ""
     best = None
     for a in advs:
         for f in a["fixes"]:
-            k = skey(f) or pkey(f)
+            k = vkey(eco, f)
             if k is not None and (best is None or k > best[0]):
                 best = (k, f)
     return best[1] if best else ""
@@ -1712,6 +1720,16 @@ def told(v: dict) -> bool:
     return v["level"] == "critical" and bool(v["fix"]) and v["facing"] == "yes"
 
 
+def _key(ip: str, c: dict, v: dict) -> str:
+    return f"ctr:{ip}:{ct.kpart(c.get('name', ''))}:pkg:{ct.kpart(v['name'])}:{ct.kpart(v['version'])}"
+
+
+def unsure(ip: str, c: dict, key: str) -> bool:
+    """Is this package's finding missing only because what reaches it is not known today?"""
+    return any(v["facing"] == "unknown" and v["level"] == "critical" and v["fix"] and _key(ip, c, v) == key
+               for v in (c.get("apps") or {}).get("vuln") or [])
+
+
 def findings(ip: str, who: str, c: dict) -> list:
     """One container's package findings for updates.findings(): only what is told — the rest is
     on its row and in the weekly review. A key per package and version; a new advisory for it
@@ -1722,7 +1740,7 @@ def findings(ip: str, who: str, c: dict) -> list:
         if not told(v):
             continue
         name = c.get("name", "")
-        out.append({"key": f"ctr:{ip}:{ct.kpart(name)}:pkg:{ct.kpart(v['name'])}:{ct.kpart(v['version'])}",
+        out.append({"key": _key(ip, c, v),
                     "ip": ip, "page": True, "critical": True, "pkg": v, "fp": sorted(v["ids"]),
                     "container": name, "image": c.get("image", ""), "running": c.get("running", ""),
                     "text": f"{who}: container {name}: {_kind(v)} package {v['name']} {v['version']} — critical "

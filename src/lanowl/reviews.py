@@ -36,8 +36,18 @@ SEVERITIES = ("critical", "high", "warning", "info")
 DIGEST_FLOOR = ("critical", "high", "warning")
 
 
-def today_at(hhmm: str, now: float) -> float:
-    h, _, m = str(hhmm or "0:0").partition(":")
+def hhmm(v, default: str = "") -> str:
+    """A time of day from config.yaml as "HH:MM"; `default` when it is not one. YAML reads an
+    unquoted 14:30 as the number 870 (its base-60 integers): that is still half past two."""
+    s = str(v if v is not None else "").strip()
+    if s.isdigit() and 60 <= int(s) < 24 * 60:
+        s = f"{int(s) // 60}:{int(s) % 60}"
+    m = re.fullmatch(r"(\d{1,2}):(\d{1,2})", s)
+    return f"{int(m[1]):02d}:{int(m[2]):02d}" if m and int(m[1]) < 24 and int(m[2]) < 60 else default
+
+
+def today_at(at: str, now: float) -> float:
+    h, _, m = str(at or "0:0").partition(":")
     lt = time.localtime(now)
     return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(h or 0), int(m or 0), 0, 0, 0, -1))
 
@@ -61,7 +71,7 @@ class Review:
         c = lanowl.cfg.get(self.NAME) or {}
         self.c = c
         self.enabled = bool(c.get("enabled", False))
-        self.at = str(c.get("at") or "")                  # daily at this time...
+        self.at = hhmm(c.get("at"), str(c.get("at") or ""))  # daily at this time...
         self.every_s = float(c.get("every_h") or 0) * 3600   # ...or every N hours
         self.timeout_s = float(c.get("model_timeout_s", 600))
         self._task: Optional[asyncio.Task] = None

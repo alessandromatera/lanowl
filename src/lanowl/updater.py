@@ -60,6 +60,7 @@ SANDBOX_PROOF_S = 20
 LANOWL_PROOF_S = 180
 POLL_S = 5
 PROBE_EVERY_S = 15
+SLOW_S = 300                          # a create or a start on a disk that is slow today
 PREVIOUS = "-previous"
 LOG_LINES = 15
 NO_BUILD_HERE = ("this lanowl was built on this machine, not pulled from a registry: update it where it "
@@ -312,10 +313,10 @@ class Docker:
         self.call("POST", f"/containers/{cid}/stop?t={int(t)}", timeout=t + 30)
 
     def start(self, cid):
-        self.call("POST", f"/containers/{cid}/start")
+        self.call("POST", f"/containers/{cid}/start", timeout=SLOW_S)
 
     def create(self, name: str, body: dict) -> str:
-        return self.j("POST", "/containers/create?name=" + urllib.parse.quote(name), body)["Id"]
+        return self.j("POST", "/containers/create?name=" + urllib.parse.quote(name), body, timeout=SLOW_S)["Id"]
 
     def connect(self, net: str, cid: str, endpoint: dict):
         self.call("POST", f"/networks/{urllib.parse.quote(net, safe='')}/connect",
@@ -419,15 +420,13 @@ def execute(d, chosen: list, last_path: str = "", clock=time.time, sleep=time.sl
             pass
         reason = f"{e.why}" + (f"; its last log lines:\n{quoted}" if quoted else "; its log was empty")
         return _rollback(d, rec, done, reason, last_path, clock)
-    except (DockerError, Refused, OSError, KeyError, ValueError) as e:
-        if not done:
-            return _finish(rec, "failed", f"{e}" + (" — if this lanowl was built on this machine, update it where it was built"
-                                                    if "pull" in str(e).lower() or "denied" in str(e).lower() else ""),
-                           last_path, clock)
-        return _rollback(d, rec, done, f"{e}", last_path, clock)
-    except Exception as e:            # anything else (a half answer from Docker, odd JSON): never leave lanowl stopped
-        why = f"{type(e).__name__}: {e}"
-        return _rollback(d, rec, done, why, last_path, clock) if done else _finish(rec, "failed", why, last_path, clock)
+    except Exception as e:            # whatever it is (a half answer from Docker, odd JSON): never leave lanowl stopped
+        why = str(e) if isinstance(e, (DockerError, Refused, OSError)) else f"{type(e).__name__}: {e}"
+        if done:
+            return _rollback(d, rec, done, why, last_path, clock)
+        built = "pull" in why.lower() or "denied" in why.lower()
+        return _finish(rec, "failed", why + (" — if this lanowl was built on this machine, update it where it was built"
+                                             if built else ""), last_path, clock)
 
 
 class _Bad(Exception):
@@ -468,22 +467,33 @@ def _finish(rec: dict, state: str, reason: str, path: str, clock) -> dict:
 
 
 def _rollback(d, rec: dict, done: list, reason: str, path: str, clock) -> dict:
-    """The new containers away, the old ones back under their names and running."""
-    try:
-        for e in reversed(done):
-            if e["new"]:
-                try:
-                    d.stop(e["new"], 10)
-                except DockerError:
-                    pass
-                d.remove(e["new"])
-        for e in done:                # sandboxes first, as they were started
+    """The new containers away, the old ones back under their names and running. Each step on its own:
+    whatever one container does, the others — lanowl above all — still come back."""
+    stuck: dict = {}
+
+    def step(e, call):
+        try:
+            call()
+        except Exception as err:
+            stuck.setdefault(e["name"], str(err) or type(err).__name__)
+
+    def name_back(e):
+        if _name(d.inspect(e["old"])) != e["name"]:        # the rename itself may be what failed
             d.rename(e["old"], e["name"])
-        for e in done:
-            d.start(e["old"])
-    except (DockerError, OSError) as err:
-        return _finish(rec, "failed", f"{reason}; and it could not be put back: {err}", path, clock)
-    return _finish(rec, "rolled_back", reason, path, clock)
+    for e in reversed(done):
+        if e["new"]:
+            try:
+                d.stop(e["new"], 10)
+            except Exception:
+                pass                  # removed by force next
+            step(e, lambda: d.remove(e["new"]))
+    for e in done:                    # sandboxes first, as they were started
+        step(e, lambda: name_back(e))
+    for e in done:                    # also one still named -previous: running matters more than its name
+        step(e, lambda: d.start(e["old"]))
+    if stuck:
+        reason += "; and it could not be put back: " + ", ".join(f"{n} ({err})" for n, err in stuck.items())
+    return _finish(rec, "failed" if stuck else "rolled_back", reason, path, clock)
 
 
 # --- the server ------------------------------------------------------------------------------------
@@ -517,7 +527,7 @@ class Updater:
             chosen = plan(self.d, self.own)
         except Refused as e:
             return {"ok": False, "error": str(e)}
-        except (DockerError, OSError, KeyError, ValueError) as e:
+        except Exception as e:        # whatever Docker answered: the server goes on
             return {"ok": False, "error": f"Docker did not answer as expected: {e}"}
         self.job = threading.Thread(target=execute, args=(self.d, chosen, self.last), daemon=True)
         self.job.start()
@@ -525,14 +535,17 @@ class Updater:
 
     def serve(self):
         os.makedirs(os.path.dirname(self.sock), exist_ok=True)
+        # made under another name, and there only once it listens: a client never finds one that refuses it
+        new = self.sock + ".new"
         try:
-            os.unlink(self.sock)
+            os.unlink(new)
         except FileNotFoundError:
             pass
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.bind(self.sock)
-        os.chmod(self.sock, 0o660)
+        s.bind(new)
+        os.chmod(new, 0o660)
         s.listen(4)
+        os.replace(new, self.sock)
         print(f"lanowl updater {__version__}: listening on {self.sock}", flush=True)
         while True:
             conn, _ = s.accept()

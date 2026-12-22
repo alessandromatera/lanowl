@@ -528,6 +528,7 @@ ACCEPT = ", ".join(("application/vnd.oci.image.index.v1+json",
                     "application/vnd.oci.image.manifest.v1+json",
                     "application/vnd.docker.distribution.manifest.v2+json"))
 CAP = 2 * 1024 * 1024               # the most read from any answer
+OSV_PAGES = 10
 TAG_PAGE = 1000
 TAG_PAGES = 12                      # 12000 tags of one repository: more is not asked
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,16384}")
@@ -649,7 +650,8 @@ class Lookups:
 
     async def new_image(self, host: str, repo: str, tag: str, os_: str, arch: str, variant: str) -> dict:
         """What a tag is now, for one platform: {digests (the index's and the platform's), version
-        (its app label, or ""), env (its `*VERSION` variables), complete, why}. `complete`: the digests are known."""
+        (its app label, or ""), env (its `*VERSION` variables), complete, why}. `complete`: the digests are
+        known; a `why` beside it: its version could not be asked."""
         return await self._once(("img", host, repo, tag, os_, arch, variant),
                                 lambda: self._image(host, repo, tag, os_, arch, variant))
 
@@ -657,6 +659,7 @@ class Lookups:
         dg, j, why = await self.manifest(host, repo, tag)
         if j is None:
             return {"digests": set(), "version": "", "env": {}, "complete": False, "why": why}
+        why = ""                                # complete, and `why` its version could not be read
         digests = {dg}
         if isinstance(j.get("manifests"), list):
             ent = pick_platform(j["manifests"], os_, arch, variant) if arch else None
@@ -673,6 +676,7 @@ class Lookups:
         cfg = (j2.get("config") or {}).get("digest") if isinstance(j2.get("config"), dict) else ""
         if isinstance(cfg, str) and DIGEST.fullmatch(cfg):
             st, _, blob = await self._reg(host, repo, "GET", f"/v2/{repo}/blobs/{cfg}")
+            why = "" if st == 200 else _why(st)
             if st == 200 and "sha256:" + hashlib.sha256(blob).hexdigest() == cfg:
                 try:
                     cj = json.loads(blob)
@@ -682,11 +686,11 @@ class Lookups:
                     env = env_versions(conf.get("Env") if isinstance(conf, dict) else None)
                 except ValueError:
                     pass
-        return {"digests": digests, "version": version, "env": env, "complete": True, "why": ""}
+        return {"digests": digests, "version": version, "env": env, "complete": True, "why": why}
 
     async def tags(self, host: str, repo: str) -> tuple:
         """(tags, why) of a repository: paged by `n`/`last` (the Link header, else the last tag),
-        TAG_PAGES pages at most, each read to CAP."""
+        TAG_PAGES pages at most, each read to CAP. A `why` beside some tags: a page did not come."""
         return await self._once(("tags", host, repo), lambda: self._tags(host, repo))
 
     async def _tags(self, host, repo) -> tuple:
@@ -695,11 +699,11 @@ class Lookups:
         for _ in range(TAG_PAGES):
             st, hd, data = await self._reg(host, repo, "GET", path)
             if st != 200:
-                return (out, "") if out else ([], _why(st))
+                return out, _why(st)
             try:
                 j = json.loads(data)
             except ValueError:
-                return (out, "") if out else ([], "the registry's answer was not readable")
+                return out, "the registry's answer was not readable"
             page = [t for t in (j.get("tags") or []) if isinstance(t, str)] if isinstance(j, dict) else []
             out += page
             nxt = re.search(r"<([^>]+)>\s*;\s*rel=\"?next\"?", hd.get("link", ""))
@@ -721,27 +725,34 @@ class Lookups:
         return await self._once(("osv", eco, pkg, version), lambda: self._osv(eco, pkg, version))
 
     async def _osv(self, eco, pkg, version) -> tuple:
-        vulns: list = []
-        token = ""
-        for _ in range(5):
-            body = {"package": {"name": pkg, "ecosystem": eco}, "version": version}
-            if token:
-                body["page_token"] = token
-            st, _, data = await self._call("POST", OSV_URL, {"Content-Type": "application/json"}, CAP,
-                                           json.dumps(body).encode())
-            if st != 200:
-                return None, "OSV did not answer"
-            try:
-                j = json.loads(data)
-            except ValueError:
-                return None, "OSV's answer was not readable"
-            if not isinstance(j, dict):
-                return None, "OSV's answer was not readable"
-            vulns += [v for v in j.get("vulns") or [] if isinstance(v, dict)]
-            token = j.get("next_page_token") if isinstance(j.get("next_page_token"), str) else ""
-            if not token or len(vulns) >= 500:
-                break
-        return parse_advisories(vulns), ""
+        async def post(body):
+            st, _, data = await self._call("POST", OSV_URL, {"Content-Type": "application/json"}, CAP, body)
+            return st, data
+        vulns, why = await osv_vulns(post, eco, pkg, version)
+        return (None, why) if vulns is None else (parse_advisories(vulns), "")
+
+
+async def osv_vulns(post, eco: str, pkg: str, version: str) -> tuple:
+    """(OSV's entries for one package version, "") — all its pages, or (None, why): a list cut short
+    would read as "the rest is fixed". `post(body)` -> (status, answer)."""
+    vulns: list = []
+    token = ""
+    for _ in range(OSV_PAGES):
+        body = {"package": {"name": pkg, "ecosystem": eco}, "version": version, **({"page_token": token} if token else {})}
+        st, data = await post(json.dumps(body).encode())
+        if st != 200:
+            return None, "OSV did not answer"
+        try:
+            j = json.loads(data)
+        except ValueError:
+            j = None
+        if not isinstance(j, dict):
+            return None, "OSV's answer was not readable"
+        vulns += [v for v in j.get("vulns") or [] if isinstance(v, dict)]
+        token = j.get("next_page_token") if isinstance(j.get("next_page_token"), str) else ""
+        if not token:
+            return vulns, ""
+    return None, "OSV's answer is too long"
 
 
 # --- one container, judged -------------------------------------------------------------------------------------
@@ -799,12 +810,20 @@ class Containers:
         """A registry or OSV that does not answer today must not make yesterday's finding go away
         — it would be forgotten, and told again the day they answer. So what could not be asked
         keeps the last result, for the same image, marked `carried`."""
-        failed = row.pop("adv_failed", False)
+        failed, tags_why = row.pop("adv_failed", False), row.pop("tags_failed", "")
         if not prev or prev.get("image_id") != row["image_id"]:
             return
         if row["status"] == "unchecked" and prev.get("status") in ("app", "tag", "rebuilt", "current"):
             row.update({k: prev.get(k) for k in ("status", "running", "new", "tag", "tag_new", "moved", "hint")})
             row["carried"] = True
+        elif tags_why and prev.get("tag_new") and prev.get("tag") == row["tag"]:
+            # the newest of yesterday's and of the part of today's list that came
+            best = newer_tags(row["tag"], [prev["tag_new"], row["tag_new"]])[-1:]
+            kept = best == [prev["tag_new"]] and prev["tag_new"] != row["tag_new"]
+            if kept:
+                row["tag_new"] = prev["tag_new"]
+            if kept and row["status"] != "app":  # an app's own news was asked, and is today's
+                row.update(status="tag", hint=prev.get("hint") or "", reason=tags_why, carried=True)
         if failed and prev.get("running") == row["running"]:
             row.update(advisories=prev.get("advisories") or [], adv_other=prev.get("adv_other") or 0)
             row["carried"] = True
@@ -844,14 +863,14 @@ class Containers:
             row["reason"] = "its registry is not a public one, lanowl only asks those"
         else:
             moved, info, why = await self._moved(ref, plat, set(c["digests"]))
-            if moved is None:
-                row["reason"] = why
+            if moved is None or (moved and info["why"]):
+                # not asked, or a new build whose version could not be read: "the same version" is a guess
+                row["reason"] = why or info["why"]
             else:
                 row["moved"] = moved
                 row["status"] = "current"
                 if moved:
-                    nsrc_l = version_sources(ref["repo"], (info or {}).get("version") or "",
-                                             (info or {}).get("env") or {}, tagver)
+                    nsrc_l = version_sources(ref["repo"], info["version"], info["env"], tagver)
                     run, src, new, nsrc = pick_versions(rsrc, nsrc_l)
                     row["running"], row["src"], row["new"], row["new_src"] = run, src, new, nsrc
                     if app_changed(run, new, loose=(src != nsrc or src == "tag")):
@@ -860,7 +879,7 @@ class Containers:
                     else:
                         row["status"] = "rebuilt"
                 if shape:
-                    tags, _ = await self.web.tags(ref["host"], ref["repo"])
+                    tags, row["tags_failed"] = await self.web.tags(ref["host"], ref["repo"])
                     newer = newer_tags(ref["tag"], tags)
                     if newer:
                         row["tag_new"] = newer[-1]
@@ -1219,7 +1238,14 @@ async def run_update(plan: dict, sh, step=None, scrub=None, health_s: Optional[f
             return {"ok": True, "ran": True, "new_id": new_id, "healthy": any(s["health"] == "healthy" for s in sts)}
     else:
         why, sts = "docker compose up failed", await _service_state(sh, plan) or []
-    # it did not come up on the new image: its own words first, then the old image back
+    return await _roll_back(plan, sh, up, new_id, why, up_said, sts, stp, scrub, (settle_s, poll_s, sleep, clock))
+
+
+async def _roll_back(plan: dict, sh, up: str, new_id: str, why: str, up_said: str, sts: list, stp, scrub,
+                     timing: tuple) -> dict:
+    """It did not come up on the new image: its own words first, then the old image back under the tag and
+    compose starts it again. -> run_update's answer. `timing`: _wait_up's settle, poll, sleep and clock."""
+    q, name, old_id = shlex.quote, plan["container"], plan["image_id"]
     stp("reading its log")
     lines = ""
     cid = next((s["id"] for s in sts if s["image"] == new_id), "") or next((s["id"] for s in sts), "")
@@ -1239,7 +1265,7 @@ async def run_update(plan: dict, sh, step=None, scrub=None, health_s: Optional[f
         return {"ok": False, "ran": True, "rolled_back": False, "error":
                 f"{name} did not come up ({why}); putting the old one back failed:\n"
                 + (_said(out, err, 3, scrub) or "no answer") + said}
-    ok2, why2, _ = await _wait_up(sh, plan, old_id, ROLLBACK_HEALTH_S, settle_s, poll_s, sleep, clock)
+    ok2, why2, _ = await _wait_up(sh, plan, old_id, ROLLBACK_HEALTH_S, *timing)
     if ok2:
         return {"ok": False, "ran": True, "rolled_back": True, "error":
                 f"{name} did not come up on the new image ({why}) — rolled back: the old one runs again" + said}

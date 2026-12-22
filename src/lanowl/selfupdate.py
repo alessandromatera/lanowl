@@ -34,7 +34,7 @@ from typing import Optional
 
 from . import __version__
 from .report import _html
-from .reviews import today_at
+from .reviews import hhmm, today_at
 
 log = logging.getLogger("lanowl.selfupdate")
 
@@ -47,6 +47,7 @@ RECORD = "selfupdate"
 RELEASES = "https://api.github.com/repos/alessandromatera/lanowl/releases/latest"
 RELEASE_PAGE = "https://github.com/alessandromatera/lanowl/releases"
 TIMEOUT_S = 15
+UPDATE_ANSWER_S = 30               # the helper inspects every container of the project before it says yes
 EVERY_S = 86400                    # a good answer is asked again after a day...
 RETRY_S = 3600                     # ...a failed one after an hour
 UPDATER_SOCK = "/run/updater/updater.sock"
@@ -218,11 +219,10 @@ class SelfUpdate:
         c = (lanowl.cfg.get("self_update") or {}) if isinstance(lanowl.cfg.get("self_update"), dict) else {}
         self.check_on = bool(c.get("check", True))
         self.auto = bool(c.get("auto", False))
-        self.at = str(c.get("at") or "04:00")
-        if not re.match(r"^\d{1,2}:\d{2}$", self.at) or int(self.at.split(":")[0]) > 23 or int(self.at.split(":")[1]) > 59:
-            self.at = "04:00"
+        self.at = hhmm(c.get("at"), "04:00")
         self.version = __version__
         self._task: Optional[asyncio.Task] = None
+        self._auto_task: Optional[asyncio.Task] = None      # kept: an unreferenced task may be dropped half-way
         try:
             self.rec = lanowl.state.load_record(RECORD) or {}
         except Exception:
@@ -337,7 +337,7 @@ class SelfUpdate:
         container."""
         if not self.newer():
             return {"ok": False, "error": "there is no newer release known: Check now first"}
-        r = await updater_call("update")
+        r = await updater_call("update", UPDATE_ANSWER_S)
         if r.get("ok"):
             who = f" (asked from {_html(by)})" if by else ""
             self._tell(f"{self.ICON} <b>lanowl is updating</b> to {_html(self.latest_version())}{who}\n\n"
@@ -350,13 +350,13 @@ class SelfUpdate:
         self._save()
 
         async def go():
-            r = await updater_call("update")
+            r = await updater_call("update", UPDATE_ANSWER_S)
             self.rec["auto_error"] = "" if r.get("ok") else str(r.get("error") or "the updater refused")[:300]
             self._save()
             if r.get("ok"):
                 self._tell(f"{self.ICON} <b>lanowl is updating by itself</b> to {_html(v)} ({_html(self.at)})\n\n"
                            "It restarts in a minute.\nThe old one comes back if the new one does not answer in 3 minutes.")
-        asyncio.ensure_future(go())
+        self._auto_task = asyncio.ensure_future(go())
 
     # --- the clock ---------------------------------------------------------------------------
     def tick(self, now: float):
@@ -402,8 +402,10 @@ class SelfUpdate:
         was told."""
         d = read_last(LAST_FILE)
         fin = float(d.get("finished") or 0)
-        if d.get("state") not in ("ok", "rolled_back", "failed") or fin <= float(self.rec.get("announced") or 0):
+        if d.get("state") not in ("ok", "rolled_back", "failed", "nothing") or fin <= float(self.rec.get("announced") or 0):
             return False
+        if d["state"] == "nothing" and now - fin > STALE_RUN_S:
+            return False                # an old one: its "lanowl is updating" is long read
         self.rec["announced"] = fin
         self._save()
         frm, to = str(d.get("from") or ""), str(d.get("to") or "")
@@ -411,12 +413,18 @@ class SelfUpdate:
             self._tell(f"{self.ICON} <b>lanowl updated</b>: {_html(frm)} → {_html(to)}" if frm and to
                        else f"{self.ICON} <b>lanowl updated</b> to the latest image")
         elif d.get("state") == "rolled_back":
-            why = str(d.get("reason") or "")[:700]
+            # why, then the new one's own words when it wrote some (updater.py, _Bad)
+            why, _, lines = str(d.get("reason") or "").partition("; its last log lines:\n")
             self._tell(f"↩️ <b>lanowl update rolled back</b>: the old one runs again"
-                       + (f" ({_html(frm)})" if frm else "") + ("\n\nthe new one's last log lines:\n<pre>"
-                                                              + _html(why) + "</pre>" if why else ""))
+                       + (f" ({_html(frm)})" if frm else "") + (f"\n\n{_html(why[:300])}" if why else "")
+                       + (f"\n\nthe new one's last log lines:\n<pre>{_html(lines[:700])}</pre>" if lines else ""))
+        elif d.get("state") == "nothing":
+            self._tell(f"{self.ICON} <b>lanowl was not changed</b>: it already runs the latest build of its image")
         else:
-            self._tell(f"{self.ICON} <b>lanowl update did not start</b>: {_html(str(d.get('reason') or '')[:300])}")
+            why = str(d.get("reason") or "")
+            half = "could not be put back" in why       # it had begun: some container needs the owner
+            self._tell(f"{self.ICON} <b>lanowl update {'failed half-way' if half else 'did not start'}</b>: "
+                       + _html(why if len(why) <= 600 else why[:300] + " … " + why[-300:]))
         return True
 
     def _tell(self, text: str):

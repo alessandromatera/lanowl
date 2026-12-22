@@ -34,22 +34,19 @@ import re
 import time
 from typing import Optional
 
+from . import containers as ct
+from .access import sudo_sh
 from .gone import drop_rows, managed, say
 from .report import label
 
 log = logging.getLogger("lanowl.cves")
 
-try:
-    import aiohttp  # type: ignore
-except Exception:  # pragma: no cover
-    aiohttp = None
-
 RECORD = "cves"
-OSV_URL = "https://api.osv.dev/v1/query"
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId="
 NVD_GAP_S = 6.5                 # NVD without a key: 5 requests in any 30 s
 NVD_KEEP_S = 30 * 86400
 NVD_PV = 2                      # how an NVD record was parsed: an older one is read again
+ANSWER_CAP = 16 << 20            # one answer of NVD or OSV: a CVE of hundreds of products, a package of hundreds of CVEs
 OSV_KEEP_S = 3 * 86400          # a build's list grows as CVEs are published
 MODEL_CHUNK = 8
 DESC_MAX = 600
@@ -61,9 +58,9 @@ GENERIC_PRODUCTS = ("gsoap",)   # nmap names every gSOAP 2.8.x "2.8"
 
 # the service nmap names -> the Debian/Ubuntu binary package whose version answers for it
 PACKAGES = (("openssh", "openssh-server"), ("cups", "cups-daemon"), ("samba", "samba"),
-            ("dnsmasq", "dnsmasq-base"), ("nginx", "nginx"), ("apache", "apache2"),
+            ("dnsmasq", "dnsmasq-base"), ("nginx", "nginx"), ("apache httpd", "apache2"),
             ("lighttpd", "lighttpd"), ("dropbear", "dropbear-bin"), ("mosquitto", "mosquitto"),
-            ("bind", "bind9"), ("postfix", "postfix"), ("vsftpd", "vsftpd"), ("exim", "exim4-base"),
+            ("isc bind", "bind9"), ("postfix", "postfix"), ("vsftpd", "vsftpd"), ("exim", "exim4-base"),
             ("avahi", "avahi-daemon"), ("squid", "squid"), ("proftpd", "proftpd-core"))
 
 SYSTEM = """You judge whether known vulnerabilities (CVEs) that a network scan matched really \
@@ -146,6 +143,20 @@ def in_ranges(product: str, version: str, ranges: list) -> Optional[bool]:
     if not seen:
         return None
     return True if hit else None if unsure else False
+
+
+def same_build(product: str, version: str, installed: str) -> bool:
+    """May the version a service announces be the installed package's? False only for a plain version
+    (1.27.1) that is another one: a distribution's own build, or a vague version (4, "3.X - 4.X"), is
+    taken to be the package's."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)+)\S*", str(version or "").strip())
+    if not m or DISTRO_BUILD.search(f"{product} {version}"):
+        return True
+    # the upstream part of "2:4.17.12+dfsg-0+deb12u1"
+    has = _vparts((re.match(r"[\d.]+", str(installed).split(":", 1)[-1]) or [""])[0])
+    said = _vparts(m.group(1))
+    n = min(len(said), len(has))
+    return not n or said[:n] == has[:n]
 
 
 def ecosystem(os_id: str, version_id: str) -> str:
@@ -266,6 +277,14 @@ class Cves:
         self._task = asyncio.ensure_future(self._guarded(reason))
         return True
 
+    async def after_scan(self):
+        """The scan's own check, awaited: a check already running (the morning review's) had the scan
+        before, so it ends first."""
+        while self.running:
+            await asyncio.wait({self._task})
+        self.start("after the monthly scan")
+        await asyncio.wait({self._task})
+
     def stale(self) -> bool:
         """The scan found something the verdicts were not worked out for."""
         sc = self.a.updates.rec.get("scan") or {}
@@ -338,6 +357,10 @@ class Cves:
         cid, prod = str(m["id"]), str(m.get("product") or "")
         ver = str(m.get("version") or (prod.split()[-1] if prod.split() else ""))
         pkg = self._pkg_for(prod, distro)
+        if pkg is not None and not same_build(prod, ver, pkg[1]):
+            return {"v": "unclear", "by": "code",
+                    "why": f"the scan saw {prod}, and this machine's own package is {pkg[0]} {pkg[1]}: another "
+                           "copy of it answers there (a container's?), which lanowl cannot judge"}
         if pkg is not None:
             src, sver = pkg
             open_ = await self._osv(distro["eco"], src, sver)
@@ -437,27 +460,13 @@ class Cves:
         return d
 
     # --- the two sources ---------------------------------------------------------------------
-    async def _post(self, url: str, body: dict) -> Optional[dict]:
-        if aiohttp is None:
-            return None
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
-                async with s.post(url, json=body) as r:
-                    return await r.json() if r.status == 200 else None
-        except Exception as e:
-            log.info("cves: %s: %s", url, e)
-            return None
-
     async def _get(self, url: str) -> tuple:
-        if aiohttp is None:
-            return None, None
+        """(status, the JSON it answered or None)."""
+        st, _, data = await self.a.updates._http("GET", url, cap=ANSWER_CAP)
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
-                async with s.get(url, headers={"User-Agent": "lanowl"}) as r:
-                    return r.status, (await r.json() if r.status == 200 else None)
-        except Exception as e:
-            log.info("cves: %s: %s", url, e)
-            return None, None
+            return st, json.loads(data) if st == 200 else None
+        except ValueError:
+            return st, None
 
     async def _osv(self, eco: str, pkg: str, version: str) -> Optional[dict]:
         """{CVE id: its description} still affecting this exact build, or None if not asked."""
@@ -465,11 +474,16 @@ class Cves:
         hit = self.rec["osv"].get(key)
         if hit and time.time() - hit["ts"] < OSV_KEEP_S:
             return hit["ids"]
-        j = await self._post(OSV_URL, {"package": {"name": pkg, "ecosystem": eco}, "version": version})
-        if j is None:
+
+        async def post(body):
+            st, _, data = await self.a.updates._http("POST", ct.OSV_URL, {"Content-Type": "application/json"}, body,
+                                                     ANSWER_CAP)
+            return st, data
+        vulns, _ = await ct.osv_vulns(post, eco, pkg, version)
+        if vulns is None:
             return (hit or {}).get("ids")
         ids = {}
-        for v in j.get("vulns") or []:
+        for v in vulns:
             names = [v.get("id", "")] + list(v.get("aliases") or []) + list(v.get("upstream") or [])
             text = (v.get("summary") or v.get("details") or "")[:DESC_MAX]
             for n in names:
@@ -529,7 +543,7 @@ class Cves:
                  "if [ -r \"$f\" ]; then echo \"AK $f $(grep -c cert-authority \"$f\")\"; else echo \"AKX $f\"; fi; "
                  "done; true")
         # all of it as root: another user's ~/.ssh is not even visible to the login
-        cmd = ("sudo -S -p '' sh -c '" + inner.replace("'", "'\"'\"'") + "'") if c.get("sudo") else inner
+        cmd = sudo_sh(inner) if c.get("sudo") else inner
         try:
             rc, out, err = await self.a.access.ssh(ip, cmd, timeout_s=40, sudo_pw=bool(c.get("sudo")))
         except Exception as e:

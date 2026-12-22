@@ -5514,7 +5514,7 @@ function lanowlOutcome(o) {
   const when = o.finished ? clock(o.finished) : "";
   if (o.state === "ok") return `<div class="kv"><span>Last update</span><span>${esc(o.from && o.to ? `${o.from} → ${o.to}` : "done")} · ${esc(when)}</span></div>`;
   if (o.state === "nothing") return `<div class="kv"><span>Last update</span><span>nothing to do: already the latest · ${esc(when)}</span></div>`;
-  return `<div class="kv"><span>Last update</span><span>${o.state === "rolled_back" ? "rolled back" : "did not start"} · ${esc(when)}</span></div>` +
+  return `<div class="kv"><span>Last update</span><span>${o.state === "rolled_back" ? "rolled back" : /could not be put back/.test(o.reason || "") ? "failed half-way" : "did not start"} · ${esc(when)}</span></div>` +
     (o.reason ? `<div class="box2" style="margin:8px 0 0"><b>${o.state === "rolled_back" ? "Why the old one came back, in the new one's own words" : "Why"}</b><pre style="white-space:pre-wrap">${esc(o.reason)}</pre></div>` : "");
 }
 async function setLanowl() {
