@@ -24,28 +24,32 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import json
 import logging
 import re
 import shlex
 import time
 import uuid
+import zlib
 from typing import Optional
 
+from .access import sudo_sh
 from .gone import drop_rows, managed, say
+from .model import num, router_host
+from .reboot import ros7, ros_export_failed, routeros_field
 from .records import scrub
+from .report import _html, blabel, label, plural
+from .reviews import MODEL_MAX, Review, actions_done, today_at, words
+
+log = logging.getLogger("lanowl.configwatch")
 
 
 def change_id(c: dict) -> str:
     """One change's name across the Timeline, Security and Now: its own id when it has one."""
     if c.get("id"):
         return f"cfg:{c['id']}"
-    import zlib
     return f"cfg:{c.get('ip')}:{float(c.get('ts') or 0):.0f}:{zlib.crc32(str(c.get('what') or '').encode()):08x}"
-from .reboot import routeros_field
-from .report import _html, blabel, label, plural
-from .reviews import MODEL_MAX, Review, actions_done, today_at, words
 
-log = logging.getLogger("lanowl.configwatch")
 
 RISKS = ("none", "low", "high", "critical")
 KEEP_DAYS = 30
@@ -71,7 +75,9 @@ if [ -n "$p" ]; then
   [ -n "$m" ] && curl -s -m5 "http://$m/config" | tr ',' '\n' | grep -E '"(hostname|service|path)"' | head -40
 fi
 echo "== containers"; command -v docker >/dev/null && docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | sort
+echo "== end"
 """
+END = "== end"              # the script ran to its last line: without it the read was cut short
 
 # Sections where a change decides who can get in or what runs by itself: never left unsaid.
 RISKY_ROS = ("/ip firewall", "/ipv6 firewall", "/ip service", "/user", "/ip ssh", "/ip upnp",
@@ -122,10 +128,6 @@ Reply with ONLY this JSON object, no prose, no code fence:
  "changes": [{"ip": "<the machine's address, exactly as given>", "what": "<one line for a phone>",
    "risk": "none"|"low"|"high"|"critical", "why": "<why that risk; empty for none/low>",
    "lines": ["<the diff lines it is about, copied exactly, with their + or ->", ...]}]}"""
-
-
-def _q(s: str) -> str:
-    return shlex.quote(s)
 
 
 # An interface the router's own scripts switch on and off: "/interface wireless enable wlan1" in a
@@ -222,10 +224,23 @@ def _headers(lines: list) -> list:
 
 def hunks(old: str, new: str, n: int = 1) -> str:
     """The unified diff the model reads, headers off."""
-    lines = [x for x in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=n)
-             if not x.startswith(("---", "+++"))]
-    text = "\n".join(lines)
+    text = "\n".join(list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=n))[2:])
     return text if len(text) <= DIFF_MAX else text[:DIFF_MAX] + f"\n[… {len(text) - DIFF_MAX} characters cut]"
+
+
+def pieces(d: list) -> list:
+    """A diff()'s lines as single changes: a line rewritten (as many "-" as "+", side by side) is
+    one change of two lines, every other line one of its own."""
+    out, i = [], 0
+    while i < len(d):
+        run = {"-": [], "+": []}
+        for sign in "-+":
+            while i < len(d) and d[i][0] == sign:
+                run[sign].append(d[i])
+                i += 1
+        a, b = run["-"], run["+"]
+        out += [list(x) for x in zip(a, b)] if len(a) == len(b) else [[x] for x in a + b]
+    return out
 
 
 class ConfigWatch(Review):
@@ -237,7 +252,7 @@ class ConfigWatch(Review):
         super().__init__(lanowl)
         self.machines = [dict(m) for m in (self.c.get("machines") or [])
                          if m.get("ip") and m.get("via") in ("routeros", "key", "sudo", "profile")]
-        self.timeout_s = float(self.c.get("model_timeout_s", 900))
+        self.timeout_s = num(self.c.get("model_timeout_s"), 900)
 
     @staticmethod
     def DEFAULTS() -> dict:
@@ -277,24 +292,28 @@ class ConfigWatch(Review):
                 rc, out, err = await acc.ssh(ip, "/system resource print", user_suffix="+ct", timeout_s=20)
                 if rc != 0 or "version" not in (out or ""):
                     return {"ok": False, "error": words(err or out or "no answer", 160)}
-                v7 = (re.findall(r"\d+", routeros_field(out, "version")) or ["0"])[0] >= "7"
-                rc, out, err = await acc.ssh(ip, "/export terse" if v7 else "/export terse hide-sensitive",
-                                             user_suffix="+ct", timeout_s=120)
+                rc, out, err = await acc.ssh(
+                    ip, "/export terse" if ros7(routeros_field(out, "version")) else "/export terse hide-sensitive",
+                    user_suffix="+ct", timeout_s=120)
                 if rc != 0 or "/" not in (out or ""):
                     return {"ok": False, "error": words(err or "the export came back empty", 160)}
+                if ros_export_failed(out):   # the section it could not read would look removed
+                    return {"ok": False, "error": ros_export_failed(out)}
                 return {"ok": True, "kind": "routeros", "text": clean_export(out)}
             if via == "profile":                      # the owner's own kind (kinds.py)
                 ok, v = await self.a.kinds.run(self.a, ip, "config")
                 return {"ok": True, "kind": "profile", "text": v} if ok else \
                     {"ok": False, "error": words(v, 160)}
             if via == "key":
-                rc, out, err = await self.a.actions._ssh_run(ip, "sh -c " + _q(LINUX), 90, root=True)
+                rc, out, err = await self.a.actions._ssh_run(ip, "sh -c " + shlex.quote(LINUX), 90, root=True)
             else:
-                rc, out, err = await acc.ssh(ip, "sudo -S -p '' sh -c " + _q(LINUX), sudo_pw=True, timeout_s=90)
-            if rc is None or not (out or "").strip():
+                rc, out, err = await acc.ssh(ip, sudo_sh(LINUX), sudo_pw=True, timeout_s=90)
+            text = (out or "").rstrip()
+            if rc is None or not text.endswith(END):
                 e = (err or "").strip()
-                return {"ok": False, "error": words(e.splitlines()[-1] if e else "no answer", 160)}
-            return {"ok": True, "kind": "linux", "text": clean_linux(out)}
+                return {"ok": False, "error": words(e.splitlines()[-1] if e else "the read was cut short"
+                                                    if text else "no answer", 160)}
+            return {"ok": True, "kind": "linux", "text": clean_linux(text.removesuffix(END))}
         finally:
             if via in ("key", "sudo") and getattr(self.a, "hostlog", None) is not None:
                 self.a.hostlog.note_own(ip, t0, time.time(), "its daily configuration snapshot (a read-only "
@@ -305,6 +324,7 @@ class ConfigWatch(Review):
         t0 = time.time()
         res = await asyncio.gather(*(self.read(m) for m in self.machines), return_exceptions=True)
         changed = {}         # ip -> {"name", "kind", "old", "new", "diff", "since"}
+        fresh = {}           # the snapshots to keep, once what they changed is on record
         for m, r in zip(self.machines, res):
             ip = m["ip"]
             if isinstance(r, Exception):
@@ -313,6 +333,8 @@ class ConfigWatch(Review):
             st = {"name": name, "ok": bool(r.get("ok")), "error": r.get("error") or "", "ts": t0}
             if r.get("ok"):
                 old = self.rec["snap"].get(ip)
+                if old is not None and old.get("kind", r["kind"]) != r["kind"]:
+                    old = None               # read another way now: nothing to compare with
                 st["first"] = old is None
                 # the snapshot kept is cleaned again, so a better cleaner never reads as a change
                 was = old and CLEAN.get(r["kind"], clean_linux)(old["text"])
@@ -321,13 +343,14 @@ class ConfigWatch(Review):
                     if d:
                         changed[ip] = {"name": name, "kind": r["kind"], "old": was, "new": r["text"],
                                        "diff": d, "since": old["ts"]}
-                self.rec["snap"][ip] = {"text": r["text"], "ts": t0, "kind": r["kind"]}
+                fresh[ip] = {"text": r["text"], "ts": t0, "kind": r["kind"]}
                 st["lines"] = r["text"].count("\n") + 1
             else:
                 st["kept_from"] = (self.rec["snap"].get(ip) or {}).get("ts")
             self.rec["machines"][ip] = st
         new = await self._judge(changed) if changed else []
         self._file(new)
+        self.rec["snap"].update(fresh)
         self.rec["error"] = self.rec.get("error_model") or "" if changed else ""
         self.rec["last_done"] = time.time()
         self._prune()
@@ -338,52 +361,69 @@ class ConfigWatch(Review):
                  len(changed), len(new), time.time() - t0, reason)
         return new
 
-    async def _judge(self, changed: dict) -> list:
-        """The model's reading of the diffs, held to them; the rule's for what it left out."""
-        self.rec["error_model"] = ""
-        v = None
-        off = self.model_off()
-        if off:
-            self.rec["error_model"] = off
-        else:
+    async def _read_by_model(self, changed: dict) -> Optional[dict]:
+        """The model's answer about the diffs, or None (`rec["error_model"]` says why)."""
+        self.rec["error_model"] = self.model_off()
+        for last in (False, True):
+            if self.model_off():
+                break
             v = await self.ask(SYSTEM, self.context(changed))
-            if (v is None or not isinstance(v.get("changes"), list)) and not self.model_off():
+            if v is not None and isinstance(v.get("changes"), list):
+                return v
+            if not last:
                 # once more before the rule's reading stands: one unusable answer would leave the
                 # owner's own change flagged "high" by the rule alone
                 log.warning("configwatch: the model's answer was not usable (%s) — asking once more",
                             "no JSON" if v is None else f"keys {sorted(v)[:6]}")
-                v = await self.ask(SYSTEM, self.context(changed))
-            if v is None or not isinstance(v.get("changes"), list):
-                self.rec["error_model"] = self.model_off() or "the model gave no usable answer — the rule's reading stands"
-                v = None
+        self.rec["error_model"] = self.model_off() or "the model gave no usable answer — the rule's reading stands"
+        return None
+
+    def _held(self, c: dict, ip: str, ch: dict, quoted: set) -> dict:
+        """One change the model named, held to the machine's diff: only lines that are in it."""
+        known = {f"{s}{x.strip()}": (f"{s}{x}", sec) for s, x, sec in ch["diff"]}
+        lines, secs = [], set()
+        said = c.get("lines") or []
+        for q in said.splitlines() if isinstance(said, str) else said if isinstance(said, list) else []:
+            q = str(q).strip()
+            # with its sign as asked; without one, whichever side has it (an iptables line starts
+            # with a dash of its own)
+            k = next((x for x in (q[:1] + q[1:].strip(), "+" + q, "-" + q) if x in known), None)
+            if k is not None:
+                lines.append(k[:300])
+                secs.add(known[k][1])
+                quoted.add(known[k][0])
+        risk = str(c.get("risk") or "").strip().lower()
+        risk = risk if risk in RISKS else "low"
+        if risk == "none" and any(risky(s, ch["kind"]) for s in secs):
+            risk = "low"           # a change where who-gets-in lives is never "nothing"
+        return self._item(ip, ch, words(c.get("what"), MODEL_MAX), risk, words(c.get("why"), MODEL_MAX),
+                          lines[:8], sorted(secs), "model")
+
+    @staticmethod
+    def _unexplained(ch: dict, items: list, quoted: set):
+        """What else changed in a part that decides who gets in, beside the lines the model quoted
+        there: shown with the change it did explain, never left out in silence."""
+        for sec in sorted({s for it in items for s in it["sections"] if risky(s, ch["kind"])}):
+            left = [f"{s}{x}" for p in pieces(ch["diff"]) if not any(f"{s}{x}" in quoted for s, x, _ in p)
+                    for s, x, of in p if of == sec]
+            if left:
+                it = next(it for it in reversed(items) if sec in it["sections"])
+                it["what"] += f" (and {plural(len(left), 'more line')} changed in {sec})"
+                it["lines"] = (it["lines"] + [x[:300] for x in left])[:12]
+
+    async def _judge(self, changed: dict) -> list:
+        """The model's reading of the diffs, held to them; the rule's for what it left out."""
+        v = await self._read_by_model(changed)
         out, covered = [], set()          # (ip, section) the model explained
         if v is not None:
             self.rec["summary"] = words(v.get("summary"), MODEL_MAX)
-            for c in v["changes"]:
-                if not isinstance(c, dict):
-                    continue
-                ip = str(c.get("ip") or "").strip()
-                if ip not in changed:
-                    continue
-                d = changed[ip]["diff"]
-                known = {f"{s}{x.strip()}": sec for s, x, sec in d}
-                lines, secs = [], set()
-                for q in c.get("lines") or []:
-                    q = str(q).strip()
-                    # with its sign as asked; without one, whichever side has it
-                    keys = [q[:1] + q[1:].strip()] if q[:1] in "+-" else ["+" + q, "-" + q]
-                    k = next((x for x in keys if x in known), None)
-                    if k is not None:
-                        lines.append(k[:300])
-                        secs.add(known[k])
-                risk = str(c.get("risk") or "").strip().lower()
-                risk = risk if risk in RISKS else "low"
-                kind = changed[ip]["kind"]
-                if risk == "none" and any(risky(s, kind) for s in secs):
-                    risk = "low"           # a change where who-gets-in lives is never "nothing"
-                covered |= {(ip, s) for s in secs}
-                out.append(self._item(ip, changed[ip], words(c.get("what"), MODEL_MAX), risk,
-                                      words(c.get("why"), MODEL_MAX), lines[:8], sorted(secs), "model"))
+            for ip, ch in changed.items():
+                quoted: set = set()
+                mine = [self._held(c, ip, ch, quoted) for c in v["changes"]
+                        if isinstance(c, dict) and str(c.get("ip") or "").strip() == ip]
+                self._unexplained(ch, mine, quoted)
+                covered |= {(ip, s) for it in mine for s in it["sections"]}
+                out += mine
         for ip, ch in changed.items():
             kind = ch["kind"]
             secs = sorted({s for _, _, s in ch["diff"]} - {s for i, s in covered if i == ip})
@@ -428,17 +468,15 @@ class ConfigWatch(Review):
         """The log checks of this machine's log since the last snapshot: the router's for the
         main router, a host's own for a host (10-08: the review rated the owner's own WireGuard
         peer critical while the router log had already tied the work to their session)."""
-        import json as _json
         hosts = {f"host log {h.name}": h.ip for h in (getattr(getattr(self.a, "hostlog", None), "hosts", None) or [])}
         try:
-            from .model import router_host
             router = router_host(self.a.cfg)
         except Exception:
             router = ""
         out = []
         for e in reversed(self.a.state.events(since, kind="finding", limit=300)):
             try:
-                f = _json.loads(e.get("detail") or "{}")
+                f = json.loads(e.get("detail") or "{}")
             except ValueError:
                 continue
             src = str(f.get("source") or "")
@@ -484,8 +522,12 @@ class ConfigWatch(Review):
                 and not self._handled(c)]
 
     def _handled(self, c: dict) -> bool:
-        it = self.a.seclog._get(c.get("sid") or "") if c.get("sid") else None
-        return bool(it and it.get("handled"))
+        return bool(self._handled_by(c))
+
+    def _handled_by(self, c: dict) -> Optional[dict]:
+        """The owner's Handled on its security event, if it has one and they pressed it."""
+        it = self.a.seclog._get(c["sid"]) if c.get("sid") else None
+        return (it or {}).get("handled")
 
     def digest_line(self, c: dict) -> str:
         """The device and its risk, what changed, and the owl's why in a quote (owner, 2026-11-20)."""
@@ -499,8 +541,8 @@ class ConfigWatch(Review):
         ch = sorted(self.rec["changes"], key=lambda c: -c["ts"])
         out = []
         for c in ch[:120]:
-            it = self.a.seclog._get(c.get("sid") or "") if c.get("sid") else None
-            out.append({**c, "tid": change_id(c), **({"handled": it.get("handled")} if it and it.get("handled") else {})})
+            h = self._handled_by(c)
+            out.append({**c, "tid": change_id(c), **({"handled": h} if h else {})})
         return {"enabled": self.enabled, "running": self.running, "last": self.rec.get("last_done") or None,
                 "summary": self.rec.get("summary") or "", "error": self.rec.get("error") or "",
                 "changes": out,

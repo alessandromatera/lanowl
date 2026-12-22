@@ -269,6 +269,14 @@ def model_report(cfg: dict) -> tuple:
 MAIN_SITE = "home"
 
 
+def num(v, default, cast=float):
+    """A number from config.yaml, or the default: a word there must not stop lanowl."""
+    try:
+        return cast(default if v is None or isinstance(v, bool) else v)
+    except (TypeError, ValueError, OverflowError):
+        return cast(default)
+
+
 def main_lans(cfg: dict) -> list:
     """The main site's own networks: `nets` of the `sites.list` entry keyed "home", else
     `actions.checks.lan_subnets`, else the whole of 192.168.0.0/16."""

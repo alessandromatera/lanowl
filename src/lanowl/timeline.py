@@ -36,6 +36,7 @@ from typing import Optional
 from .actions import COOLDOWN_MIN
 from .configwatch import change_id
 from .model import router_host, wan_links
+from .reviews import ran as really_ran
 from .wanexplain import RANK, merge
 
 GROUP_S = 180.0       # outages that start this close together are one incident
@@ -77,8 +78,7 @@ def _plain(text) -> str:
 
 
 def _first_line(text: str) -> str:
-    t = re.sub(r"<[^>]+>", "", str(text or "")).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-    return t.strip().split("\n")[0][:200]
+    return _plain(text).strip().split("\n")[0][:200]
 
 
 def _head(text) -> str:
@@ -167,7 +167,8 @@ def _key_ip(key: str) -> str:
 
 def outages(rows: list, now: float, since: float) -> list:
     """Logbook entries (logbook.entries, newest first) -> one interval per outage: an `up`
-    carries how long it was down, an open `down` runs until now."""
+    carries how long it was down, an open `down` runs until now. Each with its own beginning,
+    before the window too: "down for 9 days", not since the week began."""
     out = []
     for e in rows:
         if e.get("kind") == "up":
@@ -180,7 +181,7 @@ def outages(rows: list, now: float, since: float) -> list:
             continue
         if b < since:
             continue
-        out.append({"ip": e["ip"], "name": e.get("name") or e["ip"], "a": max(a, since), "b": b, "open": op,
+        out.append({"ip": e["ip"], "name": e.get("name") or e["ip"], "a": a, "b": b, "open": op,
                     "cat": "paused" if e.get("paused") else "sched" if e.get("by_design") else "down"})
     return sorted(out, key=lambda o: o["a"])
 
@@ -190,7 +191,7 @@ def _cause(actions: list, t: float, ips: set, network: set) -> Optional[dict]:
     the CAUSE_S before `t` — the latest one."""
     best = None
     for p in actions:
-        if p.get("status") not in RAN or not p.get("ip"):
+        if not really_ran(p) or not p.get("ip"):
             continue
         ran = p.get("started_ts") or p.get("decided_ts") or p.get("ts") or 0
         if not (t - CAUSE_S <= ran <= t + 60):
@@ -219,10 +220,10 @@ def _work(actions: list, ip: str, t: float, now: float, router: str, lan: tuple,
     if router and (ip == "wan" or (any(_holds(n, ip) for n in lan) if lan else ip not in upstream)):
         front.add(router)
     for p in actions:
-        if p.get("status") not in RAN or p.get("ip") not in front or p.get("action") not in WORK_KINDS:
+        if not really_ran(p) or p.get("ip") not in front or p.get("action") not in WORK_KINDS:
             continue
-        # it really ran on the device: live, not a dry run, started (a queued one has not)
-        if p.get("mode") != "live" or (p.get("outcome") or {}).get("dry_run") or not p.get("started_ts") or p.get("queued"):
+        # it really ran on the device: live, and started (a queued one has not)
+        if p.get("mode") != "live" or not p.get("started_ts") or p.get("queued"):
             continue
         ran = p["started_ts"]
         end = max(ran, p.get("done_ts") or (now if p.get("status") == "running" else ran))
@@ -449,11 +450,12 @@ def work(items: list, router: str = "") -> list:
         r["heads"].append(h)
         r["end"] = max([r["end"]] + [y["ts"] if y["status"] in RAN else y["asked"] for y in kids[id(h)]])
     ran_ts = lambda y: y.get("ran") or y["ts"]   # noqa: E731
+    did = lambda y: y["status"] in RAN and y.get("ip") and not y.get("dry")   # noqa: E731
     host = {}                                     # action id -> the row it is drawn in, at the top
     stories = []
     for r in runs:
         all_ = [y for h in r["heads"] for y in kids[id(h)]]
-        ran = [y for y in all_ if y["status"] in RAN and y.get("ip")]
+        ran = [y for y in all_ if did(y)]
         for h in r["heads"]:
             for y in kids[id(h)]:
                 host[y.get("id")] = f"act:{h['id']}"
@@ -490,7 +492,7 @@ def work(items: list, router: str = "") -> list:
     # a configuration read that found a change on a machine an action ran on since the read
     # before: after that action (its story, or its row)
     byid = {s["id"]: s for s in stories}
-    ran_all = [y for y in acts if y["status"] in RAN and y.get("ip")]
+    ran_all = [y for y in acts if did(y)]
     for c in items:
         if c["type"] != "config" or c.get("part_of") or not c.get("ip") or not c.get("since"):
             continue
@@ -507,21 +509,25 @@ def work(items: list, router: str = "") -> list:
     return stories
 
 
-def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict, seen: list,
-             findings: list, groups: dict, now: float, days: float = 7.0,
-             wan_since: Optional[float] = None, renames: tuple = (), why=None,
-             audits: tuple = (), configs: tuple = (), lan: tuple = (), router: str = "",
-             upstream: Optional[dict] = None) -> dict:
-    """rows: logbook entries; wan: [{ts, kind, s}]; telegram: [{ts, channel, text, keys?, to?}];
-    actions: public proposals; seclog: SecLog.view(); seen: Sites.seen(); findings: the log
-    checks' verdicts; groups: {ip: inventory group}; why: {ts, kind, s} -> the code's reading
-    of a WAN event ({where, short}, wanexplain.py); router: the main router's address (a router
-    log's machine). Returns {items, lanes, since, now}."""
-    since = now - days * 86400
-    outs = outages(rows, now, since)
-    network = {ip for ip, g in groups.items() if g == "network"}
+class _Told:
+    """The window's Telegram messages, and which of them are shown under the event they are about."""
 
-    # --- incidents: union-find over outages ----------------------------------
+    def __init__(self, telegram: list):
+        self.all, self.attached = telegram, set()
+
+    def take(self, msgs: list, full: bool = False) -> list:
+        """These messages as shown under an event: they leave the stream."""
+        self.attached.update(id(m) for m in msgs)
+        return [_told(m, full=full) for m in msgs]
+
+    def saying(self, words, ts: float) -> list:
+        """The ones within 15 minutes of `ts` that hold these words (a title, a verdict)."""
+        said = str(words or "")[:40]
+        return [m for m in self.all if abs(m["ts"] - ts) <= 900 and said in _plain(m.get("text", ""))] if said else []
+
+
+def _incidents(outs: list, telegram: list) -> list:
+    """Outages -> the lists that are one incident: started together, or announced together."""
     parent = list(range(len(outs)))
 
     def find(i):
@@ -549,161 +555,189 @@ def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict,
     clusters: dict = {}
     for i, o in enumerate(outs):
         clusters.setdefault(find(i), []).append(o)
+    return list(clusters.values())
 
-    # WAN events: one per moment (a short one logged as a blip AND a blackout is the
-    # blip — wanexplain.merge), and one per drop (a blip and the main link's drop that overlap)
-    wev = one_drop([e for e in merge(wan) if e["ts"] >= since])
-    wmsg: dict = {}              # the WAN watcher's messages, each under the drop it is about
-    for m in telegram:
+
+def _incident_item(ms: list, wev: list, told: _Told, actions: list, network: set, work_of) -> dict:
+    """One incident's row. `work_of`: an outage -> the owner's action it is the work of (_work)."""
+    a, b, cat = min(o["a"] for o in ms), max(o["b"] for o in ms), ms[0]["cat"]
+    ips, names = {o["ip"] for o in ms}, [o["name"] for o in ms]
+    down = cat == "down"
+    msgs = []
+    for m in told.all if down else ():
+        if a - 60 <= m["ts"] <= b + TOLD_AFTER_S:
+            keys = {_key_ip(k) for k in m.get("keys") or []} - {""}
+            if (keys & ips) or (not keys and _alert(m) and any(n and n in _plain(m.get("text", "")) for n in names)):
+                msgs.append(m)
+    for o in ms if down else ():
+        # each outage on its own: its lane draws the owner's work, the counts leave it out
+        wk = work_of(o)
+        if wk:
+            o["work"] = wk["id"]
+    return {"type": "incident", "ts": a, "a": a, "b": b, "cat": cat, "open": any(o["open"] for o in ms),
+            "members": sorted(({k: o[k] for k in ("ip", "name", "a", "b", "open", "work") if k in o} for o in ms),
+                              key=lambda o: o["a"]),
+            # the first alert first; only the ones drawn under it leave the stream
+            "told": told.take(sorted(msgs, key=lambda m: m["ts"])[:4]),
+            "wan": [w for w in wev if abs(w["ts"] - a) <= WAN_NEAR_S] if down else [],
+            "cause": _cause(actions, a, ips, network) if down else None}
+
+
+def _wan_items(wev: list, told: _Told, actions: list, network: set, why, own_of) -> list:
+    """A row per drop, with the WAN watcher's messages about it. `own_of`: a drop's time -> the
+    owner's action on the main router it is the work of."""
+    msgs: dict = {}
+    for m in told.all:
         if _wan_msg(m):
             hit = [i for i, w in enumerate(wev) if w["ts"] - 60 <= m["ts"] <= _end(w) + TOLD_AFTER_S]
             # a blip never pages: the message is about the drop or the blackout near it
             hit = [i for i in hit if wev[i]["kind"] != "blip"] or hit
             if hit:
-                wmsg.setdefault(max(hit, key=lambda i: wev[i]["ts"]), []).append(m)
-
+                msgs.setdefault(max(hit, key=lambda i: wev[i]["ts"]), []).append(m)
     items = []
-    attached: set = set()        # the messages shown under the event they are about
-    for ms in clusters.values():
-        a, b = min(o["a"] for o in ms), max(o["b"] for o in ms)
-        ips, names = {o["ip"] for o in ms}, [o["name"] for o in ms]
-        cat = ms[0]["cat"]
-        told = []
-        if cat == "down":
-            for m in telegram:
-                if not (a - 60 <= m["ts"] <= b + TOLD_AFTER_S):
-                    continue
-                keys = {_key_ip(k) for k in m.get("keys") or []} - {""}
-                if (keys & ips) or (not keys and _alert(m) and any(n and n in _plain(m.get("text", "")) for n in names)):
-                    told.append(m)
-            # the first alert first; only the ones drawn under it leave the stream
-            told = sorted(told, key=lambda m: m["ts"])[:4]
-            attached.update(id(m) for m in told)
-            told = [_told(m) for m in told]
-        cause = _cause(actions, a, ips, network) if cat == "down" else None
-        for o in ms if cat == "down" else ():
-            # each outage on its own: its lane draws the owner's work, the counts leave it out
-            wk = _work(actions, o["ip"], o["a"], now, router, lan, upstream or {})
-            if wk:
-                o["work"] = wk["id"]
-        items.append({"type": "incident", "ts": a, "a": a, "b": b, "cat": cat,
-                      "open": any(o["open"] for o in ms),
-                      "members": sorted(({"ip": o["ip"], "name": o["name"], "a": o["a"], "b": o["b"],
-                                          "open": o["open"], **({"work": o["work"]} if o.get("work") else {})}
-                                         for o in ms), key=lambda o: o["a"]),
-                      "told": told,
-                      "wan": [w for w in wev if abs(w["ts"] - a) <= WAN_NEAR_S] if cat == "down" else [],
-                      "cause": cause})
     for i, w in enumerate(wev):
         v = why(w) if why is not None else None
-        told = wmsg.get(i, [])[:4]                   # the rest keep their own rows
-        attached.update(id(m) for m in told)
+        mine = told.take(msgs.get(i, [])[:4])        # the rest keep their own rows
         # lanowl's own gap: the main router restarting for the owner's action (while it ran, or
         # just after), or a gap in lanowl's own view of the internet (wanexplain)
-        own = _work(actions, "wan", w["ts"], now, router, lan, {}) or (
-            {"where": v["where"]} if v and v.get("where") in OWN_VIEW else None)
+        own = own_of(w["ts"]) or ({"where": v["where"]} if v and v.get("where") in OWN_VIEW else None)
         items.append({"type": "wan", **w, "cause": _cause(actions, w["ts"], set(), network),
                       **({"where": v["where"], "why": v["short"]} if v else {}),
-                      **({"own": own} if own else {}),
-                      **({"told": [_told(m) for m in told]} if told else {})})
-    # what the owl said, each time its verdict changed or it sent a digest
-    for o in owl_items(list(audits), telegram, since):
-        for t in o["told"]:
-            attached.add(id(t.pop("_m")))
-        items.append(o)
-    refused: dict = {}
+                      **({"own": own} if own else {}), **({"told": mine} if mine else {})})
+    return items
+
+
+def _action_items(actions: list, told: _Told, since: float) -> list:
+    """A row per action, and one a day for what the model asked and the rules refused."""
+    items, refused = [], {}
     for p in actions:
         if (p.get("ts") or 0) < since:
             continue
         if p.get("status") == "refused" and not p.get("owner"):
-            day = time.strftime("%Y-%m-%d", time.localtime(p["ts"]))
-            refused.setdefault(day, []).append(p)
+            refused.setdefault(time.strftime("%Y-%m-%d", time.localtime(p["ts"])), []).append(p)
             continue
         at = p.get("done_ts") or p.get("decided_ts") or p["ts"]
         rx = re.compile(r"#%s(?!\d)" % p.get("id"))
-        told = [m for m in telegram if p.get("id") is not None and p["ts"] - 60 <= m["ts"] <= at + 3600
+        msgs = [m for m in told.all if p.get("id") is not None and p["ts"] - 60 <= m["ts"] <= at + 3600
                 and rx.search(m.get("text", ""))]
-        attached.update(id(m) for m in told)
-        items.append({"type": "action", "ts": at,
-                      "asked": p["ts"], "id": p.get("id"), "action": p.get("action"),
-                      "title": p.get("title"), "label": p.get("label"), "ip": p.get("ip"),
-                      "status": p.get("status"), "via": p.get("via"), "owner": bool(p.get("owner")),
-                      "words": p.get("words"), "decided_from": p.get("decided_from"),
+        items.append({"type": "action", "ts": at, "asked": p["ts"],
+                      **{k: p.get(k) for k in ("id", "action", "title", "label", "ip", "status", "via", "words", "decided_from")},
+                      "owner": bool(p.get("owner")),
                       # when it started running: what came after it is said from then
                       **({"ran": p.get("started_ts") or p.get("decided_ts") or p["ts"]} if p.get("status") in RAN else {}),
-                      "told": [_told(m, full=True) for m in told]})
-    for day, ps in refused.items():
-        items.append({"type": "refused", "ts": max(p["ts"] for p in ps), "n": len(ps),
-                      "ids": [p.get("id") for p in ps]})
-    # the configurations' changes (configwatch.py), and what the logs said: the stories' parts
-    sids = {c.get("sid") for c in configs if c.get("sid")}
-    for x in (seclog.get("open") or []) + (seclog.get("handled") or []):
-        if (x.get("ts") or 0) >= since and x.get("id") not in sids:
-            told = [m for m in telegram if abs(m["ts"] - (x.get("ts") or 0)) <= 900 and x.get("title")
-                    and str(x["title"])[:40] in _plain(m.get("text", ""))]
-            attached.update(id(m) for m in told)
-            items.append({"type": "security", "ts": x["ts"], "id": x.get("id"), "title": x.get("title"),
-                          "sev": x.get("sev"), "ip": x.get("ip"), "source": x.get("source"),
-                          "handled": x.get("handled"), "count": x.get("count") or 1,
-                          "told": [_told(m) for m in told]})
-    handled = {x.get("id"): x.get("handled") for x in (seclog.get("handled") or [])}
-    others = []
-    for c in configs:
-        if (c.get("ts") or 0) >= since:
-            others.append({"type": "config", "id": change_id(c), "ts": c["ts"],
-                           "ip": c.get("ip"), "name": c.get("name"), "risk": c.get("risk"),
-                           "what": c.get("what"), "why": c.get("why"), "lines": list(c.get("lines") or [])[:12],
-                           "sid": c.get("sid"), "handled": c.get("handled") or handled.get(c.get("sid")),
-                           "by": c.get("by"), **({"since": c["since"]} if c.get("since") else {})})
+                      **({"dry": True} if p.get("status") in RAN and not really_ran(p) else {}),
+                      "told": told.take(msgs, full=True)})
+    return items + [{"type": "refused", "ts": max(p["ts"] for p in ps), "n": len(ps), "ids": [p.get("id") for p in ps]}
+                    for ps in refused.values()]
+
+
+def _security_items(seclog: dict, told: _Told, since: float, sids: set) -> list:
+    """What the logs showed about access; not the ones a configuration change raised (`sids`)."""
+    return [{"type": "security", "ts": x["ts"], "id": x.get("id"), "title": x.get("title"),
+             "sev": x.get("sev"), "ip": x.get("ip"), "source": x.get("source"),
+             "handled": x.get("handled"), "count": x.get("count") or 1,
+             "told": told.take(told.saying(x.get("title"), x["ts"]))}
+            for x in (seclog.get("open") or []) + (seclog.get("handled") or [])
+            if (x.get("ts") or 0) >= since and x.get("id") not in sids]
+
+
+def _config_items(configs, handled: dict, since: float) -> list:
+    return [{"type": "config", "id": change_id(c), "ts": c["ts"], "ip": c.get("ip"), "name": c.get("name"),
+             "risk": c.get("risk"), "what": c.get("what"), "why": c.get("why"), "lines": list(c.get("lines") or [])[:12],
+             "sid": c.get("sid"), "handled": c.get("handled") or handled.get(c.get("sid")),
+             "by": c.get("by"), **({"since": c["since"]} if c.get("since") else {})}
+            for c in configs if (c.get("ts") or 0) >= since]
+
+
+def _check_items(findings: list, told: _Told, since: float) -> list:
+    out = []
     for f in findings:
-        if (f.get("ts") or 0) >= since:
-            # the message it sent (a device log's warning pages), found by its words
-            said = str(f["summary"])[:40] if f.get("problem") and f.get("summary") else ""
-            told = [m for m in telegram if abs(m["ts"] - f["ts"]) <= 900
-                    and said in _plain(m.get("text", ""))] if said else []
-            attached.update(id(m) for m in told)
-            # with its device's address (a device log's): its site, its sheet
-            others.append({"type": "check", "id": f"chk:{f['ts']:.3f}", "ts": f["ts"], "source": f.get("source"),
-                           **({"ip": f["ip"]} if f.get("ip") else {}),
-                           "problem": bool(f.get("problem")), "severity": f.get("severity"),
-                           "kind": f.get("kind"), "summary": f.get("summary"), "detail": f.get("detail"),
-                           "log": list(f.get("log") or []),
-                           **{k: True for k in ("held", "digest") if f.get(k)},
-                           **({"told": [_told(m) for m in told]} if told else {})})
-    news = []
+        if (f.get("ts") or 0) < since:
+            continue
+        # the message it sent (a device log's warning pages), found by its words
+        mine = told.take(told.saying(f.get("summary"), f["ts"]) if f.get("problem") else [])
+        # with its device's address (a device log's): its site, its sheet
+        out.append({"type": "check", "id": f"chk:{f['ts']:.3f}", "ts": f["ts"], "source": f.get("source"),
+                    **({"ip": f["ip"]} if f.get("ip") else {}),
+                    "problem": bool(f.get("problem")), "severity": f.get("severity"),
+                    "kind": f.get("kind"), "summary": f.get("summary"), "detail": f.get("detail"),
+                    "log": list(f.get("log") or []), **{k: True for k in ("held", "digest") if f.get(k)},
+                    **({"told": mine} if mine else {})})
+    return out
+
+
+def _new_items(seen: list, told: _Told, since: float) -> list:
+    out = []
     for r in seen:
-        if (r.get("first_seen") or 0) >= since and not r.get("before"):
-            mac = str(r.get("mac") or "")
-            told = [m for m in telegram if mac and mac.lower() in m.get("text", "").lower()]
-            attached.update(id(m) for m in told)
-            news.append({"type": "new_device", "id": f"new:{r.get('site') or 'home'}:{mac.upper()}",
-                         "ts": r["first_seen"], "site": r.get("site"),
-                         "site_name": r.get("site_name"), "ip": r.get("ip"), "mac": mac,
-                         "name": r.get("name") or r.get("host") or "", "vendor": r.get("vendor") or "",
-                         "guest": bool(r.get("guest")), "status": r.get("status") or "",
-                         # when the router or lanowl last HEARD from it — not when a table last listed it
-                         "last": r.get("heard"), "here": bool(r.get("here")),
-                         "told": [_told(m, full=True) for m in told]})
-    st = stories(news, others, tuple(lan))
+        if (r.get("first_seen") or 0) < since or r.get("before"):
+            continue
+        mac = str(r.get("mac") or "")
+        out.append({"type": "new_device", "id": f"new:{r.get('site') or 'home'}:{mac.upper()}",
+                    "ts": r["first_seen"], "site": r.get("site"),
+                    "site_name": r.get("site_name"), "ip": r.get("ip"), "mac": mac,
+                    "name": r.get("name") or r.get("host") or "", "vendor": r.get("vendor") or "",
+                    "guest": bool(r.get("guest")), "status": r.get("status") or "",
+                    # when the router or lanowl last HEARD from it — not when a table last listed it
+                    "last": r.get("heard"), "here": bool(r.get("here")),
+                    "told": told.take([m for m in told.all if mac and mac.lower() in m.get("text", "").lower()], full=True)})
+    return out
+
+
+def _tell_stories(news: list, others: list, audits: list, lan: tuple) -> None:
+    """Each new device with the owl's words and its story; what is in one says so (`part_of`)."""
+    st = stories(news, others, lan)
     for d in news:
-        d["owl"] = owl_words(d, list(audits))
-        d["story"] = [{"id": x["id"], "type": x["type"], "ts": x["ts"], "why": why_,
+        mine = st.get(d["id"], [])
+        d["owl"] = owl_words(d, audits)
+        d["story"] = [{"id": x["id"], "type": x["type"], "ts": x["ts"], "why": why,
                        "text": x.get("summary") if x["type"] == "check" else x.get("what"),
                        "where": x.get("source") if x["type"] == "check" else x.get("name"),
                        "level": (x.get("severity") if x.get("problem") else "fine") if x["type"] == "check"
                        else x.get("risk"), "sid": x.get("sid"), "handled": bool(x.get("handled"))}
-                      for x, why_ in st.get(d["id"], [])]
-        for x, why_ in st.get(d["id"], []):
-            x.setdefault("part_of", {"id": d["id"], "ts": d["ts"], "name": d["name"] or d["ip"], "why": why_})
+                      for x, why in mine]
+        for x, why in mine:
+            x.setdefault("part_of", {"id": d["id"], "ts": d["ts"], "name": d["name"] or d["ip"], "why": why})
+
+
+def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict, seen: list,
+             findings: list, groups: dict, now: float, days: float = 7.0,
+             wan_since: Optional[float] = None, renames: tuple = (), why=None,
+             audits: tuple = (), configs: tuple = (), lan: tuple = (), router: str = "",
+             upstream: Optional[dict] = None) -> dict:
+    """rows: logbook entries; wan: [{ts, kind, s}]; telegram: [{ts, channel, text, keys?, to?}];
+    actions: public proposals; seclog: SecLog.view(); seen: Sites.seen(); findings: the log
+    checks' verdicts; groups: {ip: inventory group}; why: {ts, kind, s} -> the code's reading
+    of a WAN event ({where, short}, wanexplain.py); router: the main router's address (a router
+    log's machine). Returns {items, lanes, since, now}."""
+    since = now - days * 86400
+    outs = outages(rows, now, since)
+    network = {ip for ip, g in groups.items() if g == "network"}
+    told, audits = _Told(telegram), list(audits)
+    # WAN events: one per moment (a short one logged as a blip AND a blackout is the
+    # blip — wanexplain.merge), and one per drop (a blip and the main link's drop that overlap)
+    wev = one_drop([e for e in merge(wan) if e["ts"] >= since])
+
+    # in this order: a message is drawn under the first event that takes it, and marked once
+    items = [_incident_item(ms, wev, told, actions, network,
+                            lambda o: _work(actions, o["ip"], o["a"], now, router, lan, upstream or {}))
+             for ms in _incidents(outs, telegram)]
+    items += _wan_items(wev, told, actions, network, why,
+                        lambda ts: _work(actions, "wan", ts, now, router, lan, {}))
+    for o in owl_items(audits, telegram, since):     # what the owl said, when it changed or sent a digest
+        told.attached.update(id(t.pop("_m")) for t in o["told"])
+        items.append(o)
+    items += _action_items(actions, told, since)
+    items += _security_items(seclog, told, since, {c.get("sid") for c in configs if c.get("sid")})
+    # the configurations' changes (configwatch.py), and what the logs said: the stories' parts
+    others = _config_items(configs, {x.get("id"): x.get("handled") for x in seclog.get("handled") or []}, since)
+    others += _check_items(findings, told, since)
+    news = _new_items(seen, told, since)
+    _tell_stories(news, others, audits, tuple(lan))
     items += news + others
-    for m in telegram:
-        if m["ts"] >= since:
-            items.append({"type": "telegram", **_told(m, full=True),
-                          **({"attached": True} if id(m) in attached else {})})
-    for r in renames:                                # the owner's names (names.py)
-        if (r.get("ts") or 0) >= since:
-            items.append({"type": "rename", "ts": r["ts"], "ip": r.get("ip") or "", "site": r.get("site") or "",
-                          "mac": r.get("mac") or "", "from": r.get("from") or "", "to": r.get("to") or ""})
+    items += [{"type": "telegram", **_told(m, full=True), **({"attached": True} if id(m) in told.attached else {})}
+              for m in telegram if m["ts"] >= since]
+    items += [{"type": "rename", "ts": r["ts"], **{k: r.get(k) or "" for k in ("ip", "site", "mac", "from", "to")}}
+              for r in renames if (r.get("ts") or 0) >= since]       # the owner's names (names.py)
     # one event, one row: a check and its security item; the owner's work; one read's changes
     twins(items)
     items += work(items, router)
@@ -713,8 +747,22 @@ def assemble(rows: list, wan: list, telegram: list, actions: list, seclog: dict,
     lanes: dict = {}
     for o in outs:
         ln = lanes.setdefault(o["ip"], {"name": o["name"], "group": groups.get(o["ip"], ""), "segs": []})
-        ln["segs"].append([o["a"], o["b"], "work" if o.get("work") else o["cat"]])
+        ln["segs"].append([max(o["a"], since), o["b"], "work" if o.get("work") else o["cat"]])
     return {"now": now, "since": since, "wan_since": wan_since, "items": items, "lanes": lanes}
+
+
+def _details(a, kind: str, since: float, bare: bool = False) -> list:
+    """The events of one kind, each its detail's fields and its time. One whose detail is no
+    record is left out, or (`bare`) kept with its time alone."""
+    out = []
+    for e in a.state.events(since, kind=kind, limit=10_000):
+        try:
+            d = json.loads(e.get("detail") or "{}")
+        except ValueError:
+            d = None
+        if isinstance(d, dict) or bare:
+            out.append({"ts": e["ts"], **(d if isinstance(d, dict) else {})})
+    return out
 
 
 def build(a, now: Optional[float] = None, days: float = 7.0) -> dict:
@@ -726,27 +774,14 @@ def build(a, now: Optional[float] = None, days: float = 7.0) -> dict:
                            paused=a._pause_intervals(now), paused_now=a.pauses.ips())
     wan = [{"ts": e["ts"], "kind": k, "s": e["value"]}
            for k in ("main-outage", "blackout", "blip") for e in a.state.events(since, kind=k, limit=2000)]
-    tg, fs = [], []
-    for e in a.state.events(since, kind="telegram", limit=2000):
-        try:
-            d = json.loads(e.get("detail") or "{}")
-        except ValueError:
-            d = {}
+    tg = []
+    for d in _details(a, "telegram", since, bare=True):
         to = to_of(d)
-        tg.append({"ts": e["ts"], "channel": d.get("channel"), "text": d.get("text") or "", "keys": d.get("keys") or [],
+        tg.append({"ts": d["ts"], "channel": d.get("channel"), "text": d.get("text") or "", "keys": d.get("keys") or [],
                    **({"to": to} if to is not None else {})})
-    for e in a.state.events(since, kind="finding", limit=2000):
-        try:
-            fs.append({"ts": e["ts"], **json.loads(e.get("detail") or "{}")})
-        except ValueError:
-            continue
+    fs = _details(a, "finding", since)
     acts = [a.actions.public(p) for p in a.actions.items if (p.get("ts") or 0) >= since]
-    renames = []
-    for e in a.state.events(since, kind="rename", limit=500):
-        try:
-            renames.append({"ts": e["ts"], **json.loads(e.get("detail") or "{}")})
-        except ValueError:
-            continue
+    renames = _details(a, "rename", since)
     try:
         seen = a.sites.seen()
     except Exception:
@@ -763,12 +798,7 @@ def build(a, now: Optional[float] = None, days: float = 7.0) -> dict:
     links = wan_links(a.cfg)
     why = lambda w: wanexplain.verdict(w, wanexplain.find(evs, w["ts"]), nw,   # noqa: E731
                                        wanexplain.context_for(w, moms, evs, ants), links=links)
-    audits = []
-    for e in a.state.events(since - 86400, kind="audit", limit=1000):
-        try:
-            audits.append({"ts": e["ts"], **json.loads(e.get("detail") or "{}")})
-        except ValueError:
-            continue
+    audits = _details(a, "audit", since - 86400)
     cw = getattr(a, "configwatch", None)
     configs = list((cw.rec.get("changes") if cw is not None else None) or [])
     try:

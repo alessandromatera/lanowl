@@ -220,78 +220,85 @@ class Records:
     # --- security --------------------------------------------------------------------------
     def _security(self, now, **_):
         a = self.a
-        U = a.updates.view()
-        items = self.security_items()
-        out: dict = {"what_matters": [f"{i['sev']}: {i['text']} ({i['from']})" for i in items
-                                      if i["top"] and not i["dismissed"]],
-                     "worth_fixing_not_urgent": [f"{i['text']} ({i['from']})" for i in items
-                                                 if not i["top"] and not i["dismissed"]]}
-        sv = a.seclog.view(now)
-        ev = lambda x: {"what": x["title"], "when": _at(x["ts"]), "where": label(a._name(x["ip"], ""), x["ip"]),
-                        "log": x["source"],
-                        "found_by": "a fixed rule" if x.get("by") == "rule" else "the log check's model",
-                        **({"times": x["count"], "last": _at(x.get("last"))} if (x.get("count") or 1) > 1 else {}),
-                        **({"detail": x["detail"]} if x.get("detail") else {}),
-                        **({"the_models_read": x["model"]["summary"]} if x.get("model") else {}),
-                        "sent_to_telegram": bool(x.get("paged"))}
-        out["log_events_open"] = [ev(x) for x in sv["open"]][:15]
-        out["log_events_handled_by_the_owner"] = [
-            {**ev(x), "handled": _at(x["handled"]["ts"]), "his_words": SecLog.owner_words(x) or "nothing"}
-            for x in sv["handled"]][:15]
-        if not U.get("enabled"):
-            out["updates"] = "the update check is switched off (updates.enabled)"
-        elif not U.get("last"):
-            out["updates"] = f"UNKNOWN: the daily check has not run yet (it runs at {U.get('at')})"
-        else:
-            fs = U.get("findings") or []
-            out["updates_checked"] = _at(U["last"])
-            out["dismissed_by_the_owner"] = [
-                {"finding": f["text"], "when": _at(f["dismissed"].get("ts")),
-                 "his_reason": f["dismissed"].get("note") or ""}
-                for f in fs if f.get("dismissed")]
-            out["machines"] = [{"machine": label(h.get("name"), h["ip"]), "os": h.get("os"),
-                                "updates_waiting": h.get("updates"),
-                                "of_which_security": h.get("security"),
-                                **({"reboot_pending_since": _at(h["reboot_since"])}
-                                   if h.get("reboot_since") else {}),
-                                **({"error": h["error"]} if h.get("error") else {})}
-                               for h in U.get("hosts") or []]
-            sc = U.get("scan") or {}
-            out["vulnerability_scan"] = (
-                {"when": _at(sc["ts"]), "devices": sc.get("devices"),
-                 "matches": {v["name"]: v.get("words") or f"{v['count']} at CVSS 7+"
-                            for v in (sc.get("found") or {}).values()}}
-                if sc.get("ts") else "not run yet")
-        rep = a._last_report or {}
-        hosts = (rep.get("host_logs") or {}).get("hosts") or []
-        out["auth_logs_watched"] = [
-            {"host": label(h.get("name"), h.get("ip")), "read_ok": h.get("ok"),
-             **({"error": h["error"]} if h.get("error") else {}),
-             "established_connections": h.get("established"),
-             "failed_logins_recently": h.get("failed_auths_window"),
-             **({"internet_scanners": f"{(h['noise_24h'] or {}).get('attempts', 0)} failed "
-                                      f"passwords from {(h['noise_24h'] or {}).get('sources', 0)} "
-                                      f"addresses since {_at((h['noise_24h'] or {}).get('since')) or '?'}"}
-                if h.get("public") and h.get("noise_24h") else {})}
-            for h in hosts] or "host-log watching is off"
+        items = [i for i in self.security_items() if not i["dismissed"]]
         d = a._discovery or {}
-        out["not_in_inventory"] = ({"count": d.get("unknown_count"),
-                                    "devices": [{k: x.get(k) for k in ("ip", "mac", "host")}
-                                                for x in (d.get("unknown") or [])[:15]]}
-                                   if d else "UNKNOWN: DHCP not read yet")
-        x = a.exposure.view()
-        if x.get("enabled"):
-            out["security_review"] = (
-                {"reviewed": _at(x["reviewed"]), "summary": x.get("summary"),
-                 "findings": [f"{f['severity']}: {label(f['name'], f['ip'])} — {f['title']}"
-                              + (" (dismissed by the owner)" if f.get("dismissed") else "")
-                              for f in x["findings"]]}
-                if x.get("reviewed") else "not run yet — it runs after the morning's update check")
         sh = a.shell.view()
-        out["sandbox_shell"] = ({"isolated": sh.get("ok"), "why": sh.get("why"),
-                                 "checked": _at(sh.get("checked"))}
-                                if sh.get("enabled") else "off")
-        return out
+        return {"what_matters": [f"{i['sev']}: {i['text']} ({i['from']})" for i in items if i["top"]],
+                "worth_fixing_not_urgent": [f"{i['text']} ({i['from']})" for i in items if not i["top"]],
+                **self._security_events(now), **self._security_updates(),
+                "auth_logs_watched": self._auth_logs(),
+                "not_in_inventory": ({"count": d.get("unknown_count"),
+                                      "devices": [{k: x.get(k) for k in ("ip", "mac", "host")}
+                                                  for x in (d.get("unknown") or [])[:15]]}
+                                     if d else "UNKNOWN: DHCP not read yet"),
+                **self._security_review(),
+                "sandbox_shell": ({"isolated": sh.get("ok"), "why": sh.get("why"),
+                                   "checked": _at(sh.get("checked"))} if sh.get("enabled") else "off")}
+
+    def _security_events(self, now: float) -> dict:
+        """What the logs showed about access: open, and handled with the owner's words."""
+        def ev(x):
+            return {"what": x["title"], "when": _at(x["ts"]), "where": label(self.a._name(x["ip"], ""), x["ip"]),
+                    "log": x["source"],
+                    "found_by": "a fixed rule" if x.get("by") == "rule" else "the log check's model",
+                    **({"times": x["count"], "last": _at(x.get("last"))} if (x.get("count") or 1) > 1 else {}),
+                    **({"detail": x["detail"]} if x.get("detail") else {}),
+                    **({"the_models_read": x["model"]["summary"]} if x.get("model") else {}),
+                    "sent_to_telegram": bool(x.get("paged"))}
+        sv = self.a.seclog.view(now)
+        return {"log_events_open": [ev(x) for x in sv["open"]][:15],
+                "log_events_handled_by_the_owner": [
+                    {**ev(x), "handled": _at(x["handled"]["ts"]), "his_words": SecLog.owner_words(x) or "nothing"}
+                    for x in sv["handled"]][:15]}
+
+    def _security_updates(self) -> dict:
+        U = self.a.updates.view()
+        if not U.get("enabled"):
+            return {"updates": "the update check is switched off (updates.enabled)"}
+        if not U.get("last"):
+            return {"updates": f"UNKNOWN: the daily check has not run yet (it runs at {U.get('at')})"}
+        sc = U.get("scan") or {}
+        return {"updates_checked": _at(U["last"]),
+                "dismissed_by_the_owner": [
+                    {"finding": f["text"], "when": _at(f["dismissed"].get("ts")),
+                     "his_reason": f["dismissed"].get("note") or ""}
+                    for f in U.get("findings") or [] if f.get("dismissed")],
+                "machines": [{"machine": label(h.get("name"), h["ip"]), "os": h.get("os"),
+                              "updates_waiting": h.get("updates"),
+                              "of_which_security": h.get("security"),
+                              **({"reboot_pending_since": _at(h["reboot_since"])} if h.get("reboot_since") else {}),
+                              **({"error": h["error"]} if h.get("error") else {})}
+                             for h in U.get("hosts") or []],
+                "vulnerability_scan": (
+                    {"when": _at(sc["ts"]), "devices": sc.get("devices"),
+                     "matches": {v["name"]: v.get("words") or f"{v['count']} at CVSS 7+"
+                                 for v in (sc.get("found") or {}).values()}}
+                    if sc.get("ts") else "not run yet")}
+
+    def _auth_logs(self):
+        hosts = ((self.a._last_report or {}).get("host_logs") or {}).get("hosts") or []
+        out = []
+        for h in hosts:
+            nz = h.get("noise_24h") or {}
+            out.append({"host": label(h.get("name"), h.get("ip")), "read_ok": h.get("ok"),
+                        **({"error": h["error"]} if h.get("error") else {}),
+                        "established_connections": h.get("established"),
+                        "failed_logins_recently": h.get("failed_auths_window"),
+                        **({"internet_scanners": f"{nz.get('attempts', 0)} failed passwords from "
+                                                 f"{nz.get('sources', 0)} addresses since {_at(nz.get('since')) or '?'}"}
+                           if h.get("public") and nz else {})})
+        return out or "host-log watching is off"
+
+    def _security_review(self) -> dict:
+        x = self.a.exposure.view()
+        if not x.get("enabled"):
+            return {}
+        if not x.get("reviewed"):
+            return {"security_review": "not run yet — it runs after the morning's update check"}
+        return {"security_review": {
+            "reviewed": _at(x["reviewed"]), "summary": x.get("summary"),
+            "findings": [f"{f['severity']}: {label(f['name'], f['ip'])} — {f['title']}"
+                         + (" (dismissed by the owner)" if f.get("dismissed") else "") for f in x["findings"]]}}
 
     def _host_updates(self, ip: str, h: dict, now: float) -> dict:
         """One machine's update facts, with every package — the view() has counts only."""
@@ -413,9 +420,8 @@ class Records:
             out["updates"] = self._host_updates(ip, hosts[ip], now)
         p = a.pauses.get(ip)
         out["paused"] = ({"since": _at(p["ts"]), "by": p.get("by")} if p else False)
-        for k in ("swept",):
-            if out.get(k):
-                out[k] = _at(out[k])
+        if out.get("swept"):
+            out["swept"] = _at(out["swept"])
         for x in out.get("actions") or []:
             x["ts"] = _at(x.get("ts"))
         return out
@@ -457,7 +463,7 @@ class Records:
         first = min((p.get("ts", 0) for p in ac.items), default=None)
         return {"actions": out, "record_starts": _at(first) or "empty — nothing proposed yet"}
 
-    def _events(self, kind: str, since: float, limit: int = 1000) -> list:
+    def _events(self, kind: str, since: float, limit: int = 50_000) -> list:
         try:
             return self.a.state.events(since, kind=kind, limit=limit)
         except Exception:
@@ -571,7 +577,7 @@ class Records:
                 "devices": [{**{k: v for k, v in r.items() if k not in ("first_seen", "last_seen", "heard")},
                              "first_seen": _at(r["first_seen"]), "last_seen": _at(r.get("heard")),
                              "last_listed": _at(r["last_seen"])}
-                            for r in rows[:max(1, min(int(limit or 50), 200))]]}
+                            for r in rows[:limit]]}
 
     def _scan(self, **_):
         s = self.a.sites
@@ -656,14 +662,15 @@ class Records:
                     continue
                 first = first or ts
                 cur = None
-                if ts >= since and _LEVELS.get(m.group(2), 20) >= floor and ok(line):
+                if ts < since or _LEVELS.get(m.group(2), 20) < floor:
+                    continue
+                line = scrub(line)               # before the cut: half a token no longer looks like one
+                if ok(line):
                     cur = [line[:400]]
                     rows.append(cur)
             elif cur is not None and len(cur) < 6:
-                cur.append(line[:300])           # a traceback's first lines
-        rows = rows[-limit:]
-        out = {"lines": [scrub("\n".join(r)) for r in rows],
-               "file_starts": _at(first)}
+                cur.append(scrub(line)[:300])    # a traceback's first lines
+        out = {"lines": ["\n".join(r) for r in rows[-limit:]], "file_starts": _at(first)}
         if first and first > since:
             out["note"] = f"UNKNOWN before {_at(first)}: the log file starts there (it rotates)"
         return out
@@ -703,20 +710,25 @@ class Records:
         The dashboard, /security and this tool read the same. The log events are open ones
         only: handled, they are the owner's business (Handled on the tab)."""
         a, out = self.a, []
-        try:
-            if a.updates.enabled:
-                for f in a.updates.view().get("findings") or []:
-                    out.append({"sev": "high" if f.get("page") else "info", "top": bool(f.get("page")),
-                                "text": f["text"], "from": "the update check", "ip": f.get("ip"),
-                                "dismissed": bool(f.get("dismissed"))})
-            x = a.exposure.view()
-            for f in x.get("findings") or []:
-                out.append({"sev": f["severity"], "top": f["severity"] in ("critical", "high"),
-                            "text": f"{label(f['name'], f['ip'])}: {f['title']}", "from": "the model's review",
-                            "ip": f["ip"], "dismissed": bool(f.get("dismissed")),
-                            "fix": f.get("fix") or ""})
-        except Exception:
-            log.warning("security items: a source failed", exc_info=True)
+
+        def updates():
+            return [{"sev": "high" if f.get("page") else "info", "top": bool(f.get("page")),
+                     "text": f["text"], "from": "the update check", "ip": f.get("ip"),
+                     "dismissed": bool(f.get("dismissed"))}
+                    for f in (a.updates.view().get("findings") or [] if a.updates.enabled else [])]
+
+        def review():
+            return [{"sev": f["severity"], "top": f["severity"] in ("critical", "high"),
+                     "text": f"{label(f['name'], f['ip'])}: {f['title']}", "from": "the model's review",
+                     "ip": f["ip"], "dismissed": bool(f.get("dismissed")), "fix": f.get("fix") or ""}
+                    for f in a.exposure.view().get("findings") or []]
+        for name, read in (("the update check", updates), ("the model's review", review)):
+            try:
+                out += read()
+            except Exception:                    # said on the list: an empty one would read as all clear
+                log.warning("security items: %s could not be read", name, exc_info=True)
+                out.append({"sev": "warning", "top": True, "text": f"What {name} found could not be read "
+                            "(lanowl's log says why)", "from": name, "ip": "", "dismissed": False})
         # what the logs showed about access, until the owner marks it handled (seclog.py)
         for x in a.seclog.view()["open"]:
             n = int(x.get("count") or 1)

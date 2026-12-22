@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+from .pause import overlaps
+
 
 @dataclass
 class Transition:
@@ -342,15 +344,18 @@ class StateStore:
                   ip, answered)
             if m["n"]:
                 st["fails"], st["first_fail"] = m["n"], m["f"]
+                if st["confirmed"] is False:     # its first misses may be older than the samples kept
+                    st["first_fail"] = min(m["f"], st["since"])
             if st["confirmed"] is not None or st["fails"]:
                 out[ip] = st
         return out
 
     def logbook(self, since_ts: float = 0.0, ip: Optional[str] = None,
                 limit: int = 200) -> list[dict]:
-        """Every confirmed down and up, newest first. An `up` carries `down_for` (seconds, or
-        None if its `down` is older than the history); a `down` carries `open` while the
-        device has not come back.
+        """Every confirmed down and up since `since_ts`, newest first, and the `down` of what is
+        still down, however long ago that was. An `up` carries `down_for` (seconds, or None if its
+        `down` is older than the history); a `down` carries `open` while the device has not come
+        back.
 
         Read from `transitions`, tidying the loose ends restarts left there before the
         tracker was restored across them: each restart wrote a second `down` for an outage
@@ -411,7 +416,7 @@ class StateStore:
                                      (ip_, running[ip_]["ts"])).fetchone()["t"]
             came_back(ip_, last or running[ip_]["ts"], running[ip_]["name"])
         out.sort(key=lambda e: e["ts"], reverse=True)
-        return [e for e in out if e["ts"] >= since_ts
+        return [e for e in out if (e["ts"] >= since_ts or e.get("open"))
                 and (ip or self._kept(e["ip"], e["name"]))][:limit]
 
     def recent_transitions(self, since_ts: float, ip: Optional[str] = None, limit: int = 100) -> list[dict]:
@@ -499,8 +504,10 @@ class StateStore:
         return [dict(r) for r in rows]
 
     def degrading(self, now: float, window_s: float = 86400,
-                  baseline_s: float = 7 * 86400, min_samples: int = 200) -> list[dict]:
-        """Devices that still answer, but measurably worse than they used to.
+                  baseline_s: float = 7 * 86400, min_samples: int = 200,
+                  paused: Optional[dict] = None) -> list[dict]:
+        """Devices that still answer, but measurably worse than they used to. One the owner had
+        paused in the window (`paused`: pause.intervals) says nothing: it was off on purpose.
 
         Every sweep is already written down; nothing has ever read it back to ask "what is
         slowly getting worse?". A pump at the edge of Wi-Fi coverage can run at ~30% packet loss
@@ -517,7 +524,7 @@ class StateStore:
         out = []
         for ip, r in recent.items():
             b = base.get(ip)
-            if not self._kept(ip):
+            if not self._kept(ip) or overlaps(paused or {}, ip, now - window_s, now):
                 continue
             if not b or r["n"] < min_samples or b["n"] < min_samples:
                 continue        # too little history to say anything honest
@@ -534,8 +541,17 @@ class StateStore:
         out.sort(key=lambda d: -d["loss_pct"])
         return out
 
+    def _open_downs(self, before: float) -> list:
+        """The rows of the outages older than `before` that are still going: the last thing known of
+        an address still probed is its `down`, and nothing answered there since."""
+        rows = self.conn.execute("SELECT rowid r, ip, kind, MAX(ts) ts FROM transitions GROUP BY ip").fetchall()
+        return [r["r"] for r in rows if r["kind"] == "down" and r["ts"] < before
+                and (self.probed is None or self.probed(r["ip"])) and (self.last_up(r["ip"]) or 0.0) < r["ts"]]
+
     def prune(self):
-        """Drop history past the retention window, and occasionally give the space back.
+        """Drop history past the retention window, and occasionally give the space back. The
+        `down` of a device that is still down stays, however old: without it an outage longer than
+        the history would vanish from the logbook, and start again at the next restart.
 
         DELETE only moves pages onto sqlite's free list, so the file never shrinks — it just
         stops growing, at whatever high-water mark the busiest fortnight set. VACUUM is the
@@ -543,7 +559,9 @@ class StateStore:
         when there is enough dead weight to be worth the pause."""
         cutoff = time.time() - self.history_days * 86400
         self.conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
-        self.conn.execute("DELETE FROM transitions WHERE ts < ?", (cutoff,))
+        still = self._open_downs(cutoff)
+        self.conn.execute(f"DELETE FROM transitions WHERE ts < ? AND rowid NOT IN ({','.join('?' * len(still))})",
+                          [cutoff, *still])
         self.conn.execute("DELETE FROM events WHERE ts < ?",
                           (time.time() - self.EVENTS_KEEP_DAYS * 86400,))
         self.conn.commit()

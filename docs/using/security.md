@@ -305,9 +305,14 @@ drift: {enabled: true, at: "07:30"}
 ```
 
 Once a day the owl reads a week of the sweep's own numbers, per device and per day, and names
-what is slowly getting worse: a device that drops every night at 02:00, a line that flaps a
-little more each week. Latency alone is never a finding, nor something already over. Only a
-high one rides a digest; the rest is on Now and in the weekly review.
+what is slowly getting worse: a camera that is gone a little longer each evening, a line that
+flaps a little more each week. Latency alone is never a finding, nor something already over. Only
+a high one rides a digest; the rest is on Now and in the weekly review.
+
+A device that fails at the **same hours every day**, about ten minutes or more, is named even when
+it is not getting worse ("not answering around 21:00, about 30 min, on 7 of the last 7 days"). It
+rides one digest, and is not told again while it stays. Low-priority devices (a TV) and those with
+`expect_offline` are left out.
 
 ## Logins and logs
 

@@ -65,9 +65,9 @@ A recovery is sent only after the problem has stayed away for 15 minutes
 returns and drops again inside that window is **one incident**: the recovery counts the
 outages instead of each one paging you.
 
-After a recovery, the same problem stays quiet for an hour (`alerts.cooldown_s`): a new
-occurrence is folded into the count. If it is still down when the hour is over, it pages
-once more, so a real problem cannot go silent.
+After a recovery message, the same problem stays quiet for an hour (`alerts.cooldown_s`): a new
+occurrence is folded into the count. If it is still down when the hour is over, or drops again
+after it, it pages once more, so a problem that keeps coming back cannot go silent.
 
 ### The digest
 

@@ -14,6 +14,7 @@ top — which of those numbers deserve the owner's attention, and why.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from typing import Optional
@@ -22,7 +23,10 @@ from . import wanexplain
 from .model import wan_links
 from .pause import overlaps
 from .report import _html, blabel, format_model_off, format_paused, human_duration, label, plural
+from .reviews import hhmm, today_at
 from .sweep import offline_mode_ips
+
+log = logging.getLogger("lanowl.weekly")
 
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
@@ -41,8 +45,7 @@ def is_due(cfg: dict, now: float, last_sent: float, since: float = 0.0) -> bool:
     day = str(w.get("day", "sun")).lower()[:3]
     if day not in _DAYS or lt.tm_wday != _DAYS.index(day):
         return False
-    hh, mm = (int(x) for x in str(w.get("time", "10:00")).split(":"))
-    slot = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
+    slot = today_at(hhmm(w.get("time"), "10:00"), now)
     return now >= slot and last_sent < slot and slot - since >= FIRST_WEEK_S
 
 
@@ -54,136 +57,131 @@ def _random_mac(mac: str) -> bool:
         return False
 
 
+def _detail(detail) -> Optional[dict]:
+    """An event's detail as the record it is, or None."""
+    try:
+        d = json.loads(detail)
+    except (TypeError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
 def _channel(detail: str) -> str:
     """A telegram event's channel: JSON with the text, or (older rows) the whole detail."""
     if str(detail).startswith("{"):
-        try:
-            return str(json.loads(detail).get("channel") or "")
-        except ValueError:
-            return ""
+        return str((_detail(detail) or {}).get("channel") or "")
     return str(detail)
+
+
+def _outages(week: dict) -> int:
+    """Transitions -> outages: a down and its up are one, a lone one is one."""
+    return week["transitions"] // 2 + week["transitions"] % 2
+
+
+def _device_facts(state, inv, start: float, prev: float, now: float, paused: dict) -> dict:
+    """The uptime league: every device that matters, but the ones dark on schedule and the ones
+    paused at any point this week — a holiday is not downtime."""
+    scheduled = offline_mode_ips(inv)
+    cur, last = state.week_stats(start, now), state.week_stats(prev, start)
+    rows = []
+    for d in inv.devices:
+        s, p = cur.get(d.ip) or {}, last.get(d.ip) or {}
+        if d.criticality not in ("critical", "high", "warning") or d.ip in scheduled \
+                or overlaps(paused, d.ip, start, now) or s.get("uptime_pct") is None:
+            continue
+        rows.append({"device": label(d.name, d.ip), "uptime_pct": s["uptime_pct"], "outages": _outages(s),
+                     "latency_ms": s["latency_ms"], "last_week_uptime_pct": p.get("uptime_pct"),
+                     "last_week_outages": _outages(p) if p else None})
+    out = {"watched": len(rows),
+           "at_or_above_99_5_pct": sum(1 for r in rows if r["uptime_pct"] >= 99.5),
+           "worst_uptime": sorted([r for r in rows if r["uptime_pct"] < 99.5], key=lambda r: r["uptime_pct"])[:5],
+           "most_outages": sorted([r for r in rows if r["outages"] >= 3], key=lambda r: -r["outages"])[:5]}
+    try:
+        names = {d.ip: d.name for d in inv.devices}
+        out["degrading_last_24h"] = [{"device": label(names.get(r["ip"], ""), r["ip"]), "why": r["why"]}
+                                     for r in state.degrading(now, paused=paused)[:5]]
+    except Exception:
+        log.warning("weekly: the getting-worse numbers could not be read", exc_info=True)
+    return out
+
+
+def _main_link_facts(wanwatch, start: float, prev: float) -> dict:
+    """The main link's own drops, only with a failover the router's log reports (wan.watch)."""
+    L = wan_links(getattr(wanwatch, "cfg", None) or {})
+    if wanwatch is None or not L["failover"] or not getattr(wanwatch, "_edge_patterns", lambda: ("", ""))()[0]:
+        return {}
+    outs = wanwatch.outages_from_log()
+    this = [(s, e) for s, e in outs if s.timestamp() >= start]
+    secs = [(e - s).total_seconds() for s, e in this]
+    covers = wanwatch.log_rows[0][0].timestamp() if wanwatch.log_rows else None
+    per_day: dict = {}
+    for s, _ in this:
+        k = s.strftime("%a %d/%m")
+        per_day[k] = per_day.get(k, 0) + 1
+    return {"main_name": L["main"],
+            # the router's log never read: not zero drops, nobody knows
+            "main_drops": len(this) if covers else "UNKNOWN: the router's log has not been read",
+            "main_drops_since": time.strftime("%d/%m", time.localtime(covers)) if covers and covers > start else None,
+            "main_down_total": human_duration(sum(secs)) if secs else "0s",
+            "main_longest": human_duration(max(secs)) if secs else None,
+            "main_drops_per_day": per_day,
+            "last_week_main_drops": sum(1 for s, _ in outs if prev <= s.timestamp() < start),
+            "last_week_complete": bool(covers) and covers <= prev}
+
+
+def _new_facts(state, start: float, discovery: Optional[dict]) -> dict:
+    new = state.new_macs(start)
+    named = [n for n in new if not _random_mac(n.get("mac", ""))]
+    out = {"count": len(new), "with_random_mac": len(new) - len(named),
+           "others": [f"{n.get('host') or '(no name)'} {n.get('ip')} {n.get('mac')}"
+                      + (f" at {n['site']}" if n.get("site") not in (None, "home") else "")
+                      + (" (fixed address)" if n.get("how") in ("arp", "scan") else "") for n in named[:6]]}
+    if discovery:
+        out["unknown_in_dhcp_now"] = discovery.get("unknown_count")
+    return out
 
 
 def compute_facts(state, inv, wanwatch=None, hostlog=None, discovery: Optional[dict] = None,
                   now: Optional[float] = None, days: int = 7, paused: Optional[dict] = None,
                   paused_now: Optional[list] = None) -> dict:
     """`paused`: {ip: [(start, end)]} (pause.intervals). A device paused at any point this
-    week is left out of the uptime league — a holiday is not downtime — and the ones still
-    paused are listed, so a pause gets a weekly reminder even when nothing else is said.
-    `paused_now`: the report's `paused` list."""
+    week is left out of the uptime league, and the ones still paused are listed, so a pause gets
+    a weekly reminder even when nothing else is said. `paused_now`: the report's `paused` list."""
     now = now or time.time()
     start, prev = now - days * 86400, now - 2 * days * 86400
-    scheduled = offline_mode_ips(inv)
-    watched = {d.ip: d for d in inv.devices
-               if d.criticality in ("critical", "high", "warning") and d.ip not in scheduled
-               and not overlaps(paused or {}, d.ip, start, now)}
-
-    cur = state.week_stats(start, now)
-    last = state.week_stats(prev, start)
-    rows = []
-    for ip, d in watched.items():
-        s = cur.get(ip)
-        if not s or s.get("uptime_pct") is None:
-            continue
-        p = last.get(ip) or {}
-        rows.append({"device": label(d.name, ip), "uptime_pct": s["uptime_pct"],
-                     "outages": s["transitions"] // 2 + s["transitions"] % 2,
-                     "latency_ms": s["latency_ms"],
-                     "last_week_uptime_pct": p.get("uptime_pct"),
-                     "last_week_outages": (p.get("transitions", 0) // 2
-                                           + p.get("transitions", 0) % 2) if p else None})
-    worst = sorted([r for r in rows if r["uptime_pct"] < 99.5], key=lambda r: r["uptime_pct"])
-    flappy = sorted([r for r in rows if r["outages"] >= 3], key=lambda r: -r["outages"])
-
-    facts: dict = {
-        "period": f"{time.strftime('%d/%m', time.localtime(start))} – "
-                  f"{time.strftime('%d/%m', time.localtime(now))}",
-        "devices": {"watched": len(rows),
-                    "at_or_above_99_5_pct": sum(1 for r in rows if r["uptime_pct"] >= 99.5),
-                    "worst_uptime": worst[:5], "most_outages": flappy[:5]},
-    }
+    ev = state.events(start, limit=100_000)          # every one: these are counts
+    first = state.first_event_ts()
+    since = time.strftime("%d/%m", time.localtime(first)) if first and first > start else None
+    day = lambda ts: time.strftime("%d/%m", time.localtime(ts))      # noqa: E731
+    facts: dict = {"period": f"{day(start)} – {day(now)}",
+                   "devices": _device_facts(state, inv, start, prev, now, paused or {})}
     if paused_now:
         facts["paused_by_owner"] = [
             {"device": label(p.get("name"), p.get("ip")), "ip": p.get("ip"),
              "name": p.get("name"), "ts": p.get("ts"), "up": p.get("up"),
              "since": time.strftime("%d/%m %H:%M", time.localtime(p["ts"]))}
             for p in paused_now]
-    try:
-        deg = state.degrading(now)
-        names = {d.ip: d.name for d in inv.devices}
-        facts["devices"]["degrading_last_24h"] = [
-            {"device": label(names.get(r["ip"], ""), r["ip"]), "why": r["why"]} for r in deg[:5]]
-    except Exception:
-        pass
 
-    # --- the internet
-    wan: dict = {}
-    # the main link's own drops only with a failover the router's log reports (wan.watch)
-    L = wan_links(getattr(wanwatch, "cfg", None) or {})
-    if wanwatch is not None and L["failover"] and getattr(wanwatch, "_edge_patterns", lambda: ("", ""))()[0]:
-        wan["main_name"] = L["main"]
-        outs = wanwatch.outages_from_log()
-        this = [(s, e) for s, e in outs if s.timestamp() >= start]
-        before = [(s, e) for s, e in outs if prev <= s.timestamp() < start]
-        secs = [(e - s).total_seconds() for s, e in this]
-        covers = wanwatch.log_rows[0][0].timestamp() if wanwatch.log_rows else now
-        wan["main_drops"] = len(this)
-        wan["main_down_total"] = human_duration(sum(secs)) if secs else "0s"
-        wan["main_longest"] = human_duration(max(secs)) if secs else None
-        per_day: dict = {}
-        for s, _ in this:
-            k = s.strftime("%a %d/%m")
-            per_day[k] = per_day.get(k, 0) + 1
-        wan["main_drops_per_day"] = per_day
-        wan["last_week_main_drops"] = len(before)
-        wan["last_week_complete"] = covers <= prev
-    ev = state.events(start)
-    # one per moment: a short one recorded as a blip AND a blackout is the blip
+    # --- the internet; one per moment: a short one recorded as a blip AND a blackout is the blip
     wm = wanexplain.merge([e for e in ev if e["kind"] in wanexplain.WAN_KINDS])
-    black = [e for e in wm if e["kind"] == "blackout"]
-    blips = [e for e in wm if e["kind"] == "blip"]
-    wan["no_internet_at_all"] = {"times": len(black),
-                                 "total": human_duration(sum(e["s"] for e in black))}
-    wan["short_blips_not_paged"] = len(blips)
-    first = state.first_event_ts()
-    wan["blackouts_tracked_since"] = (time.strftime("%d/%m", time.localtime(first))
-                                      if first and first > start else None)
-    facts["internet"] = wan
+    black = [e["s"] for e in wm if e["kind"] == "blackout"]
+    facts["internet"] = {**_main_link_facts(wanwatch, start, prev),
+                         "no_internet_at_all": {"times": len(black), "total": human_duration(sum(black))},
+                         "short_blips_not_paged": sum(1 for e in wm if e["kind"] == "blip"),
+                         "blackouts_tracked_since": since}
 
     # --- what the checks said, and what was sent
-    finds = []
-    for e in ev:
-        if e["kind"] == "finding":
-            try:
-                finds.append(json.loads(e["detail"]))
-            except ValueError:
-                pass
-    facts["log_checks"] = {"triaged": len(finds),
-                           "problems": [f.get("summary") for f in finds if f.get("problem")][:6]}
+    finds = [f for f in (_detail(e["detail"]) for e in ev if e["kind"] == "finding") if f is not None]
+    probs = [f.get("summary") for f in finds if f.get("problem")]
+    facts["log_checks"] = {"triaged": len(finds), "problems_n": len(probs), "problems": probs[:6]}
     sent = [_channel(e["detail"]) for e in ev if e["kind"] == "telegram"]
-    facts["messages_sent"] = {"alerts": sent.count("critical"), "digests": sent.count("digest")}
-    if first and first > start:
-        facts["messages_sent"]["counted_since"] = time.strftime("%d/%m", time.localtime(first))
-
-    # --- the network's membership
-    new = state.new_macs(start)
-    facts["new_on_network"] = {
-        "count": len(new),
-        "with_random_mac": sum(1 for n in new if _random_mac(n.get("mac", ""))),
-        "others": [f"{n.get('host') or '(no name)'} {n.get('ip')} {n.get('mac')}"
-                   + (f" at {n['site']}" if n.get("site") not in (None, "home") else "")
-                   + (" (fixed address)" if n.get("how") in ("arp", "scan") else "")
-                   for n in new if not _random_mac(n.get("mac", ""))][:6],
-    }
-    if discovery:
-        facts["new_on_network"]["unknown_in_dhcp_now"] = discovery.get("unknown_count")
-
-    # --- the public box
-    if hostlog is not None:
-        for h in getattr(hostlog, "hosts", []):
-            if h.public:
-                facts.setdefault("public_hosts", []).append(
-                    {"host": f"{h.name} ({h.ip})", "last_24h": hostlog.noise_24h(h)})
+    facts["messages_sent"] = {"alerts": sent.count("critical"), "digests": sent.count("digest"),
+                              **({"counted_since": since} if since else {})}
+    facts["new_on_network"] = _new_facts(state, start, discovery)      # the network's membership
+    public = [{"host": f"{h.name} ({h.ip})", "last_24h": hostlog.noise_24h(h)}
+              for h in getattr(hostlog, "hosts", None) or [] if h.public]
+    if public:
+        facts["public_hosts"] = public
     return facts
 
 
@@ -215,13 +213,16 @@ def format_weekly(facts: dict, narrative: Optional[str]) -> str:
     lines.append("<b>Numbers</b>")
     w = facts.get("internet") or {}
     if "main_drops" in w:
-        lw = w.get("last_week_main_drops")
-        cmp_ = (f" (last week: {lw}{'' if w.get('last_week_complete') else '+, log incomplete'})"
-                if lw is not None else "")
-        longest = f", longest {w['main_longest']}" if w.get("main_longest") else ""
         name = str(w.get("main_name") or "Main link")
-        lines.append(f"🌐 {name[:1].upper() + name[1:]}: {plural(w['main_drops'], 'drop')}, {w['main_down_total']} down"
-                     f"{longest}{cmp_}")
+        said = "unknown, the router's log has not been read"
+        if isinstance(w["main_drops"], int):
+            lw = w.get("last_week_main_drops")
+            said = (f"{plural(w['main_drops'], 'drop')}, {w['main_down_total']} down"
+                    + (f", longest {w['main_longest']}" if w.get("main_longest") else "")
+                    + (f" since {w['main_drops_since']}, where the log starts" if w.get("main_drops_since") else "")
+                    + (f" (last week: {lw}{'' if w.get('last_week_complete') else '+, log incomplete'})"
+                       if lw is not None and not w.get("main_drops_since") else ""))
+        lines.append(f"🌐 {name[:1].upper() + name[1:]}: {said}")
     nia = w.get("no_internet_at_all") or {}
     since = f" (tracked since {w['blackouts_tracked_since']})" if w.get("blackouts_tracked_since") else ""
     lines.append(f"🔴 No internet at all: "
@@ -250,7 +251,7 @@ def format_weekly(facts: dict, narrative: Optional[str]) -> str:
     lc = facts.get("log_checks") or {}
     if lc.get("triaged"):
         lines.append(f"🔎 Log checks: {plural(lc['triaged'], 'batch')} read, "
-                     f"{len(lc.get('problems') or [])} worth reporting")
+                     f"{lc.get('problems_n', len(lc.get('problems') or []))} worth reporting")
     for h in facts.get("public_hosts") or []:
         nz = h.get("last_24h") or {}
         if nz.get("attempts"):

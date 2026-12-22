@@ -71,6 +71,21 @@ def routeros_uptime(text: str) -> Optional[float]:
     return float(sum(int(n) * _UNIT_S[u] for n, u in parts)) if parts else None
 
 
+# RouterOS writes this in the export itself when it could not read a section
+_ROS_FAILED = re.compile(r"^\s*#\s*((?:error exporting|interrupted).*)", re.I | re.M)
+
+
+def ros_export_failed(text: str) -> str:
+    """What a RouterOS export says it could not read, or "" when it is whole."""
+    m = _ROS_FAILED.search(text or "")
+    return m.group(1).strip()[:160] if m else ""
+
+
+def ros7(version: str) -> bool:
+    """Is this RouterOS 7 or newer? Its exports hide secrets unless asked; older ones the opposite."""
+    return int((re.findall(r"\d+", version or "") or ["0"])[0]) >= 7
+
+
 def routeros_field(text: str, name: str) -> str:
     m = re.search(rf"^\s*{re.escape(name)}:\s*(.+?)\s*$", text or "", re.M)
     return m.group(1) if m else ""

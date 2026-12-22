@@ -38,6 +38,7 @@ probe not answering is how it should be, not "dead". So the checks read which li
 from __future__ import annotations
 
 import asyncio
+import calendar
 import contextlib
 import ipaddress
 import json
@@ -100,9 +101,11 @@ async def _exec(argv: list, timeout_s: float, stdin: Optional[bytes] = None,
     try:
         out, err = await asyncio.wait_for(p.communicate(stdin), timeout=timeout_s)
     except asyncio.TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            p.kill()
         return None, "", f"no answer within {timeout_s:.0f}s"
+    finally:
+        if p.returncode is None:             # timed out, or stopped by whoever waited for it
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
     return p.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
 
@@ -125,6 +128,15 @@ def parse_nmap_xml(text: str) -> Optional[list]:
                     "service": (sv.get("name") if sv is not None else "") or "",
                     "version": ver})
     return out
+
+
+def unknown(why: str, output: str = "") -> dict:
+    """The result of a check that could not look: never "nothing there"."""
+    return {"ok": False, "summary": f"UNKNOWN — {why}", "output": output}
+
+
+def _last(text: str, n: int = 160) -> str:
+    return ((text or "").strip().splitlines() or [""])[-1][:n]
 
 
 def clip(text: str, n: int = OUT_MAX) -> str:
@@ -198,7 +210,7 @@ def _speed_of(results: list, what: str) -> tuple:
         except ValueError:
             why = why or (err or out).strip()[:120] or f"exit {rc}"
             continue
-        if rc not in (0, 28) and size <= 0:
+        if rc == 22 or rc not in (0, 28) and size <= 0:       # 22: an error page is not a speed
             why = why or (err or "").strip()[:120] or f"exit {rc}"
             continue
         rows.append((t0, t1, size, ip, rc == 28))
@@ -269,6 +281,16 @@ CATALOG = {
     "site_dhcp":      {"where": "site", "t": 30, "d": "site — who is on that site's DHCP right now: address, MAC, name"},
     "site_speed_test": {"where": "site", "t": 120, "d": "site — that site's internet download speed (10 MB, timed on its router). It uses THEIR bandwidth: only when the owner asks for it"},
 }
+# check -> the shape of its slots (Checks._slots_<shape>); a check without one cannot be planned
+_SLOTS = {n: shape for shape, names in {
+    "ping": "ping lan_ping outside_ping mtr lan_mtr outside_mtr router_ping site_ping",
+    "trace": "traceroute lan_traceroute outside_traceroute router_traceroute",
+    "site": "site_dhcp site_speed_test", "link": "link_test", "dns": "dns_compare dns_trace lan_dns",
+    "web": "http_timing tls_cert", "whois": "whois", "subnet": "ping_sweep router_ip_scan",
+    "scan": "port_check nmap_ports nmap_all_ports nmap_services nmap_tls",
+    "iface": "router_port router_torch", "arp": "arping router_arp_ping",
+    "host": "host_health host_net nic_stats unit_status", "capture": "capture vps_capture",
+    "none": "public_ip speed_test lan_neighbors wg_status"}.items() for n in names.split()}
 # The checks the hourly audit may run by itself, with no session:
 # PASSIVE — they look at a path, a resolver, a certificate, a tunnel's or a host's state, and
 # send a handful of packets at most. Not here, and still behind a session: nmap and port
@@ -386,14 +408,14 @@ class Checks:
         d = self.a.inv.get(ip)
         return label(d.name, ip) if d else ip
 
-    def _in_lan(self, ip: str) -> bool:
+    def _in_lan(self, ip: str, main: bool = False) -> bool:
         """On a network lanowl looks after: `lan_subnets`, and every site's (sites.py
-        — not only the main LAN)."""
+        — not only the main LAN). `main`: on the main LAN itself, where ARP can ask."""
         try:
             a = ipaddress.ip_address(ip)
         except ValueError:
             return False
-        return any(a in n for n in self._known_nets())
+        return any(a in n for n in (self.lan_nets if main else self._known_nets()))
 
     def _known_nets(self) -> list:
         """`lan_subnets` and every site's networks (sites.py)."""
@@ -451,7 +473,7 @@ class Checks:
             raw = v.split(",")
         try:
             ports = sorted({int(x) for x in raw})
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise CheckError("ports must be numbers")
         if not ports or len(ports) > most or not all(0 < x < 65536 for x in ports):
             raise CheckError(f"give 1 to {most} ports (1-65535)")
@@ -463,7 +485,7 @@ class Checks:
             return default
         try:
             n = int(float(v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise CheckError(f"{what} must be a number")
         return max(lo, min(hi, n))
 
@@ -509,127 +531,134 @@ class Checks:
                 raise CheckError(f"{name} is not allowed for lanowl's router user (it "
                                  f"needs the `{c['needs']}` policy on its group, in Winbox). "
                                  f"Use the checks from {self.here} or the LAN host instead.")
-        a = args if isinstance(args, dict) else {}
-        n: dict = {}
+        n = getattr(self, "_slots_" + _SLOTS[name])(name, args if isinstance(args, dict) else {})
         where = c["where"]
-        tgt = lambda: self._target(a.get("target") or a.get("ip") or a.get("device"))   # noqa: E731
-        if name in ("ping", "lan_ping", "outside_ping", "mtr", "lan_mtr", "outside_mtr"):
-            n["target"] = tgt()
-            n["count"] = self._int(a.get("count"), 10, 1, 30, "count")
-        elif name in ("traceroute", "lan_traceroute", "outside_traceroute", "router_traceroute"):
-            n["target"] = tgt()
-            if name == "traceroute":
-                mode = str(a.get("mode") or "icmp").lower()
-                if mode not in ("udp", "icmp", "tcp"):
-                    raise CheckError("mode must be udp, icmp or tcp")
-                n["mode"] = mode
-                if mode == "tcp":
-                    n["port"] = self._ports(a.get("port") or 443, 1)[0]
-        elif where == "site":
-            site = str(a.get("site") or "").strip().lower()
-            keys = [x["key"] for x in self.a.sites.remote()] if getattr(self.a, "sites", None) else []
-            if site not in keys:
-                raise CheckError(f"site must be one of: {', '.join(keys) or 'none'}")
-            n["site"] = site
-            if name == "site_ping":
-                n["target"] = tgt()
-                n["count"] = self._int(a.get("count"), 5, 1, 10, "count")
-        elif name == "link_test":
-            link = str(a.get("link") or "both").lower()
-            if not self._link_test_ok():
-                raise CheckError("no backup internet link with per-link probes is configured (wan.path)")
-            if link not in ("main", "backup", "both"):
-                raise CheckError("link must be main, backup or both")
-            n["link"] = link
-        elif name in ("dns_compare", "dns_trace", "lan_dns"):
-            n["name"] = self._name(a.get("name") or a.get("target"))
-            n["type"] = self._dtype(a.get("type"))
-        elif name in ("http_timing", "tls_cert"):
-            n["target"] = tgt()
-            mode = str(a.get("mode") or "https").lower()
-            if name == "http_timing" and mode not in ("https", "http"):
-                raise CheckError("mode must be https or http")
-            if name == "http_timing":
-                n["mode"] = mode
-            dflt = 443 if (name == "tls_cert" or mode == "https") else 80
-            n["port"] = self._ports(a.get("port") or dflt, 1)[0]
-            dev = self.a.inv.get(n["target"])
-            if dev is not None and dev.group in ("security",):
-                raise CheckError(f"{name} is not allowed on {dev.name} ({dev.group})")
-        elif name == "port_check":
-            n["device"] = self._device(a.get("device") or a.get("target") or a.get("ip"), name)
-            n["ports"] = self._ports(a.get("ports") or a.get("port"), 20)
-        elif name == "whois":
-            ip = str(a.get("target") or a.get("ip") or "").strip()
-            try:
-                g = ipaddress.ip_address(ip).is_global
-            except ValueError:
-                g = False
-            if not g:
-                raise CheckError("whois needs a public IP address")
-            n["target"] = ip
-        elif name in ("public_ip", "speed_test", "lan_neighbors", "wg_status"):
-            pass
-        elif name in ("ping_sweep", "router_ip_scan"):
-            n["subnet"] = self._subnet(a.get("subnet") or "192.168.10.0/24")
-            if name == "router_ip_scan":
-                n["seconds"] = self._int(a.get("seconds"), 6, 2, 10, "seconds")
-        elif name in ("nmap_ports", "nmap_all_ports"):
-            n["device"] = self._device(a.get("device") or a.get("target") or a.get("ip"), name)
-        elif name in ("nmap_services", "nmap_tls"):
-            n["device"] = self._device(a.get("device") or a.get("target") or a.get("ip"), name)
-            n["ports"] = self._ports(a.get("ports") or a.get("port"), 10 if name == "nmap_services" else 5)
-        elif name == "router_port":
-            n["iface"] = self._iface(a.get("iface"))
-        elif name == "router_ping":
-            n["target"] = tgt()
-            n["count"] = self._int(a.get("count"), 5, 1, 10, "count")
-        elif name == "router_arp_ping":
-            ip = str(a.get("device") or a.get("target") or a.get("ip") or "").strip()
-            if not _IPV4.match(ip) or not self._in_lan(ip):
-                raise CheckError("router_arp_ping needs an address on the main LAN")
-            n["device"] = ip
-        elif name == "router_torch":
-            n["iface"] = self._iface(a.get("iface"))
-            n["seconds"] = self._int(a.get("seconds"), 5, 2, 10, "seconds")
-        elif name in ("host_health", "host_net", "nic_stats"):
-            n["host"] = self._host(a.get("host") or a.get("target") or a.get("ip"))
-        elif name == "unit_status":
-            n["host"] = self._host(a.get("host") or a.get("ip"))
-            u = str(a.get("unit") or "").strip()
-            if not _UNIT.match(u):
-                raise CheckError(f"unit must be a systemd unit name, not {u!r}")
-            n["unit"] = u
-        elif name == "arping":
-            ip = str(a.get("device") or a.get("target") or a.get("ip") or "").strip()
-            if not _IPV4.match(ip) or not self._in_lan(ip):
-                raise CheckError("arping needs an address on the main LAN (ARP does not cross "
-                                 "the router)")
-            n["device"] = ip
-            n["count"] = self._int(a.get("count"), 3, 1, 10, "count")
-        elif name in ("vps_capture", "capture"):
-            if name == "vps_capture":
-                n["iface"] = self._iface(a.get("iface") or self.vps_iface)
-            # the address to filter on is `target`: `host` means which machine a check runs on
-            if a.get("target"):
-                h = str(a["target"]).strip()
-                if not _IPV4.match(h):
-                    raise CheckError(f"target (for {name}) must be an IPv4 address")
-                n["filter"] = h
-            if a.get("port") not in (None, ""):
-                n["port"] = self._ports(a.get("port"), 1)[0]
-            if a.get("proto"):
-                pr = str(a["proto"]).lower()
-                allowed = ("tcp", "udp", "icmp") + (("arp",) if name == "capture" else ())
-                if pr not in allowed:
-                    raise CheckError(f"proto must be {', '.join(allowed)}")
-                n["proto"] = pr
-            n["count"] = self._int(a.get("count"), 50, 1, 100, "count")
-            n["seconds"] = self._int(a.get("seconds"), 10, 2, 20, "seconds")
         if where == "host":
             where = "lan" if n["host"] == self.home_server else "vps"
         return {"check": name, "where": where, "args": n, "label": self._label(name, where, n),
                 "command": self._command(name, n)}
+
+    # One method per shape of slots (_SLOTS says which check has which): what the model gave, held
+    # to it. Only what these return ever reaches a command.
+    def _slots_none(self, name: str, a: dict) -> dict:
+        return {}
+
+    def _tgt(self, a: dict) -> str:
+        return self._target(a.get("target") or a.get("ip") or a.get("device"))
+
+    @staticmethod
+    def _addr(a: dict):
+        return a.get("device") or a.get("target") or a.get("ip")
+
+    def _slots_ping(self, name: str, a: dict) -> dict:
+        dflt, most = (5, 10) if name in ("router_ping", "site_ping") else (10, 30)
+        n = {"site": self._site(a)} if name == "site_ping" else {}
+        return {**n, "target": self._tgt(a), "count": self._int(a.get("count"), dflt, 1, most, "count")}
+
+    def _slots_trace(self, name: str, a: dict) -> dict:
+        n = {"target": self._tgt(a)}
+        if name == "traceroute":
+            n["mode"] = str(a.get("mode") or "icmp").lower()
+            if n["mode"] not in ("udp", "icmp", "tcp"):
+                raise CheckError("mode must be udp, icmp or tcp")
+            if n["mode"] == "tcp":
+                n["port"] = self._ports(a.get("port") or 443, 1)[0]
+        return n
+
+    def _site(self, a: dict) -> str:
+        site = str(a.get("site") or "").strip().lower()
+        keys = [x["key"] for x in self.a.sites.remote()] if getattr(self.a, "sites", None) else []
+        if site not in keys:
+            raise CheckError(f"site must be one of: {', '.join(keys) or 'none'}")
+        return site
+
+    def _slots_site(self, name: str, a: dict) -> dict:
+        return {"site": self._site(a)}
+
+    def _slots_link(self, name: str, a: dict) -> dict:
+        link = str(a.get("link") or "both").lower()
+        if not self._link_test_ok():
+            raise CheckError("no backup internet link with per-link probes is configured (wan.path)")
+        if link not in ("main", "backup", "both"):
+            raise CheckError("link must be main, backup or both")
+        return {"link": link}
+
+    def _slots_dns(self, name: str, a: dict) -> dict:
+        return {"name": self._name(a.get("name") or a.get("target")), "type": self._dtype(a.get("type"))}
+
+    def _slots_web(self, name: str, a: dict) -> dict:
+        n = {"target": self._tgt(a)}
+        mode = str(a.get("mode") or "https").lower() if name == "http_timing" else "https"
+        if mode not in ("https", "http"):
+            raise CheckError("mode must be https or http")
+        if name == "http_timing":
+            n["mode"] = mode
+        n["port"] = self._ports(a.get("port") or (443 if mode == "https" else 80), 1)[0]
+        dev = self.a.inv.get(n["target"])
+        if dev is not None and dev.group == "security":
+            raise CheckError(f"{name} is not allowed on {dev.name} ({dev.group})")
+        return n
+
+    def _slots_whois(self, name: str, a: dict) -> dict:
+        ip = str(a.get("target") or a.get("ip") or "").strip()
+        try:
+            ok = ipaddress.ip_address(ip).is_global
+        except ValueError:
+            ok = False
+        if not ok:
+            raise CheckError("whois needs a public IP address")
+        return {"target": ip}
+
+    def _slots_subnet(self, name: str, a: dict) -> dict:
+        n = {"subnet": self._subnet(a.get("subnet") or (self.lan_nets[0] if self.lan_nets else ""))}
+        if name == "router_ip_scan":
+            n["seconds"] = self._int(a.get("seconds"), 6, 2, 10, "seconds")
+        return n
+
+    def _slots_scan(self, name: str, a: dict) -> dict:
+        n = {"device": self._device(self._addr(a), name)}
+        most = {"port_check": 20, "nmap_services": 10, "nmap_tls": 5}.get(name)
+        if most:
+            n["ports"] = self._ports(a.get("ports") or a.get("port"), most)
+        return n
+
+    def _slots_iface(self, name: str, a: dict) -> dict:
+        n = {"iface": self._iface(a.get("iface"))}
+        if name == "router_torch":
+            n["seconds"] = self._int(a.get("seconds"), 5, 2, 10, "seconds")
+        return n
+
+    def _slots_arp(self, name: str, a: dict) -> dict:
+        ip = str(self._addr(a) or "").strip()
+        if not _IPV4.match(ip) or not self._in_lan(ip, main=True):
+            raise CheckError(f"{name} needs an address on the main LAN (ARP does not cross the router)")
+        return {"device": ip, **({"count": self._int(a.get("count"), 3, 1, 10, "count")} if name == "arping" else {})}
+
+    def _slots_host(self, name: str, a: dict) -> dict:
+        if name != "unit_status":
+            return {"host": self._host(a.get("host") or a.get("target") or a.get("ip"))}
+        n = {"host": self._host(a.get("host") or a.get("ip")), "unit": str(a.get("unit") or "").strip()}
+        if not _UNIT.match(n["unit"]):
+            raise CheckError(f"unit must be a systemd unit name, not {n['unit']!r}")
+        return n
+
+    def _slots_capture(self, name: str, a: dict) -> dict:
+        n = {"iface": self._iface(a.get("iface") or self.vps_iface)} if name == "vps_capture" else {}
+        # the address to filter on is `target`: `host` means which machine a check runs on
+        if a.get("target"):
+            n["filter"] = str(a["target"]).strip()
+            if not _IPV4.match(n["filter"]):
+                raise CheckError(f"target (for {name}) must be an IPv4 address")
+        if a.get("port") not in (None, ""):
+            n["port"] = self._ports(a.get("port"), 1)[0]
+        if a.get("proto"):
+            n["proto"] = str(a["proto"]).lower()
+            allowed = ("tcp", "udp", "icmp") + (("arp",) if name == "capture" else ())
+            if n["proto"] not in allowed:
+                raise CheckError(f"proto must be {', '.join(allowed)}")
+        n["count"] = self._int(a.get("count"), 50, 1, 100, "count")
+        n["seconds"] = self._int(a.get("seconds"), 10, 2, 20, "seconds")
+        return n
 
     def _label(self, name: str, where: str, n: dict) -> str:
         what = n.get("target") or n.get("name") or n.get("subnet") or n.get("iface") or \
@@ -785,12 +814,10 @@ class Checks:
             res = await asyncio.wait_for(self._run(name, plan["where"], n),
                                          timeout=CATALOG[name]["t"] + 15)
         except asyncio.TimeoutError:
-            res = {"ok": False, "summary": f"UNKNOWN — no result within {CATALOG[name]['t']}s",
-                   "output": ""}
+            res = unknown(f"no result within {CATALOG[name]['t']}s")
         except Exception as e:
             log.exception("checks: %s failed", name)
-            res = {"ok": False, "summary": f"UNKNOWN — the check itself failed ({type(e).__name__})",
-                   "output": str(e)[:300]}
+            res = unknown(f"the check itself failed ({type(e).__name__})", str(e)[:300])
         res["secs"] = round(time.time() - t0, 1)
         res["output"] = clip(res.get("output") or "")
         return res
@@ -800,7 +827,8 @@ class Checks:
         h = next((x for x in (getattr(hl, "hosts", None) or []) if x.ip == host), None)
         if h is None:
             return None, "", f"{host} is not a host lanowl logs in to"
-        return await _exec(hl._ssh_argv(h, remote), timeout_s)
+        rc, out, err = await _exec(hl._ssh_argv(h, remote), timeout_s)
+        return rc, out, self.a.access.heard(host, rc, err, "hostlog")
 
     async def _rest(self, method: str, path: str, body: Optional[dict], timeout_s: float = 25):
         """A router call in REST's terms (GET `interface`, POST `ping` {…}): the rows, or
@@ -814,9 +842,8 @@ class Checks:
         if where in ("lan", "vps"):
             host = n.get("host") or (self.home_server if where == "lan" else self.vps)
             rc, out, err = await self._ssh(host, self._remote(name, n), T)
-            if rc is None:
-                return {"ok": False, "summary": f"UNKNOWN — could not run it on {self._who(host)}: {err}",
-                        "output": ""}
+            if rc is None or rc == 255 and not out.strip():      # 255: ssh itself did not get in
+                return unknown(f"could not run it on {self._who(host)}: {_last(err) or 'no answer'}")
             text = out + (("\n" + err) if err.strip() else "")
             return self._summarise(name, n, rc, text)
         if where == "router":
@@ -833,7 +860,7 @@ class Checks:
             return await asyncio.gather(*[_exec(argv, SPEED_MAX_S + 5, stdin=stdin)
                                           for _ in range(SPEED_STREAMS)])
 
-        curl = ["curl", "-sS", "-o", "/dev/null", "--max-time", str(SPEED_MAX_S)]
+        curl = ["curl", "-sSf", "-o", "/dev/null", "--max-time", str(SPEED_MAX_S)]
         busy = _PING + ["-w", str(SPEED_MAX_S + 10), SPEED_PING]
         _, out, _ = await _exec(_PING + ["-c", "10", SPEED_PING], 15)
         idle, idle_line = _ping_words(out, "idle")
@@ -861,495 +888,305 @@ class Checks:
             summary += f" — over the {self.links['backup' if on_backup else 'main']}"
         return {"ok": down is not None and up is not None, "summary": summary, "output": output}
 
-    async def _run_here(self, name: str, n: dict, T: int) -> dict:
-        if name == "arping":
-            rc, out, err = await _exec(self._arping_argv(n), T)
-            return self._summarise(name, n, rc, out + err)
-        if name == "capture":
-            n = {**n, "iface": lan_iface()}
-            rc, out, err = await _exec(self._capture_argv(n), T)
-            text = out + err
-            if rc is None:
-                return {"ok": False, "summary": f"UNKNOWN — {err}", "output": ""}
-            # 0: the count was reached; 124: `timeout` ended it. Anything else with no packet
-            # printed is tcpdump refusing (no permission, no such interface) — not "quiet".
-            if rc not in (0, 124) and not re.search(r"^\d\d:\d\d:\d\d", text, re.M):
-                last = text.strip().splitlines()[-1][:160] if text.strip() else f"exit {rc}"
-                return {"ok": False, "summary": f"UNKNOWN — tcpdump did not run: {last}",
-                        "output": text}
-            return self._summarise("vps_capture", n, rc, text)
+    # --- from here ---------------------------------------------------------------
+    # The checks that are one program and one reading of its output: name -> its argument list.
+    # The others have a method of their own, _here_<name>.
+    def _here_argv(self, name: str, n: dict) -> Optional[list]:
         if name == "ping":
-            rc, out, err = await _exec(self._ping_argv(n["target"], n["count"]), T)
-            return self._summarise(name, n, rc, out + err)
+            return self._ping_argv(n["target"], n["count"])
         if name == "mtr":
-            rc, out, err = await _exec(self._mtr_argv(n["target"], n["count"]), T)
-            return self._summarise(name, n, rc, out + err)
+            return self._mtr_argv(n["target"], n["count"])
         if name == "traceroute":
-            rc, out, err = await _exec(self._tr_argv(n["target"], n["mode"], n.get("port", 443)), T)
-            return self._summarise(name, n, rc, out + err)
-        if name == "link_test":
-            L = self.links
-            links = [("main", L["main_probe"]), ("backup", L["backup_probe"])]
-            links = [x for x in links if n["link"] in (x[0], "both")]
-            res = await asyncio.gather(*[_exec(self._ping_argv(ip, 10), T) for _, ip in links])
-            parts, outs, ok = [], [], True
-            ob = self._on_backup()
-            for (ln, ip), (rc, out, err) in zip(links, res):
-                s = _ping_stats(out)
-                if rc is None or s is None:
-                    parts.append(f"{ln}: UNKNOWN ({err or 'no ping output'})")
-                    ok = False
-                else:
-                    bit = (f"{L[ln]} ({ip}): {s['loss']:g}% loss"
-                           + (f", avg {s['avg']:.0f} ms" if s.get("avg") is not None else ""))
-                    if ln == "backup" and s["loss"] >= 100 and self._standby():
-                        bit += f" ({self._standby()})"
-                    elif ln == "main" and ob and s["loss"] >= 100:
-                        bit += f" (the network is on the {L['backup']}: this is the outage the failover covers)"
-                    parts.append(bit)
-                outs.append(f"== {L[ln]} via {ip}\n{(out + err).strip()}")
-            head = {True: f"on the {L['backup'].upper()} now — ", False: f"on the {L['main']} now — "}.get(ob, "")
-            return {"ok": ok, "summary": head + " · ".join(parts), "output": "\n".join(outs)}
-        if name == "dns_compare":
-            L = self.links
-
-            def via(who, ip):
-                # a public resolver the router sends over one link only says which link it is
-                if ip == L["main_probe"]:
-                    return f"{who} via the {L['main']}"
-                if ip == L["backup_probe"]:
-                    return f"{who} via the {L['backup']}" + (" (standby: no answer expected)"
-                                                               if self._standby() and self._on_backup() is False else "")
-                return f"{who} via the active link" if L["failover"] else who
-            servers = [("router", self.router_dns), (via("Quad9", "9.9.9.9"), "9.9.9.9"),
-                       (via("Cloudflare", "1.1.1.1"), "1.1.1.1"), (via("Google", "8.8.8.8"), "8.8.8.8")]
-            res = await asyncio.gather(*[_exec(self._dig_argv(ip, n["name"], n["type"]), T)
-                                         for _, ip in servers])
-            parts, outs, got = [], [], {}
-            for (who, ip), (rc, out, err) in zip(servers, res):
-                d = _dig_parse(out)
-                if rc is None or d is None:
-                    parts.append(f"{who}: UNKNOWN ({(err or out or 'no answer').strip().splitlines()[-1][:60]})")
-                else:
-                    got[who] = d
-                    srt = sorted(d["answers"])      # round-robin order would look like a difference
-                    ans = (", ".join(srt[:2]) + (f" +{len(srt) - 2} more" if len(srt) > 2 else "")) \
-                        if srt else d["status"]
-                    parts.append(f"{who}: {ans}" + (f" ({d['ms']} ms)" if d["ms"] is not None else ""))
-                outs.append(f"== {who} @{ip}\n{(out + err).strip()}")
-            # A CDN name gets different addresses from different resolvers, and that is
-            # normal. What is not: one says NXDOMAIN/SERVFAIL or nothing while others resolve,
-            # or one hands out a private address (blocked, or hijacked).
-            kinds = {(d["status"], bool(d["answers"])) for d in got.values()}
-            private = [w for w, d in got.items() if any(_private(x) for x in d["answers"])]
-            if not got:
-                head = "UNKNOWN — no server answered"
-            elif len(kinds) > 1:
-                head = "the servers DISAGREE"
-            elif private:
-                head = f"{', '.join(private)} returns a PRIVATE address (blocked or redirected)"
-            elif len({tuple(sorted(d["answers"])) for d in got.values()}) == 1:
-                head = "all servers agree"
-            else:
-                head = "all resolve it, to different addresses (normal for a CDN, odd for a small site)"
-            return {"ok": bool(got), "summary": head + " — " + " · ".join(parts),
-                    "output": "\n".join(outs)}
+            return self._tr_argv(n["target"], n["mode"], n.get("port", 443))
+        if name == "arping":
+            return self._arping_argv(n)
+        if name == "capture":
+            return self._capture_argv(n)
         if name == "dns_trace":
-            rc, out, err = await _exec(["dig", "+trace", "+time=2", "+tries=1", n["name"], n["type"]], T)
-            return self._summarise(name, n, rc, out + err)
+            return ["dig", "+trace", "+time=2", "+tries=1", n["name"], n["type"]]
         if name == "http_timing":
-            fmt = ("code=%{http_code} ip=%{remote_ip} dns=%{time_namelookup} connect=%{time_connect} "
-                   "tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total} "
-                   "size=%{size_download}\n")
-            rc, out, err = await _exec(["curl", "-sS", "-o", "/dev/null", "--max-time", "15",
-                                        "-w", fmt, self._url(n)], T)
-            return self._summarise(name, n, rc, out + err)
-        if name == "tls_cert":
-            host, port = n["target"], n["port"]
-            argv = ["openssl", "s_client", "-connect", f"{host}:{port}"]
-            if not _IPV4.match(host):
-                argv += ["-servername", host]
+            return ["curl", "-sS", "-o", "/dev/null", "--max-time", "15", "-w",
+                    "code=%{http_code} ip=%{remote_ip} dns=%{time_namelookup} connect=%{time_connect} "
+                    "tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total} "
+                    "size=%{size_download}\n", self._url(n)]
+        return None
+
+    async def _run_here(self, name: str, n: dict, T: int) -> dict:
+        argv = self._here_argv(name, n)
+        if argv is not None:
             rc, out, err = await _exec(argv, T)
-            m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", out, re.S)
-            if not m:
-                return {"ok": False, "summary": f"no certificate from {host}:{port} "
-                        f"({(err.strip().splitlines() or ['no TLS'])[-1][:120]})", "output": err[-800:]}
-            rc2, x, err2 = await _exec(["openssl", "x509", "-noout", "-subject", "-issuer", "-dates",
-                                        "-ext", "subjectAltName"], 10, stdin=m.group(0).encode())
-            v = re.search(r"Verify return code: (\d+) \(([^)]*)\)", out)
-            return self._summarise(name, n, rc2, x + (f"\nverify: {v.group(1)} ({v.group(2)})" if v else ""))
-        if name == "port_check":
-            async def one(port):
-                t0 = time.time()
-                try:
-                    _, w = await asyncio.wait_for(asyncio.open_connection(n["device"], port), 2.5)
-                    w.close()
-                    with contextlib.suppress(Exception):
-                        await w.wait_closed()
-                    return port, "open", round((time.time() - t0) * 1000)
-                except asyncio.TimeoutError:
-                    return port, "filtered (no answer)", None
-                except ConnectionRefusedError:
-                    return port, "closed", None
-                except OSError as e:
-                    return port, f"error: {e.strerror or e}", None
-            res = await asyncio.gather(*[one(p) for p in n["ports"]])
-            lines = [f"{p}/tcp {st}" + (f" ({ms} ms)" if ms is not None else "") for p, st, ms in res]
-            opened = [str(p) for p, st, _ in res if st == "open"]
-            return {"ok": True, "summary": (f"open: {', '.join(opened)}" if opened else "none open")
-                    + f" of {len(res)}", "output": "\n".join(lines)}
-        if name == "whois":
-            rc, out, err = await _exec(["whois", n["target"]], T)
-            keep = re.compile(r"^\s*(NetName|netname|OrgName|org-name|Organization|descr|Country|"
-                              r"country|CIDR|inetnum|NetRange|route|origin|OriginAS|OrgAbuseEmail|"
-                              r"abuse-mailbox|role|person)\s*:", re.I)
-            lines = [x.strip() for x in out.splitlines() if keep.match(x)]
-            seen, uniq = set(), []
-            for x in lines:
-                if x not in seen:
-                    seen.add(x)
-                    uniq.append(x)
-            if rc is None or not uniq:
-                return {"ok": False, "summary": "UNKNOWN — whois gave nothing usable"
-                        + (f" ({err.strip()[:80]})" if err.strip() else ""), "output": out[-1500:]}
-            f = {k.lower(): v for k, v in (x.split(":", 1) for x in uniq)}
-            org = (f.get("orgname") or f.get("org-name") or f.get("descr") or f.get("netname") or "?").strip()
-            cc = (f.get("country") or "?").strip()
-            return {"ok": True, "summary": f"{org} ({cc})", "output": "\n".join(uniq[:30])}
-        if name == "public_ip":
-            rc, out, err = await _exec(["curl", "-sS", "--max-time", "8", "https://ipinfo.io/json"], T)
-            try:
-                js = json.loads(out)
-            except ValueError:
-                return {"ok": False, "summary": f"UNKNOWN — {(err or out).strip()[:100]}", "output": out[:500]}
-            return {"ok": True, "summary": f"{js.get('ip')} — {js.get('org', '?')}, "
-                    f"{js.get('city', '?')} {js.get('country', '')}".strip(),
-                    "output": json.dumps({k: js.get(k) for k in ("ip", "hostname", "org", "city", "region", "country")})}
+            return self._summarise(name, {**n, "iface": lan_iface()} if name == "capture" else n, rc, out + err)
         if name == "speed_test":
             return await self._speed_test()
-        if name == "ping_sweep":
-            rc, out, err = await _exec(["fping", "-a", "-q", "-r", "1", "-t", "400", "-g", n["subnet"]], T)
-            if rc is None:
-                return {"ok": False, "summary": f"UNKNOWN — {err}", "output": ""}
-            alive = [x.strip() for x in out.split() if _IPV4.match(x.strip())]
-            net = ipaddress.ip_network(n["subnet"])
-            known = [ip for ip in alive if self.a.inv.get(ip)]
-            strangers = [ip for ip in alive if not self.a.inv.get(ip)]
-            silent = [d for d in self.a.inv.devices if _IPV4.match(d.ip)
-                      and ipaddress.ip_address(d.ip) in net and d.ip not in alive]
-            lines = [f"answer ({len(alive)}): " + ", ".join(self._who(ip) for ip in alive)]
-            lines.append("not in the inventory: " + (", ".join(strangers) or "none"))
-            lines.append("inventory devices that did not answer: "
-                         + (", ".join(label(d.name, d.ip) for d in silent) or "none"))
-            return {"ok": True, "summary": f"{len(alive)} answer: {len(known)} known, "
-                    f"{len(strangers)} not in the inventory, {len(silent)} inventory devices silent",
-                    "output": "\n".join(lines)}
         if name.startswith("nmap_"):
-            rc, out, err = await _exec(self._nmap_argv(name, n), T)
-            if rc is None:
-                return {"ok": False, "summary": f"UNKNOWN — {err}", "output": ""}
-            if name == "nmap_tls":
-                return self._summarise(name, n, rc, out + err)
-            ports = parse_nmap_xml(out)
-            if rc != 0 or ports is None:
-                return {"ok": False, "summary": f"nmap failed (rc {rc}): "
-                        f"{(err.strip().splitlines() or ['?'])[-1][:160]}", "output": err[-800:]}
-            shown = ports if name == "nmap_services" else [x for x in ports if x["state"] == "open"]
-            lines = [f"{x['port']}/{x['proto']} {x['state']} {x['service']}"
-                     + (f" — {x['version']}" if x["version"] else "") for x in shown[:60]]
-            what = {"nmap_ports": "of the top 100", "nmap_all_ports": "of 65535"}.get(name, "")
-            if name == "nmap_services":
-                summ = "; ".join(lines[:6]) or "nmap reported nothing"
-            else:
-                summ = (f"{len(shown)} open {what}: " + ", ".join(
-                    f"{x['port']} {x['service']}".strip() for x in shown[:12])) if shown \
-                    else f"no open port {what}"
-            return {"ok": True, "summary": summ, "output": "\n".join(lines)}
-        return {"ok": False, "summary": f"UNKNOWN — {name} has no runner here", "output": ""}
+            return await self._here_nmap(name, n, T)
+        run = getattr(self, "_here_" + name, None)
+        return await run(n, T) if run is not None else unknown(f"{name} has no runner here")
 
+    async def _here_link_test(self, n: dict, T: int) -> dict:
+        L, ob = self.links, self._on_backup()
+        links = [x for x in (("main", L["main_probe"]), ("backup", L["backup_probe"])) if n["link"] in (x[0], "both")]
+        res = await asyncio.gather(*[_exec(self._ping_argv(ip, 10), T) for _, ip in links])
+        parts, outs, ok = [], [], True
+        for (ln, ip), (rc, out, err) in zip(links, res):
+            outs.append(f"== {L[ln]} via {ip}\n{(out + err).strip()}")
+            s = _ping_stats(out)
+            if rc is None or s is None:
+                parts.append(f"{ln}: UNKNOWN ({err or 'no ping output'})")
+                ok = False
+                continue
+            bit = f"{L[ln]} ({ip}): {s['loss']:g}% loss" + (
+                f", avg {s['avg']:.0f} ms" if s.get("avg") is not None else "")
+            if ln == "backup" and s["loss"] >= 100 and self._standby():
+                bit += f" ({self._standby()})"
+            elif ln == "main" and ob and s["loss"] >= 100:
+                bit += f" (the network is on the {L['backup']}: this is the outage the failover covers)"
+            parts.append(bit)
+        head = {True: f"on the {L['backup'].upper()} now — ", False: f"on the {L['main']} now — "}.get(ob, "")
+        return {"ok": ok, "summary": head + " · ".join(parts), "output": "\n".join(outs)}
+
+    def _resolver(self, who: str, ip: str) -> str:
+        """A public resolver's name with the link it is asked over: one the router sends over one
+        link only says which link that is."""
+        L = self.links
+        if ip == L["main_probe"]:
+            return f"{who} via the {L['main']}"
+        if ip == L["backup_probe"]:
+            quiet = self._standby() and self._on_backup() is False
+            return f"{who} via the {L['backup']}" + (" (standby: no answer expected)" if quiet else "")
+        return f"{who} via the active link" if L["failover"] else who
+
+    async def _here_dns_compare(self, n: dict, T: int) -> dict:
+        servers = [("router", self.router_dns)] + [(self._resolver(who, ip), ip) for who, ip in (
+            ("Quad9", "9.9.9.9"), ("Cloudflare", "1.1.1.1"), ("Google", "8.8.8.8"))]
+        res = await asyncio.gather(*[_exec(self._dig_argv(ip, n["name"], n["type"]), T) for _, ip in servers])
+        parts, outs, got = [], [], {}
+        for (who, ip), (rc, out, err) in zip(servers, res):
+            outs.append(f"== {who} @{ip}\n{(out + err).strip()}")
+            d = _dig_parse(out) if rc is not None else None
+            if d is None:
+                parts.append(f"{who}: UNKNOWN ({_last(err or out, 60) or 'no answer'})")
+                continue
+            got[who] = d
+            srt = sorted(d["answers"])      # round-robin order would look like a difference
+            ans = (", ".join(srt[:2]) + (f" +{len(srt) - 2} more" if len(srt) > 2 else "")) or d["status"]
+            parts.append(f"{who}: {ans}" + _took(d))
+        return {"ok": bool(got), "summary": _dns_verdict(got) + " — " + " · ".join(parts), "output": "\n".join(outs)}
+
+    async def _here_tls_cert(self, n: dict, T: int) -> dict:
+        host, port = n["target"], n["port"]
+        argv = ["openssl", "s_client", "-connect", f"{host}:{port}"]
+        if not _IPV4.match(host):
+            argv += ["-servername", host]
+        rc, out, err = await _exec(argv, T)
+        m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", out, re.S)
+        if not m:
+            return {"ok": False, "summary": f"no certificate from {host}:{port} ({_last(err, 120) or 'no TLS'})",
+                    "output": err[-800:]}
+        rc2, x, _ = await _exec(["openssl", "x509", "-noout", "-subject", "-issuer", "-dates",
+                                 "-ext", "subjectAltName"], 10, stdin=m.group(0).encode())
+        v = re.search(r"Verify return code: (\d+) \(([^)]*)\)", out)
+        return self._summarise("tls_cert", n, rc2, x + (f"\nverify: {v.group(1)} ({v.group(2)})" if v else ""))
+
+    async def _here_port_check(self, n: dict, T: int) -> dict:
+        async def one(port):
+            t0 = time.time()
+            try:
+                _, w = await asyncio.wait_for(asyncio.open_connection(n["device"], port), 2.5)
+            except asyncio.TimeoutError:
+                return port, "filtered (no answer)", None
+            except ConnectionRefusedError:
+                return port, "closed", None
+            except OSError as e:
+                return port, f"error: {e.strerror or e}", None
+            ms = round((time.time() - t0) * 1000)
+            w.close()
+            with contextlib.suppress(Exception):
+                await w.wait_closed()
+            return port, "open", ms
+        res = await asyncio.gather(*[one(p) for p in n["ports"]])
+        text = "\n".join(f"{p}/tcp {st}" + (f" ({ms} ms)" if ms is not None else "") for p, st, ms in res)
+        if all(st.startswith("error") for _, st, _ in res):
+            return unknown(f"no port could be tried ({res[0][1]})", text)
+        opened = [str(p) for p, st, _ in res if st == "open"]
+        return {"ok": True, "summary": (f"open: {', '.join(opened)}" if opened else "none open")
+                + f" of {len(res)}", "output": text}
+
+    async def _here_whois(self, n: dict, T: int) -> dict:
+        rc, out, err = await _exec(["whois", n["target"]], T)
+        uniq = list(dict.fromkeys(x.strip() for x in out.splitlines() if _WHOIS.match(x)))
+        if rc is None or not uniq:
+            return unknown("whois gave nothing usable" + (f" ({err.strip()[:80]})" if err.strip() else ""), out[-1500:])
+        f = {k.lower(): v.strip() for k, v in (x.split(":", 1) for x in uniq)}
+        org = f.get("orgname") or f.get("org-name") or f.get("descr") or f.get("netname") or "?"
+        return {"ok": True, "summary": f"{org} ({f.get('country') or '?'})", "output": "\n".join(uniq[:30])}
+
+    async def _here_public_ip(self, n: dict, T: int) -> dict:
+        rc, out, err = await _exec(["curl", "-sS", "--max-time", "8", "https://ipinfo.io/json"], T)
+        try:
+            js = json.loads(out)
+        except ValueError:
+            js = None
+        if not isinstance(js, dict) or not js.get("ip"):         # a rate limit answers JSON too
+            return unknown((err or out).strip()[:100] or "no answer", out[:500])
+        return {"ok": True, "summary": f"{js['ip']} — {js.get('org', '?')}, "
+                f"{js.get('city', '?')} {js.get('country', '')}".strip(),
+                "output": json.dumps({k: js.get(k) for k in ("ip", "hostname", "org", "city", "region", "country")})}
+
+    async def _here_ping_sweep(self, n: dict, T: int) -> dict:
+        rc, out, err = await _exec(["fping", "-a", "-q", "-r", "1", "-t", "400", "-g", n["subnet"]], T)
+        if rc not in (0, 1, 2):             # 1, 2: some did not answer; 3, 4: it could not ask
+            return unknown(_last(err) or f"fping failed (rc {rc})")
+        alive = [x for x in out.split() if _IPV4.match(x)]
+        net = ipaddress.ip_network(n["subnet"])
+        strangers = [ip for ip in alive if not self.a.inv.get(ip)]
+        silent = [d for d in self.a.inv.devices if _IPV4.match(d.ip)
+                  and ipaddress.ip_address(d.ip) in net and d.ip not in alive]
+        lines = [f"answer ({len(alive)}): " + ", ".join(self._who(ip) for ip in alive),
+                 "not in the inventory: " + (", ".join(strangers) or "none"),
+                 "inventory devices that did not answer: "
+                 + (", ".join(label(d.name, d.ip) for d in silent) or "none")]
+        return {"ok": True, "summary": f"{len(alive)} answer: {len(alive) - len(strangers)} known, "
+                f"{len(strangers)} not in the inventory, {len(silent)} inventory devices silent",
+                "output": "\n".join(lines)}
+
+    async def _here_nmap(self, name: str, n: dict, T: int) -> dict:
+        rc, out, err = await _exec(self._nmap_argv(name, n), T)
+        if rc is None:
+            return unknown(err)
+        if name == "nmap_tls":
+            return self._summarise(name, n, rc, out + err)
+        ports = parse_nmap_xml(out)
+        if rc != 0 or ports is None:
+            return {"ok": False, "summary": f"nmap failed (rc {rc}): {_last(err) or '?'}", "output": err[-800:]}
+        shown = ports if name == "nmap_services" else [x for x in ports if x["state"] == "open"]
+        lines = [f"{x['port']}/{x['proto']} {x['state']} {x['service']}"
+                 + (f" — {x['version']}" if x["version"] else "") for x in shown[:60]]
+        what = {"nmap_ports": "of the top 100", "nmap_all_ports": "of 65535"}.get(name, "")
+        if name == "nmap_services":
+            summ = "; ".join(lines[:6]) or "nmap reported nothing"
+        elif shown:
+            summ = f"{len(shown)} open {what}: " + ", ".join(f"{x['port']} {x['service']}".strip() for x in shown[:12])
+        else:
+            summ = f"no open port {what}"
+        return {"ok": True, "summary": summ, "output": "\n".join(lines)}
+
+    # --- on the router -------------------------------------------------------------
     async def _run_router(self, name: str, n: dict) -> dict:
-        if name == "router_port":
-            ifs = await self._rest("GET", "interface", None)
-            if isinstance(ifs, dict):
-                return {"ok": False, "summary": f"UNKNOWN — {ifs.get('error')}", "output": ""}
-            row = next((x for x in ifs if x.get("name") == n["iface"]), None)
-            if row is None:
-                names = ", ".join(x.get("name", "") for x in ifs if x.get("type") in ("ether", "bridge", "vlan", "wg", "pppoe-out", "lte"))
-                return {"ok": False, "summary": f"no interface {n['iface']!r} on the router; there are: {names}",
-                        "output": ""}
-            out = {"interface": {k: row.get(k) for k in (
-                "name", "type", "running", "disabled", "link-downs", "last-link-down-time",
-                "last-link-up-time", "rx-byte", "tx-byte", "rx-error", "tx-error", "rx-drop",
-                "tx-drop", "tx-queue-drop", "fp-rx-byte", "fp-tx-byte", "comment") if row.get(k) not in (None, "")}}
-            if row.get("type") == "ether":
-                mon = await self._rest("POST", "interface/ethernet/monitor", {"numbers": n["iface"], "once": ""})
-                if isinstance(mon, list) and mon:
-                    out["ethernet"] = {k: mon[0].get(k) for k in ("status", "rate", "full-duplex",
-                                       "auto-negotiation", "link-partner-advertising", "sfp-rx-power")
-                                       if mon[0].get(k) not in (None, "")}
-            tr = await self._rest("POST", "interface/monitor-traffic", {"interface": n["iface"], "once": ""})
-            if isinstance(tr, list) and tr:
-                out["traffic"] = {k: tr[0].get(k) for k in ("rx-bits-per-second", "tx-bits-per-second",
-                                  "rx-packets-per-second", "tx-packets-per-second", "rx-drops-per-second",
-                                  "tx-drops-per-second", "rx-errors-per-second") if tr[0].get(k) not in (None, "")}
-            e, t = out.get("ethernet") or {}, out.get("traffic") or {}
-            i = out["interface"]
-            mb = lambda k: f"{int(t.get(k) or 0) / 1e6:.1f}"                                # noqa: E731
-            summ = (f"{n['iface']}: {'running' if i.get('running') == 'true' else 'NOT running'}"
-                    + (f", {e.get('status')} {e.get('rate', '')}"
-                       f"{' full' if e.get('full-duplex') == 'true' else ' HALF'}-duplex" if e else "")
-                    + (f" · {mb('rx-bits-per-second')} Mbit/s in, {mb('tx-bits-per-second')} out" if t else "")
-                    + f" · {i.get('link-downs', '?')} link-downs"
-                    + (f" (last {i['last-link-down-time']})" if i.get("last-link-down-time") else "")
-                    + f" · errors rx {i.get('rx-error', 0)} tx {i.get('tx-error', 0)}")
-            return {"ok": True, "summary": summ, "output": json.dumps(out, indent=1)}
-        if name == "router_ping":
-            rows = await self._rest("POST", "ping", {"address": n["target"], "count": str(n["count"])})
-            return _router_rows(rows, _router_ping_summary)
-        if name == "router_arp_ping":
-            rows = await self._rest("POST", "ping", {"address": n["device"], "arp-ping": "yes",
-                                                     "interface": self.bridge, "count": "3"})
-            return _router_rows(rows, lambda r: _router_ping_summary(r) + (
-                f" — answered as MAC {r[-1].get('host')}" if r and ":" in str(r[-1].get("host")) else ""))
-        if name == "router_traceroute":
-            rows = await self._rest("POST", "tool/traceroute", {"address": n["target"], "count": "1",
-                                                                 "max-hops": "20"}, timeout_s=55)
+        run = getattr(self, "_" + name, None)
+        return await run(n) if run is not None else unknown(f"{name} has no runner")
 
-            def tr(r):
-                if not r:
-                    return "no hops reported"
-                last = r[-1]
-                addr = last.get("address") or "*"
-                where = (f"reached {addr}" if addr == n["target"] else
-                         f"last answer from {addr}" if addr not in ("", "*") else "the last hops did not answer")
-                return f"{len(r)} hops, {where} ({last.get('loss', '?')}% loss, avg {last.get('avg') or '?'} ms)"
-            return _router_rows(rows, tr, last_section=True)
-        if name == "router_torch":
-            rows = await self._rest("POST", "tool/torch", {
-                "interface": n["iface"], "duration": f"{n['seconds']}s",
-                "src-address": "0.0.0.0/0", "dst-address": "0.0.0.0/0", "ip-protocol": "any",
-                "port": "any"}, timeout_s=n["seconds"] + 15)
-            if isinstance(rows, dict):
-                return _router_rows(rows, None)
-            rows = [r for r in rows or [] if isinstance(r, dict)]
-            if rows:                            # one pass per second; the last is the picture
-                sec = rows[-1].get(".section")
-                rows = [r for r in rows if r.get(".section") == sec]
+    async def _router_port(self, n: dict) -> dict:
+        ifs = await self._rest("GET", "interface", None)
+        if isinstance(ifs, dict):
+            return unknown(ifs.get("error"))
+        row = next((x for x in ifs if x.get("name") == n["iface"]), None)
+        if row is None:
+            names = ", ".join(x.get("name", "") for x in ifs
+                              if x.get("type") in ("ether", "bridge", "vlan", "wg", "pppoe-out", "lte"))
+            return {"ok": False, "summary": f"no interface {n['iface']!r} on the router; there are: {names}", "output": ""}
 
-            def num(v):
-                try:
-                    return int(float(v or 0))
-                except (TypeError, ValueError):
-                    return 0
-            rows.sort(key=lambda r: num(r.get("tx")) + num(r.get("rx")), reverse=True)
-            lines = []
-            for r in rows[:15]:
-                src, dst = r.get("src-address") or "?", r.get("dst-address") or "?"
-                sp, dp = r.get("src-port"), r.get("dst-port")
-                lines.append(f"{self._who(src)}{':' + sp if sp else ''} ↔ {self._who(dst)}"
-                             f"{':' + dp if dp else ''} {r.get('ip-protocol', '')} — "
-                             f"rx {_bps(num(r.get('rx')))}, tx {_bps(num(r.get('tx')))}")
-            tot_rx = sum(num(r.get("rx")) for r in rows)
-            tot_tx = sum(num(r.get("tx")) for r in rows)
-            top = rows[0] if rows else None
-            summ = (f"{n['iface']}: rx {_bps(tot_rx)}, tx {_bps(tot_tx)} across {len(rows)} flows"
-                    + (f"; busiest {self._who(top.get('src-address') or '?')} ↔ "
-                       f"{self._who(top.get('dst-address') or '?')} "
-                       f"({_bps(num(top.get('rx')) + num(top.get('tx')))})" if top else ""))
-            return {"ok": True, "summary": summ, "output": "\n".join(lines)}
-        if name == "router_ip_scan":
-            rows = await self._rest("POST", "tool/ip-scan", {
-                "address-range": n["subnet"], "interface": self.bridge,
-                "duration": f"{n['seconds']}s"}, timeout_s=n["seconds"] + 15)
-            if isinstance(rows, dict):
-                return _router_rows(rows, None)
-            seen = {}
-            for r in rows or []:                # progressive sections repeat addresses
-                if isinstance(r, dict) and r.get("address"):
-                    seen[r["address"]] = r
-            known = [ip for ip in seen if self.a.inv.get(ip)]
-            lines = [f"{self._who(ip)} {r.get('mac-address', '')} {r.get('dns', '')}".strip()
-                     for ip, r in sorted(seen.items(), key=lambda kv: ipaddress.ip_address(kv[0]))]
-            return {"ok": True, "summary": f"{len(seen)} answer: {len(known)} known, "
-                    f"{len(seen) - len(known)} not in the inventory", "output": "\n".join(lines)}
-        return {"ok": False, "summary": f"UNKNOWN — {name} has no runner", "output": ""}
+        def some(r: dict, keys: tuple) -> dict:
+            return {k: r.get(k) for k in keys if r.get(k) not in (None, "")}
+
+        async def once(path: str, body: dict) -> dict:
+            got = await self._rest("POST", path, {**body, "once": ""})
+            return got[0] if isinstance(got, list) and got else {}
+        i = some(row, ("name", "type", "running", "disabled", "link-downs", "last-link-down-time",
+                       "last-link-up-time", "rx-byte", "tx-byte", "rx-error", "tx-error", "rx-drop",
+                       "tx-drop", "tx-queue-drop", "fp-rx-byte", "fp-tx-byte", "comment"))
+        e = some(await once("interface/ethernet/monitor", {"numbers": n["iface"]}),
+                 ("status", "rate", "full-duplex", "auto-negotiation", "link-partner-advertising",
+                  "sfp-rx-power")) if row.get("type") == "ether" else {}
+        t = some(await once("interface/monitor-traffic", {"interface": n["iface"]}),
+                 ("rx-bits-per-second", "tx-bits-per-second", "rx-packets-per-second", "tx-packets-per-second",
+                  "rx-drops-per-second", "tx-drops-per-second", "rx-errors-per-second", "tx-errors-per-second"))
+        duplex = {"true": " full-duplex", "false": " HALF-duplex"}.get(str(e.get("full-duplex")), "")   # none: no link
+        mb = lambda k: f"{_whole(t.get(k)) / 1e6:.1f}"                                # noqa: E731
+        summ = (f"{n['iface']}: {'running' if i.get('running') == 'true' else 'NOT running'}"
+                + (f", {' '.join(x for x in (e.get('status'), e.get('rate')) if x)}{duplex}" if e else "")
+                + (f" · {mb('rx-bits-per-second')} Mbit/s in, {mb('tx-bits-per-second')} out" if t else "")
+                + f" · {i.get('link-downs', '?')} link-downs"
+                + (f" (last {i['last-link-down-time']})" if i.get("last-link-down-time") else "")
+                + f" · errors rx {i.get('rx-error', 0)} tx {i.get('tx-error', 0)}")
+        return {"ok": True, "summary": summ,
+                "output": json.dumps({"interface": i, **({"ethernet": e} if e else {}), **({"traffic": t} if t else {})},
+                                     indent=1)}
+
+    async def _router_ping(self, n: dict) -> dict:
+        return _router_rows(await self._rest("POST", "ping", {"address": n["target"], "count": str(n["count"])}),
+                            _router_ping_summary)
+
+    async def _router_arp_ping(self, n: dict) -> dict:
+        rows = await self._rest("POST", "ping", {"address": n["device"], "arp-ping": "yes",
+                                                 "interface": self.bridge, "count": "3"})
+        return _router_rows(rows, lambda r: _router_ping_summary(r) + (
+            f" — answered as MAC {r[-1].get('host')}" if r and ":" in str(r[-1].get("host")) else ""))
+
+    async def _router_traceroute(self, n: dict) -> dict:
+        def words(r):
+            if not r:
+                return "no hops reported"
+            last = r[-1]
+            addr = last.get("address") or "*"
+            where = (f"reached {addr}" if addr == n["target"] else
+                     f"last answer from {addr}" if addr not in ("", "*") else "the last hops did not answer")
+            return f"{len(r)} hops, {where} ({last.get('loss', '?')}% loss, avg {last.get('avg') or '?'} ms)"
+        rows = await self._rest("POST", "tool/traceroute", {"address": n["target"], "count": "1",
+                                                             "max-hops": "20"}, timeout_s=55)
+        return _router_rows(rows, words, last_section=True)
+
+    async def _router_torch(self, n: dict) -> dict:
+        rows = await self._rest("POST", "tool/torch", {
+            "interface": n["iface"], "duration": f"{n['seconds']}s",
+            "src-address": "0.0.0.0/0", "dst-address": "0.0.0.0/0", "ip-protocol": "any",
+            "port": "any"}, timeout_s=n["seconds"] + 15)
+        if isinstance(rows, dict):
+            return _router_rows(rows, None)
+        rows = _last_section([r for r in rows or [] if isinstance(r, dict)])     # one pass per second
+        rx, tx = lambda r: _whole(r.get("rx")), lambda r: _whole(r.get("tx"))
+        rows.sort(key=lambda r: tx(r) + rx(r), reverse=True)
+
+        def end(r: dict, side: str) -> str:
+            return self._who(r.get(side + "-address") or "?")
+        lines = []
+        for r in rows[:15]:
+            sp, dp = r.get("src-port"), r.get("dst-port")
+            lines.append(f"{end(r, 'src')}{':' + sp if sp else ''} ↔ {end(r, 'dst')}{':' + dp if dp else ''} "
+                         f"{r.get('ip-protocol', '')} — rx {_bps(rx(r))}, tx {_bps(tx(r))}")
+        summ = f"{n['iface']}: rx {_bps(sum(map(rx, rows)))}, tx {_bps(sum(map(tx, rows)))} across {len(rows)} flows"
+        if rows:
+            summ += f"; busiest {end(rows[0], 'src')} ↔ {end(rows[0], 'dst')} ({_bps(rx(rows[0]) + tx(rows[0]))})"
+        return {"ok": True, "summary": summ, "output": "\n".join(lines)}
+
+    async def _router_ip_scan(self, n: dict) -> dict:
+        rows = await self._rest("POST", "tool/ip-scan", {
+            "address-range": n["subnet"], "interface": self.bridge,
+            "duration": f"{n['seconds']}s"}, timeout_s=n["seconds"] + 15)
+        if isinstance(rows, dict):
+            return _router_rows(rows, None)
+        seen = {r["address"]: r for r in rows or []          # progressive sections repeat addresses
+                if isinstance(r, dict) and _IPV4.match(str(r.get("address") or ""))}
+        known = [ip for ip in seen if self.a.inv.get(ip)]
+        lines = [f"{self._who(ip)} {r.get('mac-address', '')} {r.get('dns', '')}".strip()
+                 for ip, r in sorted(seen.items(), key=lambda kv: ipaddress.ip_address(kv[0]))]
+        return {"ok": True, "summary": f"{len(seen)} answer: {len(known)} known, "
+                f"{len(seen) - len(known)} not in the inventory", "output": "\n".join(lines)}
 
     # --- reading outputs -------------------------------------------------------
     def _summarise(self, name: str, n: dict, rc, text: str) -> dict:
-        """One line for the owner and the model, from a program's own output."""
+        """One line for the owner and the model, from a program's own output (_read_*, below)."""
         text = text or ""
         if rc is None:
-            return {"ok": False, "summary": f"UNKNOWN — {text.strip()[:160] or 'did not run'}", "output": text}
-        if name in ("ping", "lan_ping", "outside_ping"):
-            s = _ping_stats(text)
-            if s is None:
-                return {"ok": False, "summary": f"UNKNOWN — {(text.strip().splitlines() or ['no output'])[-1][:120]}",
-                        "output": text}
-            return {"ok": True, "summary": f"{s['rx']}/{s['tx']} answered, {s['loss']:g}% loss"
-                    + (f", avg {s['avg']:.1f} ms (max {s['max']:.0f})" if s.get("avg") is not None else ""),
-                    "output": text}
-        if name in ("mtr", "lan_mtr", "outside_mtr"):
-            hops = [ln for ln in text.splitlines() if re.match(r"^\s*\d+\.\|--", ln)]
-            if not hops:
-                return {"ok": False, "summary": f"UNKNOWN — {text.strip()[:140] or 'no mtr output'}", "output": text}
-            last = hops[-1].split()
-            lossy = [h.split()[1] for h in hops[:-1] if _mtr_loss(h) >= 20]
-            t = n["target"]
-            if _IPV4.match(t) and last[1] != t:
-                # mtr stops listing where the answers stop: the path ends before the target
-                return {"ok": True, "summary": f"did NOT reach {t} — the path ends at {last[1]} "
-                        f"(hop {len(hops)}, {last[2]} loss there)", "output": text}
-            summ = f"{len(hops)} hops; last {last[1]}: {last[2]} loss, avg {last[5]} ms"
-            if lossy and _mtr_loss(hops[-1]) >= 20:
-                summ += f"; loss starts at {lossy[0]}"
-            return {"ok": True, "summary": summ, "output": text}
-        if name in ("traceroute", "lan_traceroute", "outside_traceroute"):
-            hops = [ln for ln in text.splitlines() if re.match(r"^\s*\d+\s", ln)]
-            last = hops[-1].split() if hops else []
-            if not last:
-                return {"ok": False, "summary": f"UNKNOWN — {text.strip()[:140] or 'no output'}",
-                        "output": text}
-            summ = f"{len(hops)} hops, " + (f"reached {last[1]}" if last[1] == n["target"] else
-                                             f"last answer from {last[1]}" if last[1] != "*" else
-                                             "the last hops did not answer")
-            return {"ok": True, "summary": summ, "output": text}
-        if name == "dns_trace":
-            ok = rc == 0 and re.search(r"\sIN\s+" + n["type"] + r"\s", text) is not None
-            return {"ok": ok, "summary": "resolved from the root down" if ok else
-                    "resolution did not complete — see where it stops", "output": text}
-        if name == "lan_dns":
-            parts = []
-            for who, chunk in zip(("own resolver", "router"), text.split("---")):
-                d = _dig_parse(chunk)
-                parts.append(f"{who}: " + ("UNKNOWN" if d is None else
-                                           (", ".join(d["answers"][:4]) or d["status"])
-                                           + (f" ({d['ms']} ms)" if d["ms"] is not None else "")))
-            return {"ok": True, "summary": " · ".join(parts), "output": text}
-        if name == "http_timing":
-            m = dict(re.findall(r"(\w+)=(\S+)", text))
-            if "code" not in m:
-                return {"ok": False, "summary": f"no answer: {text.strip()[:140]}", "output": text}
-            f = lambda k: f"{float(m.get(k, 0)) * 1000:.0f}"                              # noqa: E731
-            return {"ok": m["code"] not in ("000",), "summary": (
-                f"HTTP {m['code']} from {m.get('ip', '?')} in {f('total')} ms (DNS {f('dns')}, "
-                f"connect {f('connect')}, TLS {f('tls')}, first byte {f('first_byte')})"), "output": text}
-        if name == "tls_cert":
-            end = re.search(r"notAfter=(.+)", text)
-            days = ""
-            if end:
-                with contextlib.suppress(ValueError):
-                    t = time.mktime(time.strptime(end.group(1).strip().replace("  ", " "), "%b %d %H:%M:%S %Y %Z"))
-                    days = f" ({(t - time.time()) / 86400:.0f} days left)"
-            iss = re.search(r"issuer=\s*(.+)", text)
-            ver = re.search(r"verify: (\d+) \(([^)]*)\)", text)
-            return {"ok": rc == 0, "summary": (f"expires {end.group(1).strip() if end else '?'}{days}"
-                    f" · issuer {(iss.group(1).strip() if iss else '?')[:60]}"
-                    f" · verify: {ver.group(2) if ver else '?'}"), "output": text}
-        if name == "lan_neighbors":
-            rows = [ln.split() for ln in text.splitlines() if ln.strip()]
-            by = {}
-            for r in rows:
-                by.setdefault(r[-1], []).append(r[0])
-            failed = by.get("FAILED", []) + by.get("INCOMPLETE", [])
-            lines = [f"{self._who(r[0])} {' '.join(r[1:])}" for r in rows]
-            return {"ok": True, "summary": ", ".join(f"{len(v)} {k}" for k, v in sorted(by.items()))
-                    + (f" — not answering ARP: {', '.join(self._who(x) for x in failed[:8])}" if failed else ""),
-                    "output": "\n".join(lines)}
-        if name == "host_health":
-            load = re.search(r"load average: ([\d.]+), ([\d.]+), ([\d.]+)", text)
-            mem = re.search(r"Mem:\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(\d+)", text)
-            disks = [(int(m.group(1)), m.group(2)) for m in re.finditer(r"\s(\d+)%\s+(/\S*)", text)]
-            fullest = max(disks) if disks else None
-            failed = [ln for ln in text.split("---")[3].splitlines() if ln.strip()] if text.count("---") >= 3 else []
-            summ = (f"load {load.group(1)}/{load.group(2)}/{load.group(3)}" if load else "load ?")
-            if mem:
-                summ += f" · memory {int(mem.group(2)) * 100 // max(1, int(mem.group(1)))}% used ({mem.group(3)} MB available)"
-            if fullest:
-                summ += f" · fullest disk {fullest[1]} {fullest[0]}%"
-            summ += f" · {len(failed)} failed unit{'s' if len(failed) != 1 else ''}" + (
-                f": {', '.join(x.split()[0].lstrip('●').strip() or x.split()[1] for x in failed[:4])}" if failed else "")
-            return {"ok": True, "summary": summ, "output": text}
-        if name == "unit_status":
-            act = re.search(r"Active:\s*(.+)", text)
-            return {"ok": bool(act), "summary": f"{n['unit']}: " + (act.group(1).strip()[:120] if act else
-                    (text.strip().splitlines() or ["no status"])[0][:120]), "output": text}
-        if name == "nic_stats":
-            bad = []
-            cur = None
-            lines = text.splitlines()
-            for i, ln in enumerate(lines):
-                m = re.match(r"^\d+:\s+([^:@]+)", ln)
-                if m:
-                    cur = m.group(1)
-                if re.match(r"^\s+(RX|TX):?\s", ln) and "errors" in ln and i + 1 < len(lines):
-                    hdr, vals = ln.split(), lines[i + 1].split()
-                    kv = dict(zip([h.rstrip(":") for h in hdr[1:]], vals))
-                    for k in ("errors", "dropped", "missed", "carrier", "collsns"):
-                        if kv.get(k, "0") not in ("0", ""):
-                            bad.append(f"{cur} {hdr[0].rstrip(':')} {k} {kv[k]}")
-            return {"ok": True, "summary": ("counters not at zero: " + "; ".join(bad[:6])) if bad
-                    else "no errors or drops on any interface", "output": text}
-        if name == "wg_status":
-            out, peers, recent = [], 0, 0
-            for ln in text.splitlines():
-                if re.search(r"private key|preshared key", ln):
-                    continue                     # shown as (hidden) anyway; never pass them on
-                ln = re.sub(r"([A-Za-z0-9+/]{8})[A-Za-z0-9+/]{35}=", r"\1…", ln)
-                if ln.startswith("peer:"):
-                    peers += 1
-                m = re.search(r"latest handshake: (.+)", ln)
-                if m and not re.search(r"hour|day|week", m.group(1)) and \
-                        not re.search(r"([3-9]|\d\d) minutes", m.group(1)):
-                    recent += 1
-                out.append(ln)
-            return {"ok": peers > 0, "summary": f"{peers} peers, {recent} with a handshake in the last "
-                    "~3 minutes (a quiet peer re-handshakes only when it has traffic)",
-                    "output": "\n".join(out)}
-        if name == "arping":
-            if rc is None:
-                return {"ok": False, "summary": f"UNKNOWN — {text.strip()[:120]}", "output": text}
-            macs = sorted(set(re.findall(r"\[([0-9A-Fa-f:]{17})\]", text)))
-            got = len(re.findall(r"reply from", text, re.I))
-            who = self._who(n["device"])
-            if got:
-                return {"ok": True, "summary": f"{who} answers ARP: {got}/{n['count']} replies"
-                        + (f" from {', '.join(macs)}" if macs else "")
-                        + (" — MORE THAN ONE MAC: an address conflict" if len(macs) > 1 else ""),
-                        "output": text}
-            return {"ok": True, "summary": f"{who}: no ARP reply to {n['count']} requests — not on "
-                    "the wire (off, asleep deeper than ARP, or on another segment)", "output": text}
-        if name == "vps_capture":
-            pk = [ln for ln in text.splitlines() if re.match(r"^\d\d:\d\d:\d\d", ln)]
-            got = re.search(r"(\d+) packets captured", text)
-            return {"ok": True, "summary": f"{got.group(1) if got else len(pk)} packets captured on "
-                    f"{n['iface']} in ≤{n['seconds']}s", "output": text}
-        if name == "nmap_tls":
-            states = re.findall(r"^(\d+)/tcp\s+(\S+)", text, re.M)
-            subj = re.search(r"Subject: ([^\n]+)", text)
-            after = re.search(r"Not valid after:\s*(\S+)", text)
-            grade = re.search(r"least strength: (\S+)", text)
-            bits = [f"{p} {st}" for p, st in states]
-            if subj:
-                bits.append(f"certificate {subj.group(1).strip()[:60]}")
-            if after:
-                bits.append(f"valid until {after.group(1)[:10]}")
-            if grade:
-                bits.append(f"weakest cipher grade {grade.group(1)}")
-            return {"ok": rc == 0, "summary": " · ".join(bits) or "nmap reported nothing",
-                    "output": text}
-        if name == "host_net":
-            sec = text.split("---")
-            ifs = [ln.split() for ln in (sec[0] if sec else "").splitlines() if ln.strip()]
-            up = [f"{x[0]} {x[2].split('/')[0]}" for x in ifs if len(x) > 2 and x[0] != "lo"]
-            listen = len([ln for ln in (sec[2] if len(sec) > 2 else "").splitlines() if ln.strip()])
-            est = re.search(r"TCP:\s+\d+ \(estab (\d+)", text)
-            return {"ok": bool(ifs), "summary": ("addresses: " + ", ".join(up[:6]) if up else "no addresses")
-                    + f" · {listen} listening sockets"
-                    + (f" · {est.group(1)} TCP connections established" if est else ""),
-                    "output": text}
-        # dns_trace, ...: the output is the answer
-        first = next((ln for ln in text.splitlines() if ln.strip()), "")
-        return {"ok": rc == 0, "summary": first[:140] or "(no output)", "output": text}
+            return unknown(text.strip()[:160] or "did not run", text)
+        read = _READERS.get(name)
+        if read is None:                     # the output is the answer
+            first = next((ln for ln in text.splitlines() if ln.strip()), "")
+            return {"ok": rc == 0, "summary": first[:140] or "(no output)", "output": text}
+        got = read(n, rc, text, self._who)
+        if isinstance(got, str):
+            return {"ok": True, "summary": got, "output": text}
+        return {**got, "output": got.get("output") or text}
 
 
 # --- parsers -----------------------------------------------------------------------------
@@ -1400,9 +1237,9 @@ def _private(addr: str) -> bool:
     return a.is_private or a.is_loopback or a.is_unspecified
 
 
-def _mtr_loss(line: str) -> float:
+def _mtr_loss(hop: list) -> float:
     try:
-        return float(line.split()[2].rstrip("%"))
+        return float(hop[2].rstrip("%"))
     except (IndexError, ValueError):
         return 0.0
 
@@ -1452,12 +1289,244 @@ def _router_ping_summary(rows: list) -> str:
 
 def _router_rows(rows, summary, last_section: bool = False) -> dict:
     if isinstance(rows, dict):
-        return {"ok": False, "summary": f"UNKNOWN — {rows.get('error', 'no answer')}", "output": ""}
+        return unknown(rows.get("error", "no answer"))
     rows = [r for r in (rows or []) if isinstance(r, dict)]
-    if last_section and rows:
-        # traceroute repeats every hop once per pass (".section"); the last pass is the answer
-        sec = rows[-1].get(".section")
-        rows = [r for r in rows if r.get(".section") == sec]
+    if last_section:
+        rows = _last_section(rows)
     rows = [{k: v for k, v in r.items() if not k.startswith(".")} for r in rows]
     return {"ok": True, "summary": summary(rows),
             "output": "\n".join(json.dumps(r, separators=(",", ":")) for r in rows[:40])}
+
+
+def _whole(v) -> int:
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _last_section(rows: list) -> list:
+    """RouterOS repeats its rows once per pass (".section"); the last pass is the answer."""
+    return [r for r in rows if r.get(".section") == rows[-1].get(".section")]
+
+
+def _took(d: dict) -> str:
+    return f" ({d['ms']} ms)" if d["ms"] is not None else ""
+
+
+def _dns_verdict(got: dict) -> str:
+    """What several resolvers' answers say together ({who: _dig_parse}). A CDN name gets different
+    addresses from different resolvers, and that is normal. What is not: one says
+    NXDOMAIN/SERVFAIL or nothing while others resolve, or one hands out a private address
+    (blocked, or hijacked)."""
+    if not got:
+        return "UNKNOWN — no server answered"
+    if len({(d["status"], bool(d["answers"])) for d in got.values()}) > 1:
+        return "the servers DISAGREE"
+    private = [w for w, d in got.items() if any(_private(x) for x in d["answers"])]
+    if private:
+        return f"{', '.join(private)} returns a PRIVATE address (blocked or redirected)"
+    if len({tuple(sorted(d["answers"])) for d in got.values()}) == 1:
+        return "all servers agree"
+    return "all resolve it, to different addresses (normal for a CDN, odd for a small site)"
+
+
+_WHOIS = re.compile(r"^\s*(NetName|OrgName|org-name|Organization|descr|Country|CIDR|inetnum|NetRange|route|"
+                    r"origin|OriginAS|OrgAbuseEmail|abuse-mailbox|role|person)\s*:", re.I)
+
+
+# --- one program's output -> one line -----------------------------------------------------
+# Each is given the check's slots, the exit code, the output and `who` (an address -> "Name
+# (address)"): the summary, or a result that is not simply ok.
+def _read_ping(n, rc, text, who):
+    s = _ping_stats(text)
+    if s is None:
+        return unknown(_last(text, 120) or "no output")
+    return (f"{s['rx']}/{s['tx']} answered, {s['loss']:g}% loss"
+            + (f", avg {s['avg']:.1f} ms (max {s['max']:.0f})" if s.get("avg") is not None else ""))
+
+
+def _read_mtr(n, rc, text, who):
+    hops = [ln.split() for ln in text.splitlines() if re.match(r"^\s*\d+\.\|--", ln)]
+    if not hops:
+        return unknown(text.strip()[:140] or "no mtr output")
+    last, t = hops[-1], n["target"]
+    if _IPV4.match(t) and last[1] != t:
+        # mtr stops listing where the answers stop: the path ends before the target
+        return f"did NOT reach {t} — the path ends at {last[1]} (hop {len(hops)}, {last[2]} loss there)"
+    lossy = [h[1] for h in hops[:-1] if _mtr_loss(h) >= 20]
+    return (f"{len(hops)} hops; last {last[1]}: {last[2]} loss, avg {last[5]} ms"
+            + (f"; loss starts at {lossy[0]}" if lossy and _mtr_loss(last) >= 20 else ""))
+
+
+def _read_traceroute(n, rc, text, who):
+    hops = [ln.split() for ln in text.splitlines() if re.match(r"^\s*\d+\s+\S", ln)]
+    if not hops:
+        return unknown(text.strip()[:140] or "no output")
+    last = hops[-1][1]
+    return f"{len(hops)} hops, " + (f"reached {last}" if last == n["target"] else
+                                    f"last answer from {last}" if last != "*" else "the last hops did not answer")
+
+
+def _read_dns_trace(n, rc, text, who):
+    ok = rc == 0 and re.search(r"\sIN\s+" + n["type"] + r"\s", text) is not None
+    return {"ok": ok, "summary": "resolved from the root down" if ok else
+            "resolution did not complete — see where it stops"}
+
+
+def _read_lan_dns(n, rc, text, who):
+    parts = []
+    for name, chunk in zip(("own resolver", "router"), text.split("---")):
+        d = _dig_parse(chunk)
+        parts.append(f"{name}: " + ("UNKNOWN" if d is None else (", ".join(d["answers"][:4]) or d["status"]) + _took(d)))
+    return " · ".join(parts)
+
+
+def _read_http_timing(n, rc, text, who):
+    m = dict(re.findall(r"(\w+)=(\S+)", text))
+    if "code" not in m:
+        return {"ok": False, "summary": f"no answer: {text.strip()[:140]}"}
+    f = lambda k: f"{float(m.get(k, 0)) * 1000:.0f}"                              # noqa: E731
+    return {"ok": m["code"] != "000", "summary": (
+        f"HTTP {m['code']} from {m.get('ip', '?')} in {f('total')} ms (DNS {f('dns')}, "
+        f"connect {f('connect')}, TLS {f('tls')}, first byte {f('first_byte')})")}
+
+
+def _read_tls_cert(n, rc, text, who):
+    end = re.search(r"notAfter=(.+)", text)
+    days = ""
+    if end:
+        with contextlib.suppress(ValueError):
+            t = calendar.timegm(time.strptime(" ".join(end.group(1).split()), "%b %d %H:%M:%S %Y GMT"))
+            left = t - time.time()
+            days = f" ({int(left // 86400)} days left)" if left > 0 else " (EXPIRED)"
+    iss = re.search(r"issuer=\s*(.+)", text)
+    ver = re.search(r"verify: (\d+) \(([^)]*)\)", text)
+    return {"ok": rc == 0, "summary": (f"expires {end.group(1).strip() if end else '?'}{days}"
+                                       f" · issuer {(iss.group(1).strip() if iss else '?')[:60]}"
+                                       f" · verify: {ver.group(2) if ver else '?'}")}
+
+
+def _read_neighbors(n, rc, text, who):
+    rows, by = [ln.split() for ln in text.splitlines() if ln.strip()], {}
+    for r in rows:
+        by.setdefault(r[-1], []).append(r[0])
+    failed = by.get("FAILED", []) + by.get("INCOMPLETE", [])
+    return {"ok": True, "summary": ", ".join(f"{len(v)} {k}" for k, v in sorted(by.items()))
+            + (f" — not answering ARP: {', '.join(who(x) for x in failed[:8])}" if failed else ""),
+            "output": "\n".join(f"{who(r[0])} {' '.join(r[1:])}" for r in rows)}
+
+
+def _read_host_health(n, rc, text, who):
+    load = re.search(r"load average: ([\d.]+), ([\d.]+), ([\d.]+)", text)
+    mem = re.search(r"Mem:\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(\d+)", text)
+    disks = [(int(m.group(1)), m.group(2)) for m in re.finditer(r"\s(\d+)%\s+(/\S*)", text)]
+    if not load and not mem and not disks:
+        return unknown(_last(text) or "no output")
+    out = [f"load {'/'.join(load.groups())}" if load else "load ?"]
+    if mem:
+        out.append(f"memory {int(mem.group(2)) * 100 // max(1, int(mem.group(1)))}% used ({mem.group(3)} MB available)")
+    if disks:
+        full, where = max(disks)
+        out.append(f"fullest disk {where} {full}%")
+    parts = text.split("---")
+    if len(parts) < 4:
+        out.append("failed units UNKNOWN")
+    else:
+        failed = [ln.replace("●", " ").split()[0] for ln in parts[3].splitlines() if ln.replace("●", " ").strip()]
+        out.append(f"{len(failed)} failed unit{'s' if len(failed) != 1 else ''}"
+                   + (f": {', '.join(failed[:4])}" if failed else ""))
+    return " · ".join(out)
+
+
+def _read_unit(n, rc, text, who):
+    act = re.search(r"Active:\s*(.+)", text)
+    return {"ok": bool(act), "summary": f"{n['unit']}: " + (
+        act.group(1).strip() if act else (text.strip().splitlines() or ["no status"])[0])[:120]}
+
+
+def _read_nic(n, rc, text, who):
+    bad, cur, lines = [], None, text.splitlines()
+    for ln, vals in zip(lines, lines[1:] + [""]):
+        m = re.match(r"^\d+:\s+([^:@]+)", ln)
+        if m:
+            cur = m.group(1)
+        m = re.match(r"^\s+(RX|TX):\s+(.*errors.*)", ln)         # not "RX errors:", the same ones in detail
+        if m:
+            kv = dict(zip(m.group(2).split(), vals.split()))
+            bad += [f"{cur} {m.group(1)} {k} {kv[k]}" for k in ("errors", "dropped", "missed", "carrier", "collsns")
+                    if kv.get(k, "0") != "0"]
+    if cur is None:
+        return unknown(_last(text) or "no output")
+    return "counters not at zero: " + "; ".join(bad[:6]) if bad else "no errors or drops on any interface"
+
+
+def _read_wg(n, rc, text, who):
+    out, peers, recent = [], 0, 0
+    for ln in text.splitlines():
+        if re.search(r"private key|preshared key", ln):
+            continue                     # shown as (hidden) anyway; never pass them on
+        ln = re.sub(r"([A-Za-z0-9+/]{8})[A-Za-z0-9+/]{35}=", r"\1…", ln)
+        peers += ln.startswith("peer:")
+        m = re.search(r"latest handshake: (.+)", ln)
+        recent += bool(m) and not re.search(r"hour|day|week|([3-9]|\d\d) minutes", m.group(1))
+        out.append(ln)
+    shown = "\n".join(out).strip() or "(nothing to show)"      # never the raw text: see above
+    if rc != 0 and not peers:
+        return unknown(_last("\n".join(out)) or f"wg failed (rc {rc})", shown)
+    return {"ok": peers > 0, "summary": f"{peers} peers, {recent} with a handshake in the last "
+            "~3 minutes (a quiet peer re-handshakes only when it has traffic)", "output": shown}
+
+
+def _read_arping(n, rc, text, who):
+    macs = sorted(set(re.findall(r"\[([0-9A-Fa-f:]{17})\]", text)))
+    got, name = len(re.findall(r"reply from", text, re.I)), who(n["device"])
+    if got:
+        return (f"{name} answers ARP: {got}/{n['count']} replies"
+                + (f" from {', '.join(macs)}" if macs else "")
+                + (" — MORE THAN ONE MAC: an address conflict" if len(macs) > 1 else ""))
+    if not re.search(r"\b(?:sent|received|transmitted)\b", text, re.I):      # its own count: it did ask
+        return unknown(_last(text) or f"arping failed (rc {rc})")
+    return (f"{name}: no ARP reply to {n['count']} requests — not on "
+            "the wire (off, asleep deeper than ARP, or on another segment)")
+
+
+def _read_capture(n, rc, text, who):
+    pk = [ln for ln in text.splitlines() if re.match(r"^\d\d:\d\d:\d\d", ln)]
+    got = re.search(r"(\d+) packets? captured", text)
+    if not pk and not got:
+        # tcpdump always counts what it saw: without the count it refused (no permission, no such
+        # interface) — that is not "quiet"
+        return unknown(f"tcpdump did not run: {_last(text) or f'exit {rc}'}")
+    return f"{got.group(1) if got else len(pk)} packets captured on {n['iface']} in ≤{n['seconds']}s"
+
+
+def _read_nmap_tls(n, rc, text, who):
+    bits = [f"{p} {st}" for p, st in re.findall(r"^(\d+)/tcp\s+(\S+)", text, re.M)]
+    for rx, words, cut in ((r"Subject: ([^\n]+)", "certificate", 60), (r"Not valid after:\s*(\S+)", "valid until", 10),
+                           (r"least strength: (\S+)", "weakest cipher grade", 20)):
+        m = re.search(rx, text)
+        if m:
+            bits.append(f"{words} {m.group(1).strip()[:cut]}")
+    return {"ok": rc == 0, "summary": " · ".join(bits) or "nmap reported nothing"}
+
+
+def _read_host_net(n, rc, text, who):
+    sec = [[ln.split() for ln in x.splitlines() if ln.strip()] for x in text.split("---")]
+    up = [f"{x[0]} {x[2].split('/')[0]}" for x in sec[0] if len(x) > 2 and x[0] != "lo"]
+    est = re.search(r"TCP:\s+\d+ \(estab (\d+)", text)
+    return {"ok": bool(sec[0]), "summary": ("addresses: " + ", ".join(up[:6]) if up else "no addresses")
+            + f" · {len(sec[2]) if len(sec) > 2 else '?'} listening sockets"
+            + (f" · {est.group(1)} TCP connections established" if est else "")}
+
+
+_READERS = {
+    **dict.fromkeys(("ping", "lan_ping", "outside_ping"), _read_ping),
+    **dict.fromkeys(("mtr", "lan_mtr", "outside_mtr"), _read_mtr),
+    **dict.fromkeys(("traceroute", "lan_traceroute", "outside_traceroute"), _read_traceroute),
+    **dict.fromkeys(("capture", "vps_capture"), _read_capture),
+    "dns_trace": _read_dns_trace, "lan_dns": _read_lan_dns, "http_timing": _read_http_timing,
+    "tls_cert": _read_tls_cert, "lan_neighbors": _read_neighbors, "host_health": _read_host_health,
+    "unit_status": _read_unit, "nic_stats": _read_nic, "wg_status": _read_wg, "arping": _read_arping,
+    "nmap_tls": _read_nmap_tls, "host_net": _read_host_net,
+}

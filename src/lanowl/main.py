@@ -1762,7 +1762,7 @@ class Lanowl:
         at, rows = getattr(self, "_trend_rows", (0.0, None))
         if rows is None or now - at > 1800:
             try:
-                rows = self.state.degrading(now)
+                rows = self.state.degrading(now, paused=self._pause_intervals(now))
             except Exception as e:
                 log.warning("trend query failed (%s: %s)", type(e).__name__, e)
                 return []

@@ -193,6 +193,12 @@ def _after_reboot(gen: int, default: str, on: Optional[bool]) -> Optional[bool]:
     return None
 
 
+def is_shelly(dev) -> bool:
+    """`kind: shelly`; a device with no kind is judged by its name, as before kinds (kinds.py)."""
+    kind = str(dev.attrs.get("kind") or "")
+    return kind == "shelly" or (not kind and dev.name.lower().startswith("shelly"))
+
+
 async def _get_json(url: str, timeout_s: float = 4.0) -> Optional[dict]:
     """A read-only GET, JSON back, or None."""
     if aiohttp is None:
@@ -383,13 +389,9 @@ class Actions:
         return "; ".join(out) or "none"
 
     def _shelly_ok(self, dev) -> bool:
-        """A Shelly whose controller may be restarted: `kind: shelly` with `manage: [reboot]`
-        (kinds.py). A device with no kind is judged by its name, as before kinds."""
+        """A Shelly whose controller may be restarted: one with `manage: [reboot]` (kinds.py)."""
         allowed = self._cfg("shelly_reboot").get("devices")
-        kind = str(dev.attrs.get("kind") or "")
-        if allowed is not None:
-            return dev.ip in {str(x) for x in allowed}
-        return kind == "shelly" or (not kind and dev.name.lower().startswith("shelly"))
+        return is_shelly(dev) if allowed is None else dev.ip in {str(x) for x in allowed}
 
     def _cooldown_s(self, action: str) -> float:
         return float(self._cfg(action).get("cooldown_min", COOLDOWN_MIN.get(action, 0))) * 60

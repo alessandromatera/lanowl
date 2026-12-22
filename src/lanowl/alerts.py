@@ -12,7 +12,9 @@ continuously clear for `recovery_confirm_s`. Inside one episode the user hears a
 most one alert and one recovery, and for `cooldown_s` after it closes the same key
 stays quiet — a re-fire in that window is folded into the flap count instead of
 paging again. If it is still down when the cooldown ends, it pages once more, so a
-real problem that never healed cannot go silent forever.
+real problem that never healed cannot go silent forever. The cooldown runs from the last
+word said, not from the last silent heal: something down twenty minutes of every hour is
+told about every hour, never once and then no more.
 
 Everything raised in the same sweep is returned together so the caller can send it
 as ONE message: the WAN dying takes the camera group and the network group with it,
@@ -26,6 +28,8 @@ import logging
 import time
 from dataclasses import asdict, dataclass, field, fields
 from typing import Optional
+
+from .model import num
 
 log = logging.getLogger("lanowl.alerts")
 
@@ -96,9 +100,9 @@ class AlertGate:
     def from_config(cls, cfg: dict) -> "AlertGate":
         a = (cfg or {}).get("alerts", {}) or {}
         return cls(
-            recovery_confirm_s=float(a.get("recovery_confirm_s", 900)),
-            cooldown_s=float(a.get("cooldown_s", 3600)),
-            renotify_after_s=float(a.get("renotify_after_s", 0)),
+            recovery_confirm_s=num(a.get("recovery_confirm_s"), 900),
+            cooldown_s=num(a.get("cooldown_s"), 3600),
+            renotify_after_s=num(a.get("renotify_after_s"), 0),
         )
 
     # --- main entry point --------------------------------------------------
@@ -125,7 +129,7 @@ class AlertGate:
                     # re-fire inside the cooldown: same incident, reopened. Worth a word,
                     # but not before the quiet window is over — if it heals first, the
                     # user never needed to know (see _handle_cleared, which drops pending).
-                    ep.silent_until = ep.closed_at + self.cooldown_s
+                    ep.silent_until = (ep.notified_at or ep.closed_at) + self.cooldown_s
                     ep.closed_at = 0.0
                     ep.clear_since = 0.0
                     ep.flaps += 1

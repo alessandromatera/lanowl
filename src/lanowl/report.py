@@ -8,7 +8,7 @@ from __future__ import annotations
 import html
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -129,129 +129,151 @@ def shadowed_ips(snapshot: Snapshot, down_ips: set) -> dict:
     return out
 
 
+def _wan_issues(snapshot: Snapshot) -> list:
+    out = []
+    if not snapshot.wan_ok and snapshot.wan:
+        out.append(Issue("Internet / WAN", "-", "wan", "critical",
+                         f"No WAN reachability ({snapshot.wan})", kind="wan"))
+    # The path: pings succeed over either link, so a clean failover would otherwise look like
+    # "internet fine, nothing happened". Severity from wan.path.severity (critical = immediate
+    # Telegram + recovery message when back on the main link).
+    wp = snapshot.wan_path or {}
+    if wp.get("on_backup"):
+        out.append(Issue("Internet / WAN path", "-", "wan", wp.get("severity", "critical"),
+                         f"running on the BACKUP link '{wp.get('link')}' — {wp.get('detail')}",
+                         kind="wan-path"))
+    return out
+
+
+def _behind(ip: str, shadow: dict, names: dict, seen: Optional[set] = None) -> list:
+    """Everything shadowed by `ip`, and by those in turn — the whole subtree, so the
+    VPS's issue names the sites behind its tunnel, not just the tunnel."""
+    seen = set() if seen is None else seen
+    out = []
+    for child, parent in shadow.items():
+        if parent == ip and child not in seen:
+            seen.add(child)
+            out += [names.get(child, child)] + _behind(child, shadow, names, seen)
+    return out
+
+
+def _down_issues(snapshot: Snapshot, down_ips: set, down_since: dict, shadow: dict) -> list:
+    """The confirmed-down devices. EVERY device that goes down is reported, at the severity
+    its criticality earns — low/info gear (the TV, the robot vacuum) becomes an `info` issue.
+    That is deliberately not the same as "not a problem": an info issue never pages and never
+    makes the network 'degraded' (see _overall), but it is reported once, in the next digest,
+    because a vacuum being off is something the owner wants to know about even though it is not
+    a network fault. The once-only part is the alert gate's job, not this function's.
+
+    expected_down (PV gear at night) is 'asleep', not down — never an issue; nor is a device the
+    owner paused (pause.py). A device down only because what it is reached through is down
+    (`depends_on`) is not its own issue: its parent's issue names it instead."""
+    names = {d.ip: d.name for d in snapshot.devices}
+    out = []
+    for d in snapshot.devices:
+        if d.ip in down_ips and not d.excused and d.ip not in shadow:
+            behind = _behind(d.ip, shadow, names)
+            out.append(Issue(d.name, d.ip, d.group, _SEV.get(d.criticality, "info"),
+                             f"unreachable ({', '.join(d.failed_services()) or 'icmp'})"
+                             + (f" — dark with it: {', '.join(sorted(behind))}" if behind else ""),
+                             kind="down", since=down_since.get(d.ip, 0.0)))
+    return out
+
+
+def _degraded_issues(snapshot: Snapshot, down_ips: set, down_since: dict, shadow: dict, cfg: Optional[dict]) -> list:
+    """Devices up with a declared service failing. SNMP is enrichment-only, so a failing snmp
+    probe never counts as 'degraded'. And the model server: a service of lanowl's own host, not
+    an inventory device (see Lanowl._probe_ollama). Without it every audit quietly falls back to the
+    deterministic report, and this is the one thing that says so. Debounced like a device — main
+    keeps it in the tracker under OLLAMA_KEY, so down_ips has it once it is confirmed. When the
+    model's host is an inventory device of its own and THAT is down, its issue already says the
+    model is unreachable — a second one for the same box would be two messages, one incident."""
+    out = []
+    for d in snapshot.devices:
+        failed = [f for f in d.failed_services() if not f.startswith("snmp")]
+        if d.ip not in down_ips and d.up and failed and not d.excused and d.ip not in shadow:
+            out.append(Issue(d.name, d.ip, d.group, "warning",
+                             f"{_DEGRADED_PREFIX}{', '.join(failed)}", kind="degraded"))
+    if snapshot.ollama is not None and OLLAMA_KEY in down_ips and _ollama_ip(cfg) not in down_ips:
+        out.append(Issue("Ollama", _ollama_ip(cfg), "services", "warning",
+                         f"{snapshot.ollama.detail} — audits fall back to the "
+                         f"deterministic report", kind="degraded", since=down_since.get(OLLAMA_KEY, 0.0)))
+    return out
+
+
+def _group_issues(snapshot: Snapshot, inv: Inventory, down_ips: set, shadow: dict) -> list:
+    """Most of a group dark (the whole camera range) => an upstream cause. Shadowed devices do
+    not count towards a majority: they are already explained. Only CONFIRMED-down devices count:
+    one sweep where both of a pair miss is a blip the debounce exists to absorb, and paging on
+    it would undo the debounce for every group at once."""
+    out = []
+    for g, c in group_counts(snapshot, down_ips, confirmed_only=True).items():
+        own_down = c["down"] - sum(1 for d in snapshot.devices if d.group == g and d.ip in shadow)
+        # a majority of what is WATCHED: five cameras paused for the holiday leave four,
+        # and all four going dark is still the whole range
+        watched = c["total"] - c.get("paused", 0)
+        if inv.groups.get(g, {}).get("majority_down_critical") and watched >= 2 and own_down * 2 > watched:
+            out.append(Issue(f"Group '{g}'", "-", g, "critical",
+                             f"{c['down']}/{c['total']} in group down — suspect a single upstream cause",
+                             kind="group"))
+    return out
+
+
+def _overall(issues: list) -> str:
+    """Health reflects the NETWORK, not the household. An `info` issue (the TV is off) is
+    reported but must never turn the network 'degraded' — that verdict drives the dashboard
+    colour and, historically, an hourly digest."""
+    worst = _worst([i.severity for i in issues])
+    return "critical" if worst == "critical" else \
+        "degraded" if _SEV_RANK.get(worst, 0) >= _SEV_RANK["warning"] else "ok"
+
+
+def _device_row(d, down_ips: set) -> dict:
+    dark = d.ip in down_ips or not d.up
+    return {"ip": d.ip, "name": d.name, "group": d.group,
+            # criticality travels with the device so merge_llm can tell an issue
+            # the severity model would raise from one it deliberately mutes
+            "criticality": d.criticality, "up": not dark, "asleep": dark and d.expected_down and not d.paused,
+            # paused whether or not it answers: the owner said not to watch it
+            "paused": d.paused,
+            # rebooting (reboot.py): drawn as such, counted as asleep
+            "held": d.held and dark,
+            "latency_ms": round(d.latency_ms, 1) if d.latency_ms else None}
+
+
+def _service_rows(snapshot: Snapshot, cfg: Optional[dict]) -> list:
+    """Named service checks (e.g. Node-RED / Mosquitto / Samba on a home server), the model server
+    and the router's API, so the dashboard can show per-service state rather than just host up/down."""
+    row = lambda host, ip, c: {"host": host, "ip": ip, "name": c.name, "ok": c.ok,      # noqa: E731
+                               "port": c.port, "detail": c.detail}
+    rows = [row(d.name, d.ip, c) for d in snapshot.devices for c in d.checks if c.name]
+    if snapshot.ollama is not None:
+        rows.append(row(f"Model server · {model_name(cfg)}", _ollama_ip(cfg), snapshot.ollama))
+    return rows + _router_api_row(snapshot, cfg)
+
+
 def build_report(snapshot: Snapshot, inv: Inventory, down_ips: set,
                  cfg: Optional[dict] = None, down_since: Optional[dict] = None) -> dict:
     """down_ips = confirmed-down IPs from the StatusTracker (debounced).
     down_since = {ip: ts} for those — the first missed sweep, which is `debounce_fails`
     sweeps before the one that confirmed it. Carried on the issue as `since` so every
     message about the outage can say WHEN, not just that."""
-    issues: list[Issue] = []
     down_since = down_since or {}
     shadow = shadowed_ips(snapshot, down_ips)
-
-    # 1) WAN
-    if not snapshot.wan_ok and snapshot.wan:
-        issues.append(Issue("Internet / WAN", "-", "wan", "critical",
-                            f"No WAN reachability ({snapshot.wan})", kind="wan"))
-
-    # 1b) WAN path: pings succeed over either link, so a clean failover would otherwise
-    #     look like "internet fine, nothing happened". Severity from wan.path.severity
-    #     (critical = immediate Telegram + recovery message when back on the main link).
-    wp = snapshot.wan_path or {}
-    if wp.get("on_backup"):
-        issues.append(Issue("Internet / WAN path", "-", "wan", wp.get("severity", "critical"),
-                            f"running on the BACKUP link '{wp.get('link')}' — {wp.get('detail')}",
-                            kind="wan-path"))
-
-    # 2) confirmed-down devices. EVERY device that goes down is reported, at the severity
-    #    its criticality earns — low/info gear (the TV, the robot vacuum) becomes an
-    #    `info` issue. That is deliberately not the same as "not a problem": an info issue
-    #    never pages and never makes the network 'degraded' (see `overall` below), but it
-    #    is reported once, in the next digest, because a vacuum being off is something the
-    #    owner wants to know about even though it is not a network fault.
-    #    The once-only part is the alert gate's job, not this function's.
-    #    expected_down (PV gear at night) is 'asleep', not down — never an issue; nor is
-    #    a device the owner paused (pause.py).
-    #    A device down only because what it is reached through is down (`depends_on`)
-    #    is not its own issue: its parent's issue names it instead.
-    names = {d.ip: d.name for d in snapshot.devices}
-
-    def _behind(ip: str, seen=None) -> list:
-        """Everything shadowed by `ip`, and by those in turn — the whole subtree, so the
-        VPS's issue names the sites behind its tunnel, not just the tunnel."""
-        seen = set() if seen is None else seen
-        out = []
-        for child, parent in shadow.items():
-            if parent == ip and child not in seen:
-                seen.add(child)
-                out.append(names.get(child, child))
-                out.extend(_behind(child, seen))
-        return out
-
-    for d in snapshot.devices:
-        if d.ip in down_ips and not d.excused and d.ip not in shadow:
-            detail = f"unreachable ({', '.join(d.failed_services()) or 'icmp'})"
-            behind = _behind(d.ip)
-            if behind:
-                detail += f" — dark with it: {', '.join(sorted(behind))}"
-            issues.append(Issue(d.name, d.ip, d.group, _SEV.get(d.criticality, "info"),
-                                detail, kind="down", since=down_since.get(d.ip, 0.0)))
-
-    # 3) degraded (device up but a declared service is failing). SNMP is enrichment-only,
-    #    so a failing snmp probe never counts as 'degraded'.
-    for d in snapshot.devices:
-        failed = [f for f in d.failed_services() if not f.startswith("snmp")]
-        if d.ip not in down_ips and d.up and failed and not d.excused \
-                and d.ip not in shadow:
-            issues.append(Issue(d.name, d.ip, d.group, "warning",
-                                f"{_DEGRADED_PREFIX}{', '.join(failed)}", kind="degraded"))
-
-    # 3b) the model server: a service of lanowl's own host, not an inventory device
-    #     (see Lanowl._probe_ollama). Without it every audit quietly falls back to the
-    #     deterministic report, and this is the one thing that says so. Debounced like a
-    #     device — main keeps it in the tracker under OLLAMA_KEY, so down_ips has it once
-    #     it is confirmed. When the model's host is an inventory device of its own and THAT
-    #     is down, its issue already says the model is unreachable — a second one for the
-    #     same box would be two messages, one incident.
-    if snapshot.ollama is not None and OLLAMA_KEY in down_ips \
-            and _ollama_ip(cfg) not in down_ips:
-        issues.append(Issue("Ollama", _ollama_ip(cfg), "services", "warning",
-                            f"{snapshot.ollama.detail} — audits fall back to the "
-                            f"deterministic report", kind="degraded",
-                            since=down_since.get(OLLAMA_KEY, 0.0)))
-
-    # 4) group-majority escalation (e.g. whole camera range dark => upstream cause)
-    #    Shadowed devices do not count towards a majority: they are already explained.
-    #    Only CONFIRMED-down devices count: one sweep where both of a pair miss is a blip
-    #    the debounce exists to absorb, and paging on it would undo the debounce for every
-    #    group at once.
-    counts = group_counts(snapshot, down_ips)
-    shadowed_in = {}
-    for d in snapshot.devices:
-        if d.ip in shadow:
-            shadowed_in[d.group] = shadowed_in.get(d.group, 0) + 1
-    for g, c in group_counts(snapshot, down_ips, confirmed_only=True).items():
-        meta = inv.groups.get(g, {})
-        own_down = c["down"] - shadowed_in.get(g, 0)
-        # a majority of what is WATCHED: five cameras paused for the holiday leave four,
-        # and all four going dark is still the whole range
-        watched = c["total"] - c.get("paused", 0)
-        if meta.get("majority_down_critical") and watched >= 2 and own_down * 2 > watched:
-            issues.append(Issue(f"Group '{g}'", "-", g, "critical",
-                                f"{c['down']}/{c['total']} in group down — suspect a single upstream cause",
-                                kind="group"))
-
-    # 5) ...unless the whole picture says the observer is what broke. One honest issue then
-    #    replaces the storm: 40 "unreachable" alerts that all mean "lanowl's host lost its network"
-    #    are 40 chances to look in the wrong place, and they arrive as one Telegram burst at
-    #    whatever hour it happens. The devices themselves stay in `devices` below, so the
-    #    dashboard still shows exactly what could not be reached.
-    obs = observer_failure(cfg, snapshot, down_ips, totals(snapshot, down_ips))
-    if obs:
-        issues = [i for i in issues if i.kind not in ("down", "group", "degraded")] + [obs]
-
-    # Health reflects the NETWORK, not the household. An `info` issue (the TV is off) is
-    # reported but must never turn the network 'degraded' — that verdict drives the
-    # dashboard colour and, historically, an hourly digest.
-    overall = "ok"
-    if any(i.severity == "critical" for i in issues):
-        overall = "critical"
-    elif any(_SEV_RANK.get(i.severity, 0) >= _SEV_RANK["warning"] for i in issues):
-        overall = "degraded"
-
+    counts = totals(snapshot, down_ips)
+    # the whole picture may say the observer is what broke. One honest issue then replaces the
+    # storm: 40 "unreachable" alerts that all mean "lanowl's host lost its network" are 40 chances
+    # to look in the wrong place, and they arrive as one Telegram burst at whatever hour it
+    # happens. The devices themselves stay in `devices` below, so the dashboard still shows
+    # exactly what could not be reached.
+    observer = observer_failure(cfg, snapshot, down_ips, counts)
+    issues = _wan_issues(snapshot) + ([observer] if observer else
+                                      _down_issues(snapshot, down_ips, down_since, shadow)
+                                      + _degraded_issues(snapshot, down_ips, down_since, shadow, cfg)
+                                      + _group_issues(snapshot, inv, down_ips, shadow))
     return {
         "ts": snapshot.ts,
-        "overall_health": overall,
+        "overall_health": _overall(issues),
         "wan_ok": snapshot.wan_ok,
         "wan_path": snapshot.wan_path,
         # ok | backup | down — what the dashboard box is coloured by. Overwritten in
@@ -260,37 +282,15 @@ def build_report(snapshot: Snapshot, inv: Inventory, down_ips: set,
         # what this sweep's own pings saw, before the debounce: None when nothing was pinged
         # (no `wan.targets`), so no word may then say the internet is fine
         "wan_answered": any(snapshot.wan.values()) if snapshot.wan else None,
-        "counts": totals(snapshot, down_ips),
-        "groups": counts,
+        "counts": counts,
+        "groups": group_counts(snapshot, down_ips),
         # down devices explained by something upstream (`depends_on`): {ip: parent ip|"wan"}.
         # Still shown down in `devices` — the dashboard tells the truth; only the *issue* is
         # folded into the parent's.
         "shadowed": shadow,
         "issues": [i.__dict__ for i in sorted(issues, key=lambda x: -_SEV_RANK.get(x.severity, 0))],
-        "devices": [{"ip": d.ip, "name": d.name, "group": d.group,
-                     # criticality travels with the device so merge_llm can tell an issue
-                     # the severity model would raise from one it deliberately mutes
-                     "criticality": d.criticality,
-                     "up": (d.ip not in down_ips) and d.up,
-                     "asleep": (d.ip in down_ips or not d.up) and d.expected_down
-                               and not d.paused,
-                     # paused whether or not it answers: the owner said not to watch it
-                     "paused": d.paused,
-                     # rebooting (reboot.py): drawn as such, counted as asleep
-                     "held": d.held and (d.ip in down_ips or not d.up),
-                     "latency_ms": round(d.latency_ms, 1) if d.latency_ms else None}
-                    for d in snapshot.devices],
-        # Named service checks (e.g. Node-RED / Mosquitto / Samba on a home server),
-        # so the dashboard can show per-service state rather than just host up/down.
-        "services": [
-            {"host": d.name, "ip": d.ip, "name": c.name, "ok": c.ok,
-             "port": c.port, "detail": c.detail}
-            for d in snapshot.devices for c in d.checks if c.name
-        ] + ([] if snapshot.ollama is None else [
-            {"host": f"Model server · {model_name(cfg)}",
-             "ip": _ollama_ip(cfg), "name": snapshot.ollama.name, "ok": snapshot.ollama.ok,
-             "port": snapshot.ollama.port, "detail": snapshot.ollama.detail}])
-          + _router_api_row(snapshot, cfg),
+        "devices": [_device_row(d, down_ips) for d in snapshot.devices],
+        "services": _service_rows(snapshot, cfg),
     }
 
 
@@ -384,9 +384,18 @@ def _muted_labels(report: dict) -> set:
     return {x for x in out if len(x) >= 3}
 
 
-def _about_muted(issue: dict, labels: set) -> bool:
-    text = f"{issue.get('device', '')} {issue.get('root_cause', '')}".lower()
-    return any(l in text for l in labels)
+def _about_muted(issue: dict, labels: set, idx: tuple) -> bool:
+    """Is this issue of the model's about a muted device? By the address it gives, when it is one
+    of ours; else by the names and addresses in its words, whole ones (.2 is not .25, "Lamp" is
+    not "Lampedusa")."""
+    dev = str(issue.get("device") or "").strip()
+    named = _IPV4.search(dev)
+    ip = str(issue.get("ip") or "").strip()
+    ip = ip if ip in idx[0] else named.group(0) if named else idx[1].get(dev.casefold(), "")
+    if ip in idx[0]:
+        return ip in labels
+    text = f"{dev} {issue.get('root_cause') or ''}".lower()
+    return any(re.search(rf"(?<![\w.]){re.escape(x)}(?!\w|\.\d)", text) for x in labels)
 
 
 # an IPv4 address; a sentence's full stop after it is not part of it
@@ -426,16 +435,17 @@ def merge_llm(report: dict, llm: Optional[dict]) -> dict:
     report = dict(report)
     if llm:
         llm = dict(llm)
-        labels = _muted_labels(report)
-        issues = [i for i in (llm.get("issues") or []) if not _about_muted(i, labels)]
-        dropped = len(llm.get("issues") or []) - len(issues)
+        labels, idx = _muted_labels(report), _label_index(report)
+        # an issue is an object with fields; a bare sentence among them says nothing to act on
+        found = llm.get("issues") if isinstance(llm.get("issues"), list) else []
+        issues = [i for i in found if isinstance(i, dict) and not _about_muted(i, labels, idx)]
+        dropped = len(found) - len(issues)
         # The prompt asks for the name and the address; a model under load still returns
         # one bare address now and then, and that lands in front of a human. Normalise
         # here rather than trusting the instruction — done AFTER the mute filter, which
         # matches on the model's own wording.
-        idx = _label_index(report)
         for i in issues:
-            i["device"] = label(i.get("device"), i.get("ip"), idx)
+            i["device"] = label(str(i.get("device") or ""), str(i.get("ip") or ""), idx)
             for field_ in ("root_cause", "evidence", "recommendation", "note"):
                 if isinstance(i.get(field_), str):
                     i[field_] = name_addresses(i[field_], idx)[:MODEL_MAX]     # whole, under the cap
@@ -448,7 +458,7 @@ def merge_llm(report: dict, llm: Optional[dict]) -> dict:
         report["llm"] = llm
 
         order = {"ok": 0, "degraded": 1, "critical": 2}
-        llm_health = llm.get("overall_health", "ok")
+        llm_health = str(llm.get("overall_health") or "ok")
         det_health = report["overall_health"]
         escalating = order.get(llm_health, 0) > order.get(det_health, 0)
         if escalating and not issues:
@@ -983,40 +993,27 @@ def _untold(summary: str, ips: set) -> str:
     return "" if not _HOO.sub("", out).strip() else out
 
 
-def format_digest(report: dict, now: Optional[float] = None,
-                  title: str = "lanowl digest") -> str:
-    now = time.time() if now is None else now
-    e = _EMOJI.get(report["overall_health"], "⚪")
-    c = report["counts"]
-    asleep = f" · {c['asleep']} asleep" if c.get("asleep") else ""
-    asleep += f" · {c['paused']} paused" if c.get("paused") else ""
-    wp = report.get("wan_path") or {}
-    state = report.get("wan_state") or wan_state(report["wan_ok"], wp)
+def _digest_head(report: dict, title: str) -> str:
+    c, wp = report["counts"], report.get("wan_path") or {}
+    quiet = "".join(f" · {c[k]} {k}" for k in ("asleep", "paused") if c.get(k))
     # The three states read as three different sentences. "OK via <backup>" would be the one
     # wording that manages to be both true and misleading.
-    wan = {"ok": "OK", "down": "DOWN — no internet at all",
-           "backup": f"on the BACKUP link '{wp.get('link') or 'backup'}'"}.get(state, "OK")
-    idx = _label_index(report)
-    # A digest is blocks with a blank line between them (owner, 2026-11-20: readability): the
-    # header, the owl's summary, then each section. The lines inside one block touch.
-    blocks = [f"{e} <b>{title}</b> — {report['overall_health'].upper()}\n"
-              f"{c['up']}/{c['total']} up{asleep} · WAN {wan}"]
-    # The owl's summary goes in at 1 once what has an owl line of its own below is known (_untold).
-    # Every open issue is listed, info included — the ⚪ lines are how "the vacuum is off"
-    # reaches you. The gate upstream guarantees a given issue only reaches a digest once,
-    # so listing them here cannot become a repeating message.
-    #
-    # Under each one, the model's cause and suggestion when it wrote one: every audit
-    # returns a root_cause and a recommendation per issue.
-    llm_issues = list(((report.get("llm") or {}).get("issues")) or [])
-    used = set()
-    issues = report["issues"]
-    shown, rest = issues[:10], issues[10:]
-    logs = report.get("log_news") or []
-    owl_ips = set()                 # the devices that get an owl line below: the summary does not retell them
-    tied = set()                    # the device-log notes that are the same event as an open issue
-    lines = []
-    for i in shown:
+    wan = {"down": "DOWN — no internet at all",
+           "backup": f"on the BACKUP link '{wp.get('link') or 'backup'}'"}.get(
+        report.get("wan_state") or wan_state(report["wan_ok"], wp), "OK")
+    return (f"{_EMOJI.get(report['overall_health'], '⚪')} <b>{title}</b> — {report['overall_health'].upper()}\n"
+            f"{c['up']}/{c['total']} up{quiet} · WAN {wan}")
+
+
+def _digest_issues(report: dict, logs: list, llm_issues: list, idx: tuple, now: float, owl_ips: set) -> tuple:
+    """(the open issues' block, what the model said about them, the device-log notes under them).
+
+    Every open issue is listed, info included — the ⚪ lines are how "the vacuum is off"
+    reaches you. The gate upstream guarantees a given issue only reaches a digest once,
+    so listing them here cannot become a repeating message. Under each one, the model's cause and
+    suggestion when it wrote one: every audit returns a root_cause and a recommendation per issue."""
+    used, tied, lines = set(), set(), []
+    for i in report["issues"][:10]:
         lines.append(f"{_EMOJI.get(i['severity'], '•')} "
                      f"{blabel(i.get('device'), i.get('ip'), idx)}: {_html(i['detail'])}"
                      f"{_since_note(i, now)}")
@@ -1025,106 +1022,110 @@ def format_digest(report: dict, now: Optional[float] = None,
         since, ip = float(i.get("since") or 0), str(i.get("ip") or "")
         g = next((g for g in logs if id(g) not in tied and since and ip and g.get("ip") == ip
                   and g.get("at") is not None and float(g["at"]) >= since - 900), None)
-        ol = _log_line(g) if g is not None else ""
-        if ol:                      # a note with no words ties nothing: the model's cause line stands
+        said = _log_line(g) if g is not None else ""
+        if said:                    # a note with no words ties nothing: the model's cause line stands
             tied.add(id(g))
-            owl_ips.add(ip)
-            d = match_diagnosis(i, llm_issues)
-            if d:
-                used.add(id(d))
-            lines.append(ol)
-            continue
-        d = match_diagnosis(i, llm_issues) if i.get("severity") != "info" else None
+        d = match_diagnosis(i, llm_issues) if said or i.get("severity") != "info" else None
         if d:
             used.add(id(d))
-            dl = _diag_line(d)
-            if dl:
-                lines.append(dl)
-                if ip and ip != "-":
-                    owl_ips.add(ip)
-    if rest:
-        lines.append(f"…and {len(rest)} more (see dashboard)")
-    if lines:
-        blocks.append("\n".join(lines))
+            said = said or _diag_line(d)
+        if said:
+            lines.append(said)
+            if ip and ip != "-":
+                owl_ips.add(ip)
+    if len(report["issues"]) > 10:
+        lines.append(f"…and {len(report['issues']) - 10} more (see dashboard)")
+    return "\n".join(lines), used, tied
 
-    # What the model found that no rule raised. Only what it rated warning or worse, and
-    # only a few: merge_llm has already dropped anything about muted (asleep / low) gear.
-    noticed = [d for d in llm_issues if id(d) not in used
-               and d.get("severity") in ("critical", "high", "warning")]
-    if noticed:
-        items = []
-        for d in noticed[:3]:
-            m = re.search(r"\((\d{1,3}(?:\.\d{1,3}){3})\)", str(d.get("device") or ""))
-            owl_ips.update(x for x in (str(d.get("ip") or ""), m.group(1) if m else "") if x and x != "-")
-            item = [blabel(d.get("device"), d.get("ip"), idx)]
-            if _line(d.get("root_cause")):
-                item.append(_html(_line(d.get("root_cause"))))
-            if _line(d.get("recommendation")):
-                item.append(f"→ {_html(_line(d.get('recommendation')))}")
-            items.append("\n".join(item))
-        if len(noticed) > 3:
-            items.append(f"…and {len(noticed) - 3} more on the dashboard")
-        blocks.append("🦉 <b>The owl also noticed</b>\n" + "\n\n".join(items))
 
-    # What a device's own log showed that was not normal, from a device that does not page
-    # (devwatch.py): one line a device, its newest note, and how many since the last digest.
-    logs = [g for g in logs if id(g) not in tied]
-    if logs:
-        worst = "warning" if any(g.get("severity") in ("critical", "warning") for g in logs) else "info"
-        items = []
-        for g in logs[:6]:
-            owl_ips.add(str(g.get("ip") or ""))
-            items.append(_log_line(g, idx, True))
-        if len(logs) > 6:
-            items.append(f"…and {len(logs) - 6} more on the dashboard")
-        # one device a block, a blank line between them, like The owl also noticed
-        blocks.append(f"{_EMOJI[worst]} <b>Device logs</b>\n" + "\n\n".join(items))
+def _digest_noticed(noticed: list, idx: tuple, owl_ips: set) -> str:
+    """What the model found that no rule raised."""
+    items = []
+    for d in noticed[:3]:
+        m = re.search(r"\((\d{1,3}(?:\.\d{1,3}){3})\)", str(d.get("device") or ""))
+        owl_ips.update(x for x in (str(d.get("ip") or ""), m.group(1) if m else "") if x and x != "-")
+        cause, rec = _line(d.get("root_cause")), _line(d.get("recommendation"))
+        items.append("\n".join([blabel(d.get("device"), d.get("ip"), idx)] + ([_html(cause)] if cause else [])
+                               + ([f"→ {_html(rec)}"] if rec else [])))
+    if len(noticed) > 3:
+        items.append(f"…and {len(noticed) - 3} more on the dashboard")
+    return "🦉 <b>The owl also noticed</b>\n" + "\n\n".join(items) if noticed else ""
 
-    # Brief internet drops under the paging floor. Not "covered by the backup": a short drop
-    # may never reach the failover at all, with the router's own pings never failing
-    # (wanexplain.py says where each one broke). The count is how you notice a bad week
-    # rather than a bad minute.
-    ww = report.get("wan_watch") or {}
-    if ww.get("blips_24h"):
-        longest = ww.get("longest_blip_s")
-        blocks.append(f"🔵 Internet: {plural(ww['blips_24h'], 'brief drop')} in 24h"
-                      + (f", longest {human_duration(longest)}" if longest else "")
-                      + "\nUnder the paging floor, not alerted."
-                        "\nThe dashboard's Internet card says where each one broke.")
 
-    # Things that still work but are getting worse. This is the only part of the digest
-    # that looks BACKWARDS rather than at the current sweep, and it is the part that would
-    # have caught a failing device before it started crying wolf.
-    trends = report.get("trends") or []
-    if trends:
-        rows = ["📉 <b>Quietly getting worse</b>"]
-        for t in trends[:5]:
-            facts = str(t["why"]).split("; ")            # one fact a line
-            rows.append(f"• {blabel(t.get('device'), t.get('ip'), idx)}: {_html(facts[0])}")
-            rows += [f"   {_html(x)}" for x in facts[1:]]
-        blocks.append("\n".join(rows))
+def _digest_logs(logs: list, idx: tuple, owl_ips: set) -> str:
+    """What a device's own log showed that was not normal, from a device that does not page
+    (devwatch.py): one device a block, its newest note, and how many since the last digest."""
+    if not logs:
+        return ""
+    worst = "warning" if any(g.get("severity") in ("critical", "warning") for g in logs) else "info"
+    owl_ips.update(str(g.get("ip") or "") for g in logs[:6])
+    items = [_log_line(g, idx, True) for g in logs[:6]]
+    if len(logs) > 6:
+        items.append(f"…and {len(logs) - 6} more on the dashboard")
+    return f"{_EMOJI[worst]} <b>Device logs</b>\n" + "\n\n".join(items)
 
-    # What the model's own scheduled looks found since the last digest (reviews.py):
-    # slowly changing, what changed in the configurations. Each
-    # item rides ONE digest; the lines are already HTML, escaped where they were written, and
-    # each is several lines of its own: the items are kept apart by a blank line.
-    for sec in report.get("review_news") or []:
-        items = list(sec.get("lines") or [])
-        out = f"{sec.get('icon') or '•'} <b>{_html(sec.get('title') or '')}</b>"
-        if items:
-            out += "\n" + "\n\n".join(items[:5])
-        if len(items) > 5:
-            out += f"\n\n…and {len(items) - 5} more on the dashboard"
-        blocks.append(out)
 
+def _digest_trends(trends: list, idx: tuple) -> str:
+    """Things that still work but are getting worse. This is the only part of the digest
+    that looks BACKWARDS rather than at the current sweep, and it is the part that would
+    have caught a failing device before it started crying wolf."""
+    rows = []
+    for t in trends[:5]:
+        first, *more = str(t["why"]).split("; ")            # one fact a line
+        rows.append(f"• {blabel(t.get('device'), t.get('ip'), idx)}: {_html(first)}")
+        rows += [f"   {_html(x)}" for x in more]
+    return "\n".join(["📉 <b>Quietly getting worse</b>"] + rows) if rows else ""
+
+
+def _digest_blips(ww: dict) -> str:
+    """Brief internet drops under the paging floor. Not "covered by the backup": a short drop
+    may never reach the failover at all, with the router's own pings never failing
+    (wanexplain.py says where each one broke). The count is how you notice a bad week
+    rather than a bad minute."""
+    if not ww.get("blips_24h"):
+        return ""
+    longest = ww.get("longest_blip_s")
+    return (f"🔵 Internet: {plural(ww['blips_24h'], 'brief drop')} in 24h"
+            + (f", longest {human_duration(longest)}" if longest else "")
+            + "\nUnder the paging floor, not alerted."
+              "\nThe dashboard's Internet card says where each one broke.")
+
+
+def _digest_review(sec: dict) -> str:
+    """What one of the model's own scheduled looks found since the last digest (reviews.py). Each
+    item rides ONE digest; the lines are already HTML, escaped where they were written, and
+    each is several lines of its own: the items are kept apart by a blank line."""
+    items = list(sec.get("lines") or [])
+    if len(items) > 5:
+        items[5:] = [f"…and {len(items) - 5} more on the dashboard"]
+    return (f"{sec.get('icon') or '•'} <b>{_html(sec.get('title') or '')}</b>"
+            + ("\n" + "\n\n".join(items) if items else ""))
+
+
+def format_digest(report: dict, now: Optional[float] = None,
+                  title: str = "lanowl digest") -> str:
+    """A digest is blocks with a blank line between them (owner, 2026-11-20: readability): the
+    header, the owl's summary, then each section. The lines inside one block touch."""
+    now = time.time() if now is None else now
+    idx = _label_index(report)
+    llm_issues = list(((report.get("llm") or {}).get("issues")) or [])
+    logs = report.get("log_news") or []
+    owl_ips: set = set()            # the devices that get an owl line below: the summary does not retell them
+    issues, used, tied = _digest_issues(report, logs, llm_issues, idx, now, owl_ips)
+    # Only what it rated warning or worse, and only a few: merge_llm has already dropped
+    # anything about muted (asleep / low) gear.
+    noticed = [d for d in llm_issues if id(d) not in used and d.get("severity") in ("critical", "high", "warning")]
+    blocks = [issues, _digest_noticed(noticed, idx, owl_ips),
+              _digest_logs([g for g in logs if id(g) not in tied], idx, owl_ips),
+              _digest_blips(report.get("wan_watch") or {}),
+              _digest_trends(report.get("trends") or [], idx),
+              *(_digest_review(sec) for sec in report.get("review_news") or [])]
     # A newer lanowl release (selfupdate.py): one line, once a version; already HTML.
     blocks += list(report.get("lanowl_news") or [])[:1]
-
     # Every digest names what is paused, because a pause is silence by design and the one
     # way it goes wrong is being forgotten (pause.py).
-    paused = report.get("paused") or []
-    if paused:
-        blocks.append(format_paused(paused, now))
+    if report.get("paused"):
+        blocks.append(format_paused(report["paused"], now))
     # the same for the local model switched off (Lanowl.set_model): silence by choice
     if report.get("model_off"):
         blocks.append(format_model_off(report["model_off"], now))
@@ -1133,13 +1134,14 @@ def format_digest(report: dict, now: Optional[float] = None,
     ran = report.get("checks_ran") or []
     if ran:
         blocks.append("\n".join(["<i>The audit looked for itself:</i>"] + ran_lines(ran, 8)))
-    if report.get("summary"):
-        # the model's summary carries the owl's mark; the monitor's own does not (and is never cut)
-        by_model = bool(report.get("summary_by_model"))
-        text = _untold(report["summary"], owl_ips) if by_model else str(report["summary"])
-        if text:
-            blocks.insert(1, ("🦉 " if by_model else "") + _html(text))
-    return "\n\n".join(b for b in blocks if b)
+    # the model's summary carries the owl's mark; the monitor's own does not (and is never cut)
+    text = str(report.get("summary") or "")
+    if report.get("summary_by_model"):
+        text = _untold(text, owl_ips)
+        text = "🦉 " + _html(text) if text else ""
+    else:
+        text = _html(text)
+    return "\n\n".join(b for b in [_digest_head(report, title), text, *blocks] if b)
 
 
 def format_model_off(m: dict, now: Optional[float] = None) -> str:

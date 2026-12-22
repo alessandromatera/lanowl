@@ -28,6 +28,7 @@ import time
 from typing import Optional
 
 from .gone import say
+from .model import num
 from .report import MODEL_MAX, _html, blabel, label  # noqa: F401 (MODEL_MAX: imported from here too)
 
 log = logging.getLogger("lanowl.reviews")
@@ -48,9 +49,10 @@ def hhmm(v, default: str = "") -> str:
 
 
 def today_at(at: str, now: float) -> float:
-    h, _, m = str(at or "0:0").partition(":")
+    """That time of the day `now` is in; midnight when it is no time of day."""
+    h, m = hhmm(at, "00:00").split(":")
     lt = time.localtime(now)
-    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(h or 0), int(m or 0), 0, 0, 0, -1))
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(h), int(m), 0, 0, 0, -1))
 
 
 def month_day(day: int, now: float) -> bool:
@@ -78,9 +80,11 @@ class Review:
         c = lanowl.cfg.get(self.NAME) or {}
         self.c = c
         self.enabled = bool(c.get("enabled", False))
-        self.at = hhmm(c.get("at"), str(c.get("at") or ""))  # daily at this time...
-        self.every_s = float(c.get("every_h") or 0) * 3600   # ...or every N hours
-        self.timeout_s = float(c.get("model_timeout_s", 600))
+        self.at = hhmm(c.get("at"))                          # daily at this time ("": the review's own)...
+        if c.get("at") and not self.at:
+            log.warning("%s.at %r is not a time of day (HH:MM): its usual one is used", self.NAME, c["at"])
+        self.every_s = num(c.get("every_h"), 0) * 3600   # ...or every N hours
+        self.timeout_s = num(c.get("model_timeout_s"), 600)
         self._task: Optional[asyncio.Task] = None
         try:
             self.rec = lanowl.state.load_record(self.NAME) or {}
@@ -339,6 +343,12 @@ class FindingsReview(Review):
                 f"• {who}{w['title']}"]
 
 
+def ran(p: dict) -> bool:
+    """Did this action (actions.py) really run on its device? A dry run ends as "done" too, and
+    did nothing."""
+    return p.get("status") in ("done", "failed", "running") and not (p.get("outcome") or {}).get("dry_run")
+
+
 def actions_done(a, since: float, ips=None) -> list:
     """What ran on the machines since `since` — updates, reboots, restarts — in words: a change
     the owner made is the first explanation of a change seen."""
@@ -346,7 +356,7 @@ def actions_done(a, since: float, ips=None) -> list:
     out = []
     for p in getattr(a.actions, "items", None) or []:
         t = p.get("done_ts") or p.get("ts") or 0
-        if t < since or p.get("status") not in ("done", "failed", "running") or p.get("action") == "investigate":
+        if t < since or not ran(p) or p.get("action") == "investigate":
             continue
         if ips is not None and p.get("ip") not in ips:
             continue

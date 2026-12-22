@@ -30,6 +30,7 @@ import uuid
 from typing import Optional
 
 from . import wanexplain
+from .model import num
 from .report import label
 from .reviews import actions_done, words
 
@@ -76,7 +77,7 @@ class Scorecard:
         self.a = lanowl
         c = lanowl.cfg.get("scorecard") or {}
         self.enabled = bool(c.get("enabled", False))
-        self.max_per_day = int(c.get("max_per_day", 12))
+        self.max_per_day = num(c.get("max_per_day"), 12, int)
         try:
             self.rec = lanowl.state.load_record(RECORD) or {}
         except Exception:
@@ -240,7 +241,8 @@ class Scorecard:
         async with self.a.model_turn():
             t0 = time.time()
             v = await self.a.agent.run_audit(SYSTEM, ctx)
-        verdict = str((v or {}).get("verdict") or "").strip().lower().replace("'", "").replace(" ", "_")
+        verdict = str((v or {}).get("verdict") or "").strip().lower()
+        verdict = verdict.replace("'", "").replace("’", "").replace(" ", "_")
         if verdict not in VERDICTS:
             c["grading_failed"] = int(c.get("grading_failed") or 0) + 1
             self._save()
