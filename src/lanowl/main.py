@@ -1610,7 +1610,7 @@ class Lanowl:
         if llm is None:
             d["result"] = ("the model was switched off mid-audit — the deterministic report stood"
                            if self.no_llm else
-                           (self.agent.last_repeated or "the model gave no assessment (timed out or failed)")
+                           (self.agent.last_why or "the model gave no assessment (timed out or failed)")
                            + " — the deterministic report stood")
         else:
             d.update(health=llm.get("overall_health"), summary=llm.get("summary"),

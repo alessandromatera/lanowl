@@ -62,8 +62,8 @@ telegram:
     max_iters: 16                 # the most tool calls in one answer
 ```
 
-`telegram.chat.allowed_user_ids` lists who may press Approve and Reject; needed only when the
-chat is a group. See [Telegram](../getting-started/telegram.md).
+`telegram.chat.allowed_user_ids` lists the people who are answered and may press Approve and
+Reject; needed only when the chat is a group. See [Telegram](../getting-started/telegram.md).
 
 ## webhook
 

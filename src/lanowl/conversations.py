@@ -73,6 +73,46 @@ _SPANNED = {"actions", "telegram", "log_checks", "audits", "pauses", "conversati
             "lanowl_log", "config_changes", "scorecard"}       # the topics that take hours=
 
 
+def _short(text, n: int) -> str:
+    """A command on one line, at most `n` characters of it."""
+    c = " ".join(str(text or "").split())
+    return c[:n] + "…" if len(c) > n else c
+
+
+def _device_command(args: dict, who: str, dev) -> str:
+    from .devcmd import classify, family
+    kind = str(dev.attrs.get("kind") or "") if dev is not None else ""
+    c = args.get("command")
+    lane = classify(family(kind, (kind,)), " ".join(str(c or "").split()))     # a kind of the owner's own: a shell
+    ask = "Asking you to approve" if lane.get("read_only") is False else "Running"
+    return f"{ask} “{_short(c, 80)}” on {who}"
+
+
+def _lanowl_records(args: dict, s, who: str) -> str:
+    topic = s("topic")
+    what = _RECORDS.get(topic, topic.replace("_", " ") or "?")
+    if who:
+        what += f" {who}" if topic == "device" else f" on {who}"
+    if args.get("search"):
+        what += f" for “{s('search')}”"
+    if args.get("hours") and topic in _SPANNED:
+        what += f", last {_span(args.get('hours'))}"
+    return f"Reading {what}"
+
+
+def _run_check(s, inv) -> str:
+    ip = s("device")
+    d = inv.get(ip) if (ip and inv is not None) else None
+    what = (label(d.name if d else "", ip) if ip else "") or next(
+        (s(k) for k in ("target", "name", "subnet", "iface", "unit", "host", "link") if s(k)), "")
+    return f"Running {s('check') or '?'}" + (f" — {what}" if what else "")
+
+
+def _proposal(s, who: str) -> str:
+    from .actions import CATALOG
+    return f"Proposing: {CATALOG.get(s('action'), s('action') or '?')} — {who}"
+
+
 def describe_tool(name: str, args: dict, inv) -> str:
     """One line a person can read for each check the model makes: 'Searching the router log
     for "pppoe", last 24h', not `router_log {"search": "pppoe"}`. Devices as NAME (address),
@@ -82,81 +122,35 @@ def describe_tool(name: str, args: dict, inv) -> str:
     ip = s("ip")
     dev = inv.get(ip) if (ip and inv is not None) else None
     who = label(dev.name if dev else "", ip) if ip else ""
-    if name == "ping_host":
-        return f"Pinging {who}"
-    if name == "tcp_check":
-        return f"Trying port {s('port')} on {who}"
-    if name == "http_get":
-        return f"Loading {s('path', '/')} on {who}, port {s('port')}"
-    if name == "snmp_get":
-        return f"Reading SNMP from {who}"
-    if name == "mikrotik_read":
-        return f"Reading {s('path')} from {who}"
-    if name == "mqtt_last":
-        return f"Reading MQTT {s('pattern', '#')}"
-    if name == "device_forensics":
-        return f"Investigating {who}"
-    if name == "history_query":
-        return (f"Ups and downs of {who}" if who else "Ups and downs") + \
-            f", last {_span(args.get('hours', 24))}"
-    if name == "router_log":
-        return f"Searching the router log for “{s('search')}”, last {_span(args.get('hours', 24))}"
-    if name == "log_findings":
-        return f"Reading the log checks, last {_span(args.get('hours', 24))}"
-    if name == "wan_history":
-        return f"Internet history, last {_span(args.get('days', 7), 'd')}"
-    if name == "device_stats":
-        return f"How {who} has been, last {_span(args.get('days', 7), 'd')}"
-    if name == "host_log":
-        what = f" for “{s('search')}”" if args.get("search") else ""
-        unit = f" ({s('unit')})" if args.get("unit") else ""
-        return f"Reading the log of {who}{unit}{what}, last {_span(args.get('hours', 24))}"
-    if name == "device_read":
-        what = f" for “{s('search')}”" if args.get("search") else ""
-        return f"Reading {s('read') or '?'} on {who}{what}"
-    if name == "device_command":
-        from .devcmd import classify, family
-        c = " ".join(str(args.get("command") or "").split())
-        kind = str(dev.attrs.get("kind") or "") if dev is not None else ""
-        lane = classify(family(kind, (kind,)), c)       # a kind of the owner's own: a shell
-        c = c[:80] + "…" if len(c) > 80 else c
-        if lane.get("read_only") is False:
-            return f"Asking you to approve “{c}” on {who}"
-        return f"Running “{c}” on {who}"
-    if name == "cve_lookup":
-        return f"Looking up {s('cve')}" + (f" for {who}" if who else "")
-    if name == "propose_action":
-        from .actions import CATALOG
-        return f"Proposing: {CATALOG.get(s('action'), s('action') or '?')} — {who}"
-    if name == "shell":
-        c = " ".join(str(args.get("command") or "").split())
-        return "$ " + (c[:90] + "…" if len(c) > 90 else c)
-    if name == "remember":
-        t = s("text")
-        return f"Remembering “{t}{'…' if len(str(args.get('text') or '')) > 60 else ''}”"
-    if name == "update_memory":
-        return f"Changing note #{s('id')}"
-    if name == "forget_memory":
-        return f"Forgetting note #{s('id')}"
-    if name == "lanowl_records":
-        topic = s("topic")
-        what = _RECORDS.get(topic, topic.replace("_", " ") or "?")
-        if topic == "device":
-            what += f" {who}" if who else ""
-        elif who:
-            what += f" on {who}"
-        if args.get("search"):
-            what += f" for “{s('search')}”"
-        if args.get("hours") and topic in _SPANNED:
-            what += f", last {_span(args.get('hours'))}"
-        return f"Reading {what}"
-    if name == "run_check":
-        dev = s("device")
-        d = inv.get(dev) if (dev and inv is not None) else None
-        what = (label(d.name if d else "", dev) if dev else "") or s("target") or s("name") or \
-            s("subnet") or s("iface") or s("unit") or s("host") or s("link")
-        return f"Running {s('check') or '?'}" + (f" — {what}" if what else "")
-    return name or "?"
+    hours = lambda: f", last {_span(args.get('hours', 24))}"              # noqa: E731
+    days = lambda: f", last {_span(args.get('days', 7), 'd')}"            # noqa: E731
+    search = f" for “{s('search')}”" if args.get("search") else ""
+    words = {
+        "ping_host": lambda: f"Pinging {who}",
+        "tcp_check": lambda: f"Trying port {s('port')} on {who}",
+        "http_get": lambda: f"Loading {s('path', '/')} on {who}, port {s('port')}",
+        "snmp_get": lambda: f"Reading SNMP from {who}",
+        "mikrotik_read": lambda: f"Reading {s('path')} from {who}",
+        "mqtt_last": lambda: f"Reading MQTT {s('pattern', '#')}",
+        "device_forensics": lambda: f"Investigating {who}",
+        "history_query": lambda: "Ups and downs" + (f" of {who}" if who else "") + hours(),
+        "router_log": lambda: f"Searching the router log for “{s('search')}”" + hours(),
+        "log_findings": lambda: "Reading the log checks" + hours(),
+        "wan_history": lambda: "Internet history" + days(),
+        "device_stats": lambda: f"How {who} has been" + days(),
+        "host_log": lambda: (f"Reading the log of {who}" + (f" ({s('unit')})" if args.get("unit") else "")
+                             + search + hours()),
+        "device_read": lambda: f"Reading {s('read') or '?'} on {who}{search}",
+        "device_command": lambda: _device_command(args, who, dev),
+        "propose_action": lambda: _proposal(s, who),
+        "shell": lambda: "$ " + _short(args.get("command"), 90),
+        "remember": lambda: f"Remembering “{s('text')}{'…' if len(str(args.get('text') or '')) > 60 else ''}”",
+        "update_memory": lambda: f"Changing note #{s('id')}",
+        "forget_memory": lambda: f"Forgetting note #{s('id')}",
+        "lanowl_records": lambda: _lanowl_records(args, s, who),
+        "run_check": lambda: _run_check(s, inv),
+    }.get(name)
+    return words() if words else name or "?"
 
 
 def apply_event(t: dict, inv, kind: str, *args):
@@ -177,6 +171,8 @@ def apply_event(t: dict, inv, kind: str, *args):
         if len(t["steps"]) < MAX_STEPS:
             t["steps"].append({"ts": time.time(), "text": describe_tool(args[0], args[1], inv)})
         t.update(phase="checking", draft="", think="")
+    elif kind == "noted":
+        t["noted"] = args[0]      # stopped, and it had already changed the memory (Chat._answer)
     elif kind == "reset":
         # the model went round in circles (agent.ModelRepeated): what it wrote is dropped, and
         # it is asked once more — or the answer fails with nothing of that loop kept
@@ -191,6 +187,7 @@ def chat_title(q: str) -> str:
         if len(t) >= 3 and not re.fullmatch(r"[\W_]+", t) and not re.fullmatch(r"(start|end) of .*", t, re.I):
             return t[:90]
     return str(q or "").strip()[:90]
+
 
 class Conversations:
     def __init__(self, lanowl):
@@ -266,21 +263,24 @@ class Conversations:
         if len(self.pending()) >= MAX_PENDING:
             return {"ok": False, "error": f"{MAX_PENDING} questions are already waiting for the "
                                           "model — one at a time"}, 429
+        c, t = self._add(c, {"q": q, **({"brief": str(brief)[:BRIEF_MAX]} if brief else {})})
+        log.info("dashboard: question (%d chars, turn %d)", len(q), len(c["turns"]))
+        return {"ok": True, "c": c["id"], "t": t["id"]}, 200
+
+    def _add(self, c: Optional[dict], turn: dict) -> tuple:
+        """A turn at the end of conversation `c` (None: a new one), and its answer started."""
         now = time.time()
         if c is None:
             c = {"id": secrets.token_urlsafe(9), "created": now, "updated": now, "turns": []}
             self._convs[c["id"]] = c
-        t = {"id": secrets.token_urlsafe(6), "q": q}
-        if brief:
-            t["brief"] = str(brief)[:BRIEF_MAX]
+        t = {"id": secrets.token_urlsafe(6), **turn}
         self._reset(t, now)
         c["turns"].append(t)
         c["updated"] = now
         self._evict()
         self._save()
-        log.info("dashboard: question (%d chars, turn %d)", len(q), len(c["turns"]))
         self._start(c, t)
-        return {"ok": True, "c": c["id"], "t": t["id"]}, 200
+        return c, t
 
     def retry(self, cid, tid) -> tuple[dict, int]:
         """Ask the last question again: after a failure, a Stop, or an answer you didn't like."""
@@ -308,6 +308,7 @@ class Conversations:
         if t["status"] != "pending":
             return {"ok": True, "status": t["status"]}, 200
         self._finish(t, "stopped")               # at once, for the page; the task follows
+        self._save()                             # or a restart would call it unanswered
         task = self._tasks.get(t["id"])
         if task is not None:
             task.cancel()
@@ -388,19 +389,9 @@ class Conversations:
         turn of its own, streamed like any answer — the owner watches the checks go by. A
         conversation deleted meanwhile gets a new one. Returns the report (or what it had
         written when stopped)."""
-        now = time.time()
-        c = self._convs.get(str(cid or ""))
-        if c is None:
-            c = {"id": secrets.token_urlsafe(9), "created": now, "updated": now, "turns": []}
-            self._convs[c["id"]] = c
-        t = {"id": secrets.token_urlsafe(6), "kind": "session", "session": p["id"], "brief": brief,
-             "q": f"🔎 Investigation #{p['id']} approved — {p.get('reason') or 'investigate'}"}
-        self._reset(t, now)
-        c["turns"].append(t)
-        c["updated"] = now
-        self._evict()
-        self._save()
-        self._start(c, t)
+        c, t = self._add(self._convs.get(str(cid or "")), {
+            "kind": "session", "session": p["id"], "brief": brief,
+            "q": f"🔎 Investigation #{p['id']} approved — {p.get('reason') or 'investigate'}"})
         task = self._tasks.get(t["id"])
         if task is not None:
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -416,12 +407,19 @@ class Conversations:
     async def _run(self, c: dict, t: dict):
         n = t["attempt"]
         mine = lambda: t.get("attempt") == n and t["status"] == "pending"     # noqa: E731
+
+        def heard(kind: str, *args):
+            if mine():
+                apply_event(t, self.a.inv, kind, *args)
+            elif kind == "noted" and t.get("attempt") == n:      # stopped already: under what it had written
+                t["a"] = f"{t.get('a') or ''}\n\n{args[0]}".strip()
+                self._save()
         history = self._history(c, t)
         sess = self.a.actions._get(t["session"]) if t.get("session") else None
         try:
             text = await self.a.chat.answer(
                 t.get("brief") or t["q"], history=history,
-                on_event=lambda *e: mine() and self._on_event(t, *e),
+                on_event=heard,
                 source={"via": "dashboard", "conv": c["id"],
                         "question": (sess or {}).get("origin", {}).get("question") or t["q"],
                         "on_proposed": lambda pid: t.setdefault("proposals", []).append(pid)},
@@ -439,16 +437,11 @@ class Conversations:
         if text:
             self._finish(t, "done", text)
         else:
-            # the model going round in circles says so, instead of a time it did not run out of
-            why = self.a.agent.last_repeated or "the model did not respond in time"
+            why = ("the local model is off" if self.a.no_llm else
+                   self.a.agent.last_why or "the model did not answer in time")
             self._finish(t, "failed", error=f"No answer — {why}.")
         c["updated"] = time.time()
         self._save()
-
-    def _on_event(self, t: dict, kind: str, *args):
-        if t["status"] != "pending":
-            return
-        apply_event(t, self.a.inv, kind, *args)
 
     @staticmethod
     def _finish(t: dict, status: str, text: Optional[str] = None, error: Optional[str] = None):

@@ -38,4 +38,5 @@ Proposals arrive with **✅ Approve** and **✖️ Reject**. Pressing one is the
 approved action is checked against the device again, then runs (or, in shadow mode, is only
 recorded), and the same message is edited with what happened. A proposal nobody answers
 expires after `actions.expire_min` minutes and its buttons go away. Only the people in
-`telegram.chat.allowed_user_ids` (by default, the owner of the private chat) can press them.
+`telegram.chat.allowed_user_ids` (by default, the owner of the private chat) can press them; in
+a group, only they are answered at all.

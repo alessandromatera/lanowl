@@ -54,9 +54,11 @@ Only the chats in `telegram.chat.allowed_chat_ids` (by default, `chat_id` alone)
 answered. A message from anyone else is ignored and logged once per chat; the bot never
 replies to strangers, because everything it says comes from your network.
 
-The Approve and Reject buttons are pressed by a person, not a chat. In your private chat with
-the bot, your chat id is your user id, so nothing more is needed. **In a group**, anyone in
-it could press them: list who may in `telegram.chat.allowed_user_ids`.
+In your private chat with the bot, your chat id is your user id, so nothing more is needed.
+**In a group**, list the people who may use the bot in `telegram.chat.allowed_user_ids`: only
+they are answered, and only they can press Approve and Reject. Everyone else in the group is
+ignored, and so is the whole group while the list is empty. lanowl's log names the user id of
+each person it ignores, once, so you can copy yours from there.
 
 ## What arrives, and when
 

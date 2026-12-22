@@ -698,7 +698,7 @@ class Settings:
             return ops, [], ""
         try:
             inv = inventory_from(load(new), self.files["inventory"].path)
-        except (KeyError, TypeError, AttributeError):
+        except (KeyError, TypeError, AttributeError, ValueError):
             return [], [], "inventory.yaml could not be read"
         cfgs = [self.a.cfg]          # what runs now, and what a restart will run
         try:

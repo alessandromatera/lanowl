@@ -15,11 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import html
 import json
 import logging
 import os
+import re
 import time
 from typing import Optional
+
+from .model import num
 
 log = logging.getLogger("lanowl.sinks")
 
@@ -29,15 +33,27 @@ except Exception:  # pragma: no cover
     mqtt = None
 
 
+# what a broker's refusal means (MQTT 3.1.1's return codes)
+_MQTT_REFUSED = {1: "another MQTT version", 2: "the client id", 3: "the broker is not available",
+                 4: "a wrong user or password", 5: "not authorised"}
+
+
+def _as_list(v) -> list:
+    """A list from config.yaml; one value written without the brackets is a list of one."""
+    return list(v) if isinstance(v, (list, tuple, set)) else [] if v in (None, "") else [v]
+
+
 class MqttBridge:
     def __init__(self, cfg: dict):
-        self.cfg = cfg.get("mqtt", {})
+        self.cfg = cfg.get("mqtt") or {}
         self.root = cfg                    # the whole config: its login is in secrets.yaml
-        self.base = self.cfg.get("base_topic", "lanowl")
+        self.base = self.cfg.get("base_topic") or "lanowl"
         # optional: no broker configured, no MQTT (everything else works without it)
         self.enabled = mqtt is not None and bool(self.cfg.get("host"))
         self.connected = False
         self._last: dict[str, dict] = {}   # topic -> {payload, ts}
+        self._missed: dict = {}            # retained topic -> the value no broker was there to take
+        self._rc = None                    # the broker's last answer to a connection
         self.client = None
         self.on_command = None             # callable(payload) invoked on <base>/cmd (paho thread)
         self.on_ask = None                 # callable(payload) invoked on <base>/ask (paho thread)
@@ -63,28 +79,38 @@ class MqttBridge:
             self.client.on_connect = self._on_connect
             self.client.on_disconnect = self._on_disconnect
             self.client.on_message = self._on_message
-            self.client.connect(self.cfg.get("host"),
-                                 int(self.cfg.get("port", 1883)), keepalive=60)
+            # Not connect(): it raises when the broker is not up yet (both started by the same
+            # power cut), and MQTT was then off until lanowl's next restart. The loop's own
+            # thread makes this first connection too, and tries again until there is a broker.
+            self.client.connect_async(self.cfg.get("host"), num(self.cfg.get("port"), 1883, int), keepalive=60)
             self.client.loop_start()
         except Exception as e:
-            log.warning("MQTT connect failed (%s); continuing without MQTT.", e)
+            log.warning("MQTT not started (%s); continuing without MQTT.", e)
             self.enabled = False
 
     def _on_connect(self, client, userdata, flags, rc, *a):
         self.connected = rc == 0
-        log.info("MQTT connected rc=%s", rc)
-        subs = list(self.cfg.get("subscribe", []) or [])
-        subs.append(f"{self.base}/cmd")     # 'Check now' command topic
-        subs.append(f"{self.base}/ask")     # the dashboard's Ask box
-        for topic in subs:
+        again, self._rc = rc == self._rc, rc
+        if rc != 0:
+            if not again:                   # paho tries again every 2 minutes at most: said once
+                log.warning("MQTT refused by the broker (rc=%s: %s); trying again", rc,
+                            _MQTT_REFUSED.get(rc, "unknown reason"))
+            return
+        log.info("MQTT connected")
+        # 'Check now' and a question for the owl, beside what the owner chose
+        for topic in _as_list(self.cfg.get("subscribe")) + [f"{self.base}/cmd", f"{self.base}/ask"]:
             try:
                 client.subscribe(topic)
             except Exception as e:
                 log.warning("subscribe %s failed: %s", topic, e)
+        while self._missed:
+            topic, payload = self._missed.popitem()
+            client.publish(topic, payload, qos=0, retain=True)
 
     def _on_disconnect(self, client, userdata, rc, *a):
+        if self.connected:                  # not after every refused login
+            log.warning("MQTT disconnected rc=%s", rc)
         self.connected = False
-        log.warning("MQTT disconnected rc=%s", rc)
 
     def healthy(self) -> bool:
         return bool(self.enabled and self.connected)
@@ -118,14 +144,18 @@ class MqttBridge:
         topic = f"{self.base}/{suffix}"
         payload = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, default=str)
         try:
-            self.client.publish(topic, payload, qos=qos, retain=retain)
+            sent = self.client.publish(topic, payload, qos=qos, retain=retain)
+            if retain and getattr(sent, "rc", 0) != 0:
+                self._missed[topic] = payload       # the newest value goes out with the connection
+            else:
+                self._missed.pop(topic, None)       # never an older one after it
         except Exception as e:
             log.warning("publish %s failed: %s", topic, e)
 
     # --- read for the LLM tool --------------------------------------------
     def last(self, pattern: str, max_items: int = 20) -> list[dict]:
         out = []
-        for topic, rec in self._last.items():
+        for topic, rec in list(self._last.items()):       # paho's thread adds to it meanwhile
             if fnmatch.fnmatch(topic, pattern):
                 out.append({"topic": topic, "payload": rec["payload"][:200],
                             "age_s": round(time.time() - rec["ts"], 1)})
@@ -157,9 +187,11 @@ class TelegramOutbox:
         self.path = os.path.expanduser(path)
         self.limit = limit
         self._items: list = []
+        self._flushing = asyncio.Lock()     # the sweep and the WAN watcher may both flush
         try:
-            with open(self.path, "r") as f:
-                self._items = json.load(f)[-limit:]
+            with open(self.path, encoding="utf-8") as f:
+                self._items = [it for it in json.load(f) if isinstance(it, dict) and it.get("text")
+                               and isinstance(it.get("ts"), (int, float))][-limit:]
             if self._items:
                 log.info("telegram outbox: %d undelivered message(s) from a previous run",
                          len(self._items))
@@ -175,7 +207,7 @@ class TelegramOutbox:
     def _save(self):
         try:
             tmp = self.path + ".tmp"
-            with open(tmp, "w") as f:
+            with open(tmp, "w", encoding="utf-8", errors="replace") as f:
                 json.dump(self._items, f, ensure_ascii=False)
             os.replace(tmp, self.path)
         except Exception as e:
@@ -229,43 +261,54 @@ class TelegramOutbox:
         page is worth knowing about after the fact — but it IS wrong to send it in the
         present tense. Everything here was queued precisely because there was no way out of
         the network, so by definition the news is late; when it is also over, the banner says
-        so rather than leaving the reader to check whether the internet is currently down."""
+        so rather than leaving the reader to check whether the internet is currently down.
+
+        One flush at a time: a second one waits, then sends what is left."""
         sent = 0
-        while self._items:
-            it = self._items[0]
-            queued = time.strftime("%H:%M:%S", time.localtime(it["ts"]))
-            key = it.get("key") or ""
-            resolved = bool(key) and open_keys is not None and key not in open_keys
-            if resolved:
-                banner = (f"<i>⏳ delayed — queued at {queued} while Telegram could not be "
-                          f"reached. ✅ It had already recovered by the time this could be sent.</i>")
-            else:
-                banner = (f"<i>⏳ delayed delivery — queued at {queued} "
-                          f"while Telegram could not be reached</i>")
-            ids: list = []
-            text = f"{it['text']}\n\n{banner}"
-            try:
-                ok = await telegram_direct(cfg, text, ids=ids)
-            except TelegramRejected as e:
-                # Telegram will never accept this one; keeping it would block the queue.
-                log.error("telegram outbox: message rejected by Telegram, dropped (%s): %.120s",
-                          e, it["text"])
-                ok = None
-            if ok is False:
-                break
-            self._items.pop(0)
-            self._save()
-            if ok:
-                sent += 1
-                if on_sent is not None and ids:
-                    try:
-                        on_sent(it.get("keys") or ([key] if key else []), ids[0], text)
-                    except Exception as e:
-                        log.warning("telegram outbox: on_sent failed: %s", e)
+        async with self._flushing:
+            while self._items:
+                it = self._items[0]
+                ok = await self._send(cfg, it, open_keys, on_sent)
+                if ok is False:
+                    break
+                # by identity: a message queued meanwhile may have pushed this one out already
+                self._items = [x for x in self._items if x is not it]
+                self._save()
+                sent += bool(ok)
         if sent:
             log.info("telegram outbox: delivered %d delayed message(s), %d still pending",
                      sent, len(self._items))
         return sent
+
+    @staticmethod
+    async def _send(cfg: dict, it: dict, open_keys, on_sent) -> Optional[bool]:
+        """One queued message, with its banner. True: delivered; False: the path failed, keep
+        it; None: Telegram will never accept it, and keeping it would block the queue."""
+        queued = time.strftime("%H:%M:%S", time.localtime(it["ts"]))
+        key = it.get("key") or ""
+        if key and open_keys is not None and key not in open_keys:
+            banner = (f"<i>⏳ delayed — queued at {queued} while Telegram could not be "
+                      f"reached. ✅ It had already recovered by the time this could be sent.</i>")
+        else:
+            banner = (f"<i>⏳ delayed delivery — queued at {queued} "
+                      f"while Telegram could not be reached</i>")
+        ids: list = []
+        was = it["text"]
+        try:
+            if not await telegram_direct(cfg, f"{was}\n\n{banner}", ids=ids):
+                return False
+        except TelegramRejected as e:
+            log.error("telegram outbox: message rejected by Telegram, dropped (%s): %.120s", e, was)
+            return None
+        text = f"{it['text']}\n\n{banner}"
+        if ids and it["text"] != was:       # its diagnosis came while it was on its way (annotate)
+            await telegram_edit(cfg, ids[0], text)
+        if on_sent is not None and ids:
+            try:
+                on_sent(it.get("keys") or ([key] if key else []), ids[0], text)
+            except Exception as e:
+                log.warning("telegram outbox: on_sent failed: %s", e)
+        return True
 
 
 def resolve_tg_token(cfg: dict) -> str:
@@ -299,21 +342,64 @@ class TelegramRejected(Exception):
     at the head of the outbox where it blocks every message behind it."""
 
 
+_MARKUP = re.compile(r"<(/?)([a-z]+)[^<>]*>")
+_HALF = re.compile(r"(<[^<>]{0,60}|&#?\w{0,8})$")        # a tag or an entity a cut would leave open
+
+
+def _units(text: str) -> int:
+    """How long Telegram says a text is: UTF-16 units, so most emoji count two."""
+    return len(text) + sum(c > "\uffff" for c in text)
+
+
+def _open_tags(text: str) -> list:
+    """The tags still open at the end of `text`, as written ("<blockquote expandable>")."""
+    st: list = []
+    for m in _MARKUP.finditer(text):
+        if not m.group(1):
+            st.append((m.group(2), m.group(0)))
+        elif st and st[-1][0] == m.group(2):
+            st.pop()
+    return st
+
+
 def _split(text: str, limit: int = TG_MAX_LEN) -> list:
-    """Cut a long message at line boundaries so no part exceeds Telegram's limit — never inside
-    a <blockquote> (an answer's folded checks): half a quote is markup Telegram refuses."""
+    """Cut a long message at line boundaries so no part exceeds Telegram's limit — before a
+    <blockquote> (an answer's folded checks) rather than inside it. A tag open at the cut is
+    closed there and opened again in the next part: half a <b> is markup Telegram refuses."""
     parts = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
+    while len(text) > limit or _units(text) > limit:
+        room = limit - (100 if "<" in text else 0)     # for the closing tags
+        fit = room
+        while (over := _units(text[:fit]) - room) > 0:
+            fit -= (over + 1) // 2
+        cut = text.rfind("\n", 0, fit)
         if cut < limit // 2:            # one enormous line: cut it mid-way rather than fail
-            cut = limit
+            cut = text.rfind(" ", 0, fit)
+            cut = cut if cut >= limit // 2 else fit
+            half = _HALF.search(text[:cut])
+            cut = half.start() if half else cut
         quote = text.rfind("<blockquote", 0, cut)
-        if quote > 0 and text.find("</blockquote>", quote, cut) < 0:
+        if quote > 0 and text.find("</blockquote>", quote, cut) < 0 and _untagged(text[:quote]).strip():
             cut = quote
-        parts.append(text[:cut])
-        text = text[cut:].lstrip("\n")
+        still = _open_tags(text[:cut])
+        if len(still) > 6:              # no message of ours: opening them all again would never end
+            text = _MARKUP.sub("", text)
+            continue
+        parts.append(text[:cut] + "".join(f"</{name}>" for name, _ in reversed(still)))
+        text = "".join(tag for _, tag in still) + text[cut:].lstrip("\n")
     parts.append(text)
     return parts
+
+
+# A 400 that is about the CHAT, not the message: a wrong chat_id, a bot nobody has started, a group
+# that moved or put it out. The message is fine, and is kept for when that is mended.
+_NO_CHAT = re.compile(r"chat not found|chat_id is empty|upgraded to a supergroup|PEER_ID_INVALID|"
+                      r"not enough rights|have no rights|need administrator rights|kicked", re.I)
+
+
+def _untagged(text: str) -> str:
+    """A message without its markup: what is sent when Telegram refuses the markup."""
+    return html.unescape(_MARKUP.sub("", text))
 
 
 async def _send_part(session, url: str, chat_id: str, text: str, ids=None,
@@ -334,8 +420,9 @@ async def _send_part(session, url: str, chat_id: str, text: str, ids=None,
                 status = r.status
                 body = "" if (status == 200 and ids is None) else await r.text()
         except _TRANSPORT_ERRORS + (aiohttp.ClientError,) as e:
-            log.warning("telegram_direct: %s: %s (attempt %d/%d)",
-                        type(e).__name__, str(e) or "no answer within deadline",
+            # the type, not str(e): some of aiohttp's errors quote the address, token and all
+            log.warning("telegram_direct: %s (attempt %d/%d)",
+                        "no answer within deadline" if isinstance(e, asyncio.TimeoutError) else type(e).__name__,
                         attempt, TG_ATTEMPTS)
             status, body = None, ""
         if status == 200:
@@ -346,13 +433,18 @@ async def _send_part(session, url: str, chat_id: str, text: str, ids=None,
                     pass     # delivered is what matters; an id we cannot read is no edit later
             return True
         if status == 400:
+            if _NO_CHAT.search(body):
+                log.error("telegram_direct: Telegram does not know this chat, or lanowl may not write in it "
+                          "(telegram.chat_id): %s", body[:160])
+                return False
             if "parse_mode" in payload:
                 # It is the markup Telegram objects to (an unbalanced <b>, a stray '<' in
-                # a device name), not the network. Ugly text on the phone beats no text —
+                # a device name), not the network. Plain text on the phone beats no text —
                 # and this is not a retry of the same request, so it costs no attempt.
                 log.warning("telegram_direct: HTML rejected (%s) — resending as plain text",
                             body[:160])
                 payload.pop("parse_mode")
+                payload["text"] = _untagged(text)
                 attempt -= 1
                 continue
             raise TelegramRejected(f"HTTP 400: {body[:200]}")
@@ -383,7 +475,7 @@ async def telegram_direct(cfg: dict, text: str, ids=None, chat_id: str = "",
     the message id of each part delivered."""
     import aiohttp
     token = resolve_tg_token(cfg)
-    chat_id = chat_id or cfg.get("telegram", {}).get("chat_id", "")
+    chat_id = chat_id or (cfg.get("telegram") or {}).get("chat_id", "")
     if not token or not chat_id:
         log.warning("telegram_direct: missing token/chat_id")
         return False
@@ -413,7 +505,7 @@ async def telegram_call(cfg: dict, method: str, payload: dict,
                 body = await r.text()
         return json.loads(body)
     except _TRANSPORT_ERRORS + (aiohttp.ClientError, ValueError) as e:
-        log.debug("telegram %s: %s: %s", method, type(e).__name__, e)
+        log.debug("telegram %s: %s", method, type(e).__name__)      # never str(e): it may quote the token
         return None
 
 
@@ -428,10 +520,11 @@ async def telegram_edit(cfg: dict, message_id: int, text: str,
 
     `reply_markup` replaces the message's buttons (actions.py); an edit WITHOUT it
     removes them, which is what happens to a proposal once it has been answered."""
-    chat_id = cfg.get("telegram", {}).get("chat_id", "")
+    chat_id = (cfg.get("telegram") or {}).get("chat_id", "")
     if not chat_id or not message_id:
         return False
-    payload = {"chat_id": chat_id, "message_id": int(message_id), "text": text[:TG_MAX_LEN],
+    text = _split(text)[0]                 # an edit cannot become two messages
+    payload = {"chat_id": chat_id, "message_id": int(message_id), "text": text,
                "parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
@@ -446,6 +539,7 @@ async def telegram_edit(cfg: dict, message_id: int, text: str,
             return True
         if "parse" in desc and "parse_mode" in payload:
             payload.pop("parse_mode")          # same fallback as a send: plain beats nothing
+            payload["text"] = _untagged(text)
             continue
         log.warning("telegram edit refused: %s", desc[:160])
         return False
@@ -471,31 +565,37 @@ class TelegramPoller:
     gets 409 Conflict), so a bot something else already polls can only be spoken through,
     never listened to.
 
-    Only the configured chat is listened to. The bot is findable by name, and anything it
-    answers comes from the network's own data, so every other sender is ignored (logged once
-    per chat, never answered). `on_message(text, chat_id, message_id)` is awaited for each
+    Only the configured chat is listened to, and in a group only the people in
+    `allowed_user_ids`: a question reads the network, a command changes what
+    lanowl watches, and /password opens the dashboard. The bot is findable by name, and anything
+    it answers comes from the network's own data, so every other sender is ignored (logged once,
+    never answered). `on_message(text, chat_id, message_id)` is awaited for each
     message in order — with `reply=` (reply_of) when it replies to another message;
     `persist(offset)` keeps the position across restarts, so a question
     asked while the container was being rebuilt is answered when it comes back, not dropped."""
 
+    BACKOFF_S = (5.0, 60.0)       # after a failed poll: first, and at most (the internet is back unannounced)
+
     def __init__(self, cfg: dict, on_message, persist=None, offset: int = 0,
                  on_callback=None):
         self.cfg = cfg
-        t = cfg.get("telegram", {}) or {}
+        t = cfg.get("telegram") or {}
         c = t.get("chat") or {}
         self.enabled = bool(c.get("enabled", False))
-        self.allowed = {str(x) for x in (c.get("allowed_chat_ids") or [t.get("chat_id")]) if x}
-        # Who may press a button. In the owner's private chat the chat id IS their user id;
-        # in a group anybody in it could press, so a group needs this set explicitly.
-        self.allowed_users = {str(x) for x in (c.get("allowed_user_ids") or self.allowed) if x}
+        self.allowed = {str(x) for x in _as_list(c.get("allowed_chat_ids") or t.get("chat_id")) if x}
+        # Who is heard, and may press a button. In the owner's private chat the chat id IS their
+        # user id; a group has anybody in it, so it needs this set explicitly.
+        self.allowed_users = {str(x) for x in _as_list(c.get("allowed_user_ids") or self.allowed) if x}
         # `on_callback(data) -> toast text`: an Approve/Reject button (actions.py)
         self.on_callback = on_callback
-        self.poll_timeout = int(c.get("poll_timeout_s", 50))
+        self.poll_timeout = num(c.get("poll_timeout_s"), 50, int)
         self.on_message = on_message
         self.persist = persist
         self.offset = int(offset or 0)
         self._stop = False
         self._ignored: set = set()
+        self._backoff = self.BACKOFF_S[0]
+        self._refused = ""                  # Telegram's last refusal, said once
 
     def stop(self):
         self._stop = True
@@ -506,49 +606,68 @@ class TelegramPoller:
             return
         log.info("telegram chat: listening for questions from chat(s) %s",
                  ", ".join(sorted(self.allowed)))
-        backoff = 5.0
         while not self._stop:
-            r = await telegram_call(
-                self.cfg, "getUpdates",
-                {"offset": self.offset, "timeout": self.poll_timeout,
-                 "allowed_updates": ["message", "callback_query"]},
-                timeout_s=self.poll_timeout + 15)
-            if not r or not r.get("ok"):
-                # No internet, Telegram down, or a 409 because someone else is polling this
-                # token. None of it is urgent: back off and try again, quietly.
-                if r and r.get("error_code") == 409:
-                    log.warning("telegram chat: another client is polling this bot (409)")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 300.0)
-                continue
-            backoff = 5.0
-            for u in r.get("result") or []:
-                self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
-                if self.persist is not None:
-                    try:
-                        self.persist(self.offset)
-                    except Exception:
-                        pass
-                if u.get("callback_query"):
-                    await self._button(u["callback_query"])
-                    continue
-                m = u.get("message") or {}
-                chat = str((m.get("chat") or {}).get("id", ""))
-                text = (m.get("text") or "").strip()
-                if not chat or not text:
-                    continue
-                if chat not in self.allowed:
-                    if chat not in self._ignored:
-                        self._ignored.add(chat)
-                        log.warning("telegram chat: ignoring messages from unknown chat %s "
-                                    "(@%s)", chat, (m.get("from") or {}).get("username", "?"))
-                    continue
+            try:
+                await self._poll()
+            except Exception:              # this task is all there is of the bot's hearing
+                log.exception("telegram chat: a poll failed; listening again")
+                await self._rest()
+
+    async def _rest(self):
+        await asyncio.sleep(self._backoff)
+        self._backoff = min(self._backoff * 2, self.BACKOFF_S[1])
+
+    async def _poll(self):
+        """One long poll, and each update it brought, in order."""
+        r = await telegram_call(
+            self.cfg, "getUpdates",
+            {"offset": self.offset, "timeout": self.poll_timeout,
+             "allowed_updates": ["message", "callback_query"]},
+            timeout_s=self.poll_timeout + 15)
+        if not r or not r.get("ok"):
+            # No internet, Telegram down, a token it does not know, or a 409 because someone
+            # else is polling this one. Back off and try again: said once, when Telegram said it.
+            why = str((r or {}).get("description") or "")
+            if why and why != self._refused:
+                log.warning("telegram chat: %s", "another client is polling this bot (409)"
+                            if r.get("error_code") == 409 else f"Telegram does not let lanowl listen: {why[:160]}")
+            self._refused = why or self._refused
+            await self._rest()
+            return
+        self._backoff, self._refused = self.BACKOFF_S[0], ""
+        for u in r.get("result") or []:
+            self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
+            if self.persist is not None:
                 try:
-                    r = reply_of(m)
-                    await self.on_message(text, chat, m.get("message_id"),
-                                          **({"reply": r} if r else {}))
+                    self.persist(self.offset)
                 except Exception:
-                    log.exception("telegram chat: handling %r failed", text[:60])
+                    pass
+            if u.get("callback_query"):
+                await self._button(u["callback_query"])
+            else:
+                await self._message(u.get("message") or {})
+
+    async def _message(self, m: dict):
+        chat = str((m.get("chat") or {}).get("id", ""))
+        text = (m.get("text") or "").strip()
+        if not chat or not text:
+            return
+        who = m.get("from") or {}
+        user = str(who.get("id") or ("" if chat.startswith("-") else chat))      # a group's id is negative
+        if chat not in self.allowed or user not in self.allowed_users:
+            stranger = chat not in self.allowed
+            if (key := chat if stranger else f"{chat}/{user}") not in self._ignored:
+                self._ignored.add(key)
+                log.warning("telegram chat: ignoring messages from %s (@%s)", f"unknown chat {chat}" if stranger else
+                            f"user {user or '?'} in chat {chat}: not in telegram.chat.allowed_user_ids",
+                            who.get("username", "?"))
+            return
+        reply = reply_of(m)
+        try:
+            await self.on_message(text, chat, m.get("message_id"),
+                                  **({"reply": reply} if reply else {}))
+        except Exception:
+            log.exception("telegram chat: handling a message failed")     # not its words: maybe a password
 
     async def _button(self, cq: dict):
         """A button pressed under one of our messages. Answered always — an unanswered

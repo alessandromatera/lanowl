@@ -15,7 +15,7 @@ import re
 import time
 from typing import Optional
 
-from .model import model_cfg, model_name, temperature_setting, think_setting, think_words
+from .model import model_cfg, model_name, num, temperature_setting, think_setting, think_words
 from .prompts import DEFAULT_PERSONA, call_block, network_block, persona_block
 from .tools import TOOL_SPECS, ToolExecutor
 
@@ -53,25 +53,21 @@ def _loads(text: str):
 
 
 def _json_in(text: str) -> tuple:
-    """(the JSON object in a model's answer or None, why not)."""
+    """(the JSON object in a model's answer or None, why not). The whole answer is tried first: a
+    ``` inside one of its strings (a command, quoted) is no fence. Then what a fence holds, then
+    what is between the outermost braces: a sentence before or after the object."""
     if not text:
         return None, "an empty answer"
     m = _FENCE.search(text)
-    if m:
-        text = m.group(1)
-    text = text.strip()
-    obj, why = _loads(text)
-    if obj is None:
-        # what is between the outermost braces: a sentence before or after the object
-        start, end = text.find("{"), text.rfind("}")
-        if 0 <= start < end:
-            obj, why2 = _loads(text[start:end + 1])
-            why = why if obj is None else ""
-        elif not why:
-            why = "no {...} in it"
-    if obj is not None and not isinstance(obj, dict):
-        return None, "not an object"
-    return obj, why
+    parts = [text.strip()] + ([m.group(1).strip()] if m else [])
+    parts += [t[t.find("{"):t.rfind("}") + 1] for t in reversed(parts)]
+    why = ""
+    for t in parts:
+        obj, bad = _loads(t) if t else (None, "")
+        if isinstance(obj, dict):
+            return obj, ""
+        why = why or bad or ("not an object" if t else "")
+    return None, why
 
 
 def extract_json(text: str) -> Optional[dict]:
@@ -167,10 +163,37 @@ class ModelRepeated(Exception):
         super().__init__(f"the model repeated itself: {self.detail}")
 
 
+class OllamaRefused(RuntimeError):
+    """Ollama answered with an error, said in its own words: a model that is not there, a
+    request it cannot serve."""
+
+
+async def _refused(resp):
+    """Raise OllamaRefused for an HTTP error, with the `error` Ollama put in its body: "model 'x'
+    not found" says what to do, "404, Not Found" does not."""
+    if resp.status < 400:
+        return
+    raw = (await resp.content.read(4000)).decode("utf-8", "replace")
+    try:
+        raw = str(json.loads(raw)["error"])
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise OllamaRefused(f"Ollama refused: {' '.join(raw.split())[:200] or 'no reason given'} (HTTP {resp.status})")
+
+
 def _why(e: Exception) -> str:
-    """A failed call in words, for the log: a model that repeated itself says it all, the other
-    failures their type and message (often none, on a timeout)."""
-    return str(e) if isinstance(e, ModelRepeated) else f"{type(e).__name__}: {e or 'no message'}"
+    """A failed call in words, for the log: a model that repeated itself and an error of Ollama's
+    say it all, the other failures their type and message (often none, on a timeout)."""
+    return str(e) if isinstance(e, (ModelRepeated, OllamaRefused)) else f"{type(e).__name__}: {e or 'no message'}"
+
+
+def _for_owner(e: Exception) -> str:
+    """...and for the owner (LlmAgent.last_why): "" for a call that ran out of time."""
+    if isinstance(e, asyncio.TimeoutError):
+        return ""
+    if isinstance(e, (ModelRepeated, OllamaRefused)) or type(e) is ConnectionError:   # ours: a reply cut off
+        return str(e)
+    return "Ollama could not be reached" if isinstance(e, OSError) else "the call to the model failed: lanowl's log says how"
 
 
 class LlmAgent:
@@ -183,9 +206,9 @@ class LlmAgent:
         self.think_info: Optional[dict] = None     # think_levels(): what the model says it can do
         self._think_tried = 0.0
         self.keep_alive = o.get("keep_alive", 0)
-        self.timeout_s = o.get("request_timeout_s", 240)
-        self.max_iters = o.get("max_tool_iters", 6)
-        self.options = {"num_ctx": o.get("num_ctx", 16384)}
+        self.timeout_s = num(o.get("request_timeout_s"), 240)
+        self.max_iters = num(o.get("max_tool_iters"), 6, int)
+        self.options = {"num_ctx": num(o.get("num_ctx"), 16384, int)}
         temperature = temperature_setting(cfg)
         if temperature is not None:        # auto: none is sent, so Ollama applies the model's own
             self.options["temperature"] = temperature
@@ -205,11 +228,12 @@ class LlmAgent:
         # Tool calls made by the LAST run — not `executor.calls`, a counter that is never
         # reset, so "tool calls=122" can be an audit that made one.
         self.last_tool_calls = 0
-        # What the LAST audit or question says if it failed because the model repeated itself
-        # (ModelRepeated's words), "" if it did not: for the places that tell the owner "no
-        # answer", which is not the timeout it used to look like. Audits and questions take the
-        # model one at a time (Lanowl.model_turn), so one slot will do.
-        self.last_repeated = ""
+        # Why the LAST audit or question has no answer, in words for the owner (_for_owner): the
+        # model repeated itself, Ollama refused or could not be reached, an empty answer. "" when
+        # it has one, and when it ran out of time, which the places that say "no answer" say
+        # themselves. Audits and questions take the model one at a time (Lanowl.model_turn), so
+        # one slot will do.
+        self.last_why = ""
         # memory.py, wired by the orchestrator: its notes end EVERY system prompt this
         # agent sends — audit, questions, weekly review, log triages. None = no memory.
         self.memory = None
@@ -339,18 +363,14 @@ class LlmAgent:
         specs = getattr(self.executor, "tool_specs", None)
         return specs() if callable(specs) else TOOL_SPECS
 
-    async def _chat(self, session, messages: list, use_tools: bool) -> dict:
+    async def _chat(self, session, messages: list, use_tools: bool, on_delta=None) -> dict:
         """One /api/chat call and its whole reply, as a reply that was not streamed is: `message`
         (role, content, thinking, tool_calls) and the last chunk's own fields (done, done_reason,
-        eval_count, prompt_eval_count, the durations...). It is read as a stream all the same
-        (`_chat_stream`): that is how a model going round in circles is caught as it writes."""
-        return await self._chat_stream(session, messages, use_tools, None)
+        eval_count, prompt_eval_count, the durations...). It is always read as a stream: that is
+        how a model going round in circles is caught as it writes.
 
-    async def _chat_stream(self, session, messages: list, use_tools: bool, on_delta=None) -> dict:
-        """`_chat`, and with `on_delta(kind, text)` every piece of thinking and text is handed on
-        as it is generated.
-
-        The dashboard's Ask does that. An answer takes minutes, and a page that shows the
+        With `on_delta(kind, text)` every piece of thinking and text is handed on as it is
+        generated, as the owner's questions do. An answer takes minutes, and a page that shows the
         model reasoning and writing is one you can tell is working — and stop, because closing
         a stream is what makes Ollama stop generating. Ollama sends a tool call whole, in one
         chunk, and the prompt count on the last.
@@ -398,7 +418,7 @@ class LlmAgent:
         return data
 
     async def _read_chat(self, session, body: dict, on_delta, left: Optional[float] = None) -> dict:
-        """One request of `_chat_stream`, read to its end — or until a text goes round in
+        """One request of `_chat`, read to its end — or until a text goes round in
         circles: ModelRepeated, and leaving the `async with` closes the connection. `left`: the
         retry's own time, in seconds, instead of the session's."""
         t0 = time.monotonic()
@@ -423,14 +443,14 @@ class LlmAgent:
 
         own = {} if left is None else {"timeout": aiohttp.ClientTimeout(total=left)}
         async with session.post(f"{self.url}/api/chat", json=body, **own) as resp:
-            resp.raise_for_status()
+            await _refused(resp)
             async for raw in resp.content:
                 raw = raw.strip()
                 if not raw:
                     continue
                 last = json.loads(raw)
                 if last.get("error"):
-                    raise RuntimeError(str(last["error"]))
+                    raise OllamaRefused(f"Ollama refused: {last['error']}")
                 m = last.get("message") or {}
                 if m.get("thinking"):
                     add("thinking", m["thinking"])
@@ -448,14 +468,12 @@ class LlmAgent:
 
     @staticmethod
     def _parse_args(raw) -> dict:
-        if isinstance(raw, dict):
-            return raw
         if isinstance(raw, str):
             try:
-                return json.loads(raw)
-            except Exception:
+                raw = json.loads(raw)
+            except ValueError:
                 return {}
-        return {}
+        return raw if isinstance(raw, dict) else {}
 
     async def ask_json(self, system: str, user_context: str,
                        timeout_s: Optional[float] = None, call: str = "") -> Optional[dict]:
@@ -518,17 +536,14 @@ class LlmAgent:
             last = i == iters - 1
             if last and i > 0:
                 messages.append({"role": "user", "content": final_nudge})
-            if on_event is None:
-                data = await self._chat(session, messages, use_tools=not last)
-            else:
-                data = await self._chat_stream(session, messages, not last, on_event)
+            data = await self._chat(session, messages, not last, on_event)
             msg = data.get("message", {}) or {}
             messages.append({k: v for k, v in msg.items() if k in ("role", "content", "tool_calls")}
                             or {"role": "assistant", "content": ""})
             tool_calls = msg.get("tool_calls") or []
             if tool_calls and not last:
                 for tc in tool_calls:
-                    fn = tc.get("function", {})
+                    fn = tc.get("function") or {}
                     name = fn.get("name", "")
                     args = self._parse_args(fn.get("arguments"))
                     self.last_tool_calls += 1
@@ -538,13 +553,18 @@ class LlmAgent:
                     # Which call this answers: some models' templates refuse a tool result
                     # without the tool's name or the call's id (Ollama answers 500).
                     reply = {"role": "tool", "tool_name": name,
-                             "content": json.dumps(result, default=str)}
+                             "content": json.dumps(result, default=str, ensure_ascii=False)}
                     if tc.get("id"):
                         reply["tool_call_id"] = tc["id"]
                     messages.append(reply)
                 continue
             return msg.get("content", "") or ""
         return ""
+
+    def _begin(self):
+        """An audit or a question starts: what is said of the LAST one is about this one now."""
+        self.last_ctx_peak = self.last_tool_calls = 0
+        self.last_why = ""
 
     async def run_audit(self, system: str, user_context: str, call: str = "") -> Optional[dict]:
         return await self._guard(self._run_audit(system, user_context, call))
@@ -557,9 +577,7 @@ class LlmAgent:
             {"role": "system", "content": self._with_memory(system, call=call)},
             {"role": "user", "content": user_context},
         ]
-        self.last_ctx_peak = 0
-        self.last_tool_calls = 0
-        self.last_repeated = ""
+        self._begin()
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -577,16 +595,17 @@ class LlmAgent:
                 parsed = extract_json((data.get("message", {}) or {}).get("content", ""))
                 if parsed:
                     return parsed
+                self.last_why = "the model's answer could not be read, twice"
                 log.warning("LLM did not return valid JSON after repair.")
                 return None
         except Exception as e:
             # `%s` on an aiohttp/asyncio error is very often the empty string, which logs as
             # "LLM audit failed ()" — true, useless. The type and the traceback are what make
-            # it diagnosable a week later. A model that repeated itself needs neither.
-            if isinstance(e, ModelRepeated):
-                self.last_repeated = str(e)
+            # it diagnosable a week later. A model that repeated itself, or Ollama's own words,
+            # need neither.
+            self.last_why = _for_owner(e)
             log.warning("LLM audit failed (%s); using deterministic report.", _why(e),
-                        exc_info=not isinstance(e, ModelRepeated))
+                        exc_info=not isinstance(e, (ModelRepeated, OllamaRefused)))
             return None
 
     async def ask_text(self, system: str, user_context: str, tools: bool = True,
@@ -609,16 +628,12 @@ class LlmAgent:
         messages = [{"role": "system", "content": self._with_memory(system, call=call)},
                     *(history or []),
                     {"role": "user", "content": user_context}]
-        self.last_ctx_peak = 0
-        self.last_tool_calls = 0
-        self.last_repeated = ""
+        self._begin()
         timeout = aiohttp.ClientTimeout(total=self.timeout_s)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 if not tools:
-                    data = await (self._chat(session, messages, use_tools=False)
-                                  if on_event is None else
-                                  self._chat_stream(session, messages, False, on_event))
+                    data = await self._chat(session, messages, False, on_event)
                     text = (data.get("message", {}) or {}).get("content", "")
                 else:
                     text = await self._tool_loop(
@@ -626,9 +641,10 @@ class LlmAgent:
                         "Stop investigating now and answer the question with what you have.",
                         max_iters=max_iters, on_event=on_event)
         except Exception as e:
-            if isinstance(e, ModelRepeated):
-                self.last_repeated = str(e)
+            self.last_why = _for_owner(e)
             log.warning("LLM ask_text failed (%s)", _why(e))
             return None
         text = (text or "").strip()
+        if not text:
+            self.last_why = "the model gave an empty answer"
         return text or None

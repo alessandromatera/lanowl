@@ -1,6 +1,7 @@
 # MQTT topics
 
-MQTT is optional. With a broker, lanowl publishes its results for Home Assistant, Node-RED or
+MQTT is optional. A broker that starts after lanowl, or goes away for a while, is found again
+by itself. With a broker, lanowl publishes its results for Home Assistant, Node-RED or
 anything else, takes two commands, and keeps the last values of topics you choose so the owl
 can read them.
 
@@ -34,7 +35,7 @@ All under `base_topic` (`lanowl` here), as JSON.
 | Topic | What it does |
 |---|---|
 | `lanowl/cmd` | Any message: an audit now, as **Audit now** on the dashboard. |
-| `lanowl/ask` | A question for the owl, as plain text or `{"q": "..."}`. The answer goes to `lanowl/answer`. |
+| `lanowl/ask` | A question for the owl, as plain text or `{"q": "..."}`. The answer goes to `lanowl/answer`. At most three wait for the owl at once. |
 | what `subscribe` lists | The last values are kept for the owl's `mqtt_last` tool, for example your Shellies' power readings. |
 
 ## A watchdog for lanowl itself

@@ -620,11 +620,12 @@ class Webhook:
                 self._items = keep
                 self._save()
 
-    def _pop(self):
+    def _done(self, ev: dict):
+        """The message is delivered, or refused for good. By identity: what was queued while it
+        was on its way may have pushed it out already, and the one now first was never sent."""
         with self._lock:
-            if self._items:
-                self._items.pop(0)
-                self._save()
+            self._items = [it for it in self._items if it["event"] is not ev]
+            self._save()
 
     # --- the worker ------------------------------------------------------------------------------------------
     async def run(self):
@@ -689,13 +690,13 @@ class Webhook:
             r = await self.post(ev)
             if r["kind"] == "ok":
                 self.last_ok_ts, self.failing_since = time.time(), 0.0
-                self._pop()
+                self._done(ev)
                 return "sent"
             self.last_error, self.last_error_ts = r["why"], time.time()
             if r["kind"] == "rejected":
                 log.error("webhook: %s refused a message for good, dropped (%s)", host or "the receiver", r["why"])
                 self.failing_since = 0.0
-                self._pop()
+                self._done(ev)
                 return "dropped"
             self.failing_since = self.failing_since or self.last_error_ts
             log.warning("webhook: %s did not take a message (%s; try %d of %d)", host or "the receiver",

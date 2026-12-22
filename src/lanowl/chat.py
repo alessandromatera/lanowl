@@ -47,7 +47,7 @@ from typing import Optional
 from .conversations import apply_event
 from .login import MAX_LEN, MIN_LEN, WAIT_S as PW_WAIT_S, hash_password
 from .memory import strip_footer
-from .model import NO_MODEL
+from .model import NO_MODEL, num
 from .pause import find_devices
 from .prompts import (CALL_ANSWER, QA_SYSTEM, QA_SYSTEM_CHAT, QA_SYSTEM_TELEGRAM, build_qa_context,
                       investigation_brief, owl_question, with_actions, with_device_commands,
@@ -92,6 +92,13 @@ HELP = ("🦉 <b>lanowl</b> — ask me anything about the network, in any words.
         "propose; it runs when you press the button. Pausing changes what I watch. Tell me to remember, change or forget "
         "something and I will — every note I save is printed under my answer.</i>")
 
+
+# what on_telegram and _command answer (`/pin`: gone, and still answered)
+COMMANDS = ("/start", "/help", "/status", "/audit", "/check", "/security", "/sites", "/week", "/reboot",
+            "/updates", "/upgrade", "/backups", "/pause", "/resume", "/paused", "/memory", "/remember",
+            "/forget", "/model", "/password", "/pin", "/new")
+MQTT_WAITING = 3      # questions on lanowl/ask waiting for the model at once, as the dashboard's
+NO_TIME = "the model did not answer in time"      # why there is no answer, when nothing else says
 
 WAIT_TEXT = "⏳ I'm in the middle of the hourly audit — your answer follows as soon as it's done."
 LIVE_EDIT_S = 3.0     # the working message is edited at most this often (Telegram: ~1/s a chat)
@@ -261,6 +268,7 @@ class LiveReply:
         if wait:
             self._hold = time.time() + float(wait)
             return
+        self._shown = body                   # refused as it is: tried again once there is more to show
         log.info("telegram chat: working message not edited: %s", desc[:160])
         if "not found" in desc or "can't be edited" in desc:
             self.mid = None                  # deleted in the chat: nothing left to edit
@@ -273,6 +281,14 @@ class LiveReply:
         self.stopped = True
         self.task.cancel()
         return "Stopping."
+
+    def ended(self, text: Optional[str]) -> str:
+        """The answer's own message: the model's words under the owl's mark, "Stopped" when it was
+        (with what it had already written in the memory), and its checks folded below."""
+        note = f"\n\n{_html(self.t['noted'])}" if self.stopped and self.t.get("noted") else ""
+        if not text:
+            return "⏹ Stopped before it answered." + note + self.checks()
+        return ("🦉 " + _html(text) + ("\n\n<i>Stopped.</i>" if self.stopped else "") + note + self.checks())
 
     def checks(self) -> str:
         """The checks it made, folded under the answer: the dashboard's "5 checks · 2m"."""
@@ -305,6 +321,11 @@ class LiveReply:
                 return
 
 
+def _more(n: int, where: str = "") -> list:
+    """The last line of a list that was cut: how many it leaves out. [] when none."""
+    return [f"…and {n} more{where}"] if n > 0 else []
+
+
 def _stack(items: list) -> str:
     """Items as one Telegram section: one-line items on consecutive lines, an item of several
     lines on its own with a blank line around it."""
@@ -323,15 +344,16 @@ class Chat:
         self.cfg = lanowl.cfg
         self.answering = 0          # answers being written now (a restart stops them: Settings says so)
         q = (self.cfg.get("telegram", {}) or {}).get("chat") or {}
-        self.max_wall_s = float(q.get("answer_max_wall_s", 420))
+        self.max_wall_s = num(q.get("answer_max_wall_s"), 420)
         # a question's agent loop; None = model.max_tool_iters, the audit's
-        self.max_iters = int(q["max_iters"]) if q.get("max_iters") else None
+        self.max_iters = num(q.get("max_iters"), 0, int) or None
         sess = ((self.cfg.get("actions") or {}).get("session") or {})
-        self.session_wall_s = float(sess.get("turn_max_s", 900))
-        self.session_iters = int(sess.get("max_iters", 24))
+        self.session_wall_s = num(sess.get("turn_max_s"), 900)
+        self.session_iters = num(sess.get("max_iters"), 24, int)
         self._tasks: set = set()
         self._tg: dict = {}       # chat_id -> {"turns": [{"q", "a", "ts"}]}
         self._live: dict = {}     # Stop button key -> the LiveReply it stops
+        self._mqtt: set = set()   # questions of lanowl/ask not answered yet
         try:
             rec = lanowl.state.load_record(TG_RECORD) or {}
             self._tg = {str(k): v for k, v in (rec.get("chats") or {}).items()
@@ -342,86 +364,76 @@ class Chat:
     # --- inbound ------------------------------------------------------------
     async def on_telegram(self, text: str, chat_id: str, message_id=None,
                           reply: Optional[dict] = None):
-        """`reply`: the message this one replies to (sinks.reply_of) — a question's context."""
-        cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+        """A message from somebody TelegramPoller listens to. `reply`: the message this one
+        replies to (sinks.reply_of) — a question's context."""
+        words = text.split(None, 1)
+        cmd = words[0].split("@")[0].lower() if text.startswith("/") else ""
+        arg = words[1] if cmd and len(words) > 1 else ""
         lg = getattr(self.a, "login", None)
         asked = lg.waiting.pop(str(chat_id), None) if lg is not None else None
-        if asked and not cmd and time.time() - asked < PW_WAIT_S:
+        # one that starts with / is still the password asked for, unless it is a command
+        if asked and cmd not in COMMANDS and time.time() - asked < PW_WAIT_S:
             log.info("telegram chat: the password /password asked for (not logged)")
             await self._password_set(text, chat_id, message_id)
             return
-        log.info("telegram chat: %s", cmd or f"question ({len(text)} chars"
-                 + (f", a reply to {'lanowl' if reply.get('bot') else 'you'}" if reply else "")
-                 + ")")
-        if cmd in ("/start", "/help"):
-            await self._reply(chat_id, HELP)
-        elif cmd == "/status":
-            rep = self.a._last_report
-            await self._reply(chat_id, format_digest(rep, title="Right now") if rep
-                              else "No sweep has finished yet — ask again in a minute.")
-        elif cmd in ("/audit", "/check"):          # the dashboard's "Audit now"; /check kept
-            await self._reply(chat_id, "🔌 The local model is off — here comes the digest of what "
-                                       "the monitor sees, without it." if self.a.no_llm else
-                              "🔄 Running a full audit — the digest follows in a minute or two.")
-            self.a.request_check()
-        elif cmd == "/security":
-            await self._reply(chat_id, self.security_text())
-        elif cmd == "/sites":
-            await self._reply(chat_id, self.sites_text())
-        elif cmd == "/week":
-            await self._reply(chat_id, "📅 Putting the week together…")
-            self.a.request_weekly("requested")
-        elif cmd == "/reboot":
-            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
-            text = await self.reboot_command(arg)
-            if text:            # otherwise the proposal, with its buttons, is the answer
-                await self._reply(chat_id, text)
-        elif cmd == "/upgrade":
-            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
-            text = await self.upgrade_command(arg)
-            if text:
-                await self._reply(chat_id, text)
-        elif cmd == "/backups":
-            await self._reply(chat_id, self.a.backups.text())
-        elif cmd == "/updates":
-            await self._reply(chat_id, self.updates_text())
-        elif cmd in ("/pause", "/resume", "/paused"):
-            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
-            await self._reply(chat_id, self.pause_command(cmd, arg))
-        elif cmd == "/model":
-            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
-            await self._reply(chat_id, self.model_command(arg))
-        elif cmd == "/pin":
-            # the PIN is gone: the dashboard asks for a confirm behind its login. Digits sent
-            # out of habit leave the chat all the same, and never reach the model
-            if len(text.split(None, 1)) > 1 and message_id is not None:
-                await telegram_call(self.cfg, "deleteMessage",
-                                    {"chat_id": chat_id, "message_id": int(message_id)})
-            await self._reply(chat_id, "🔒 There is no dashboard PIN any more: approving on the "
-                                       "dashboard is a confirm, behind its login (/password).")
-        elif cmd == "/password":
-            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
-            if arg:                      # /password in one go: deleted all the same
-                await self._password_set(arg, chat_id, message_id)
-            else:
-                await self._password_ask(chat_id)
-        elif cmd in ("/memory", "/remember", "/forget"):
-            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
-            await self._reply(chat_id, self.memory_command(cmd, arg))
-        elif cmd == "/new":
-            had = bool(self._tg.pop(str(chat_id), None))
-            self._tg_save()
-            await self._reply(chat_id, "🆕 New conversation — the earlier questions are gone "
-                                       "(not the memory: /memory)." if had else
-                              "🆕 New conversation.")
-        elif cmd:
-            await self._reply(chat_id, "I don't know that command.\n\n" + HELP)
-        else:
+        log.info("telegram chat: %s", (cmd if cmd in COMMANDS else "an unknown command") if cmd else
+                 f"question ({len(text)} chars"
+                 + (f", a reply to {'lanowl' if reply.get('bot') else 'you'}" if reply else "") + ")")
+        if not cmd:
             # Its own task: the poller must keep reading (a /status right after a question
             # should not wait minutes behind it).
             t = asyncio.ensure_future(self._answer_telegram(text, chat_id, reply))
             self._tasks.add(t)
             t.add_done_callback(self._tasks.discard)
+        elif cmd == "/password" and arg:             # in one go: deleted all the same
+            await self._password_set(arg, chat_id, message_id)
+        elif cmd == "/password":
+            await self._password_ask(chat_id)
+        else:
+            if cmd == "/pin" and arg and message_id is not None:
+                # digits sent out of habit leave the chat all the same, and never reach the model
+                await telegram_call(self.cfg, "deleteMessage",
+                                    {"chat_id": chat_id, "message_id": int(message_id)})
+            out = await self._command(cmd, arg, chat_id)
+            if out:                     # /reboot, /upgrade: else the proposal, with its buttons, answers
+                await self._reply(chat_id, out)
+            if cmd in ("/audit", "/check"):      # once it is announced: the dashboard's "Audit now"
+                self.a.request_check()
+            elif cmd == "/week":
+                self.a.request_weekly("requested")
+
+    async def _command(self, cmd: str, arg: str, chat_id: str) -> str:
+        """What a command answers. No model involved."""
+        a = self.a
+        if cmd in ("/start", "/help"):
+            return HELP
+        if cmd == "/status":
+            return (format_digest(a._last_report, title="Right now") if a._last_report
+                    else "No sweep has finished yet — ask again in a minute.")
+        if cmd in ("/audit", "/check"):
+            return ("🔌 The local model is off — here comes the digest of what the monitor sees, without it."
+                    if a.no_llm else "🔄 Running a full audit — the digest follows in a minute or two.")
+        if cmd == "/week":
+            return "📅 Putting the week together…"
+        if cmd == "/reboot":
+            return await self.reboot_command(arg)
+        if cmd == "/upgrade":
+            return await self.upgrade_command(arg)
+        if cmd in ("/pause", "/resume", "/paused"):
+            return self.pause_command(cmd, arg)
+        if cmd in ("/memory", "/remember", "/forget"):
+            return self.memory_command(cmd, arg)
+        if cmd == "/new":
+            had = bool(self._tg.pop(str(chat_id), None))
+            self._tg_save()
+            return "🆕 New conversation" + (" — the earlier questions are gone (not the memory: /memory)."
+                                            if had else ".")
+        if cmd == "/pin":
+            return ("🔒 There is no dashboard PIN any more: approving on the dashboard is a confirm, "
+                    "behind its login (/password).")
+        texts = {"/security": self.security_text, "/sites": self.sites_text, "/updates": self.updates_text,
+                 "/backups": a.backups.text, "/model": lambda: self.model_command(arg)}
+        return texts[cmd]() if cmd in texts else "I don't know that command.\n\n" + HELP
 
     # --- pausing ------------------------------------------------------------
     def pause_command(self, cmd: str, arg: str) -> str:
@@ -573,14 +585,15 @@ class Chat:
         # blocks with a blank line between: the head, the items (a device's name in bold), the notes
         blocks = [f"🛡 <b>Security</b> — {plural(n, 'thing')} that {'matters' if n == 1 else 'matter'}"]
         if top:
-            blocks.append("\n".join(f"{dot.get(i['sev'], '⚪')} {tg_item(i)} <i>— {_html(i['from'])}</i>"
-                                    for i in top[:10]))
+            blocks.append("\n".join([f"{dot.get(i['sev'], '⚪')} {tg_item(i)} <i>— {_html(i['from'])}</i>"
+                                     for i in top[:10]] + _more(n - 10, " — the Security tab has them all")))
         else:
             blocks.append("Nothing that matters right now.")
         notes = []
-        if later:
-            notes.append(f"<i>Worth fixing, not urgent: {len(later)}"
-                         + (f" · accepted by you: {dis}" if dis else "") + " — the Security tab has them.</i>")
+        rest = [f"Worth fixing, not urgent: {len(later)}"] if later else []
+        rest += [f"{'accepted' if later else 'Accepted'} by you: {dis}"] if dis else []
+        if rest:
+            notes.append(f"<i>{' · '.join(rest)} — the Security tab has them.</i>")
         if any(i.get("id") for i in top):
             notes.append("<i>A log event stays here until you mark it handled on the Security tab.</i>")
         if handled:
@@ -599,7 +612,7 @@ class Chat:
             dot = "🔴" if s["down"] else "🟢"
             bit = f"{dot} <b>{_html(s['name'])}</b> {s['up']}/{s['total']} up"
             if s["down"]:
-                bit += "\nDown: " + _html(", ".join(s["down"][:4]))
+                bit += "\nDown: " + _html(", ".join(s["down"][:4] + _more(len(s["down"]) - 4)))
             n = (s.get("dhcp") or {}).get("unknown")
             if n:
                 bit += f"\n{n} unknown on its network"
@@ -619,6 +632,7 @@ class Chat:
         head = f"🛡 <b>Updates &amp; security</b> · checked {_clock(v['last'], time.time())}"
         if not fs:
             return head + "\n\nNothing waiting."
+
         def line(f):
             f = {k: x for k, x in f.items() if k != "why"}       # one line each, its reason inline
             d = f.get("dismissed")
@@ -626,7 +640,8 @@ class Chat:
                 return (f"☑️ {tg_item(f)} — <i>dismissed{': ' + _html(d['note']) if d['note'] else ''}"
                         "</i>")
             return ("❗ " if f["page"] else "• ") + tg_item(f)
-        return head + "\n\n" + "\n".join(line(f) for f in fs[:25])
+        return head + "\n\n" + "\n".join([line(f) for f in fs[:25]]
+                                        + _more(len(fs) - 25, " — the Maintenance tab has them all"))
 
     def paused_list(self) -> str:
         es = self.a.pauses.entries()
@@ -689,14 +704,17 @@ class Chat:
         if q.startswith("{"):
             try:
                 import json
-                q = str(json.loads(q).get("q", "")).strip()
+                q = str(json.loads(q).get("q") or "").strip()
             except ValueError:
                 pass
         if not q:
             return
+        if sum(not f.done() for f in list(self._mqtt)) >= MQTT_WAITING:
+            log.warning("mqtt: a question dropped, %d are already waiting for the model", MQTT_WAITING)
+            return
         fut = asyncio.run_coroutine_threadsafe(self._answer_mqtt(q), self.a._loop)
-        self._tasks.add(fut)
-        fut.add_done_callback(self._tasks.discard)
+        self._mqtt.add(fut)
+        fut.add_done_callback(self._mqtt.discard)
 
     # --- answering ----------------------------------------------------------
     async def answer(self, question: str, on_wait=None, history: Optional[list] = None,
@@ -749,34 +767,20 @@ class Chat:
                 if session is None else "",
                 replied=(source or {}).get("replied", ""))
             via = (source or {}).get("via")
-            system = (QA_SYSTEM if history is None else
-                      QA_SYSTEM_TELEGRAM if via == "telegram" else QA_SYSTEM_CHAT)
             # The owner's own question: its checks run at once (asking was the approval), and
             # it may write the memory. Not an investigation session's turn (it follows up an
             # audit's request as often as a question), not MQTT.
             owned = session is None and via in ("telegram", "dashboard")
-            if acts:
-                system = with_actions(system, "session" if session else
-                                      "asked" if owned else "qa", a.actions.live)
-            if owned:
-                system = with_memory_tools(system)
             shell = owned and await a.shell.ready()
-            if shell:
-                system = with_shell(system)
-            devices = a.devreads.prompt_list() if owned else ""
-            if devices:
-                system = with_device_reads(system, devices)
             cmds = owned and bool(a.devcmds.targets())
-            if cmds:
-                shellys = ", ".join(label(d.name, d.ip) for d in a.devcmds.shellys())
-                where = " and ".join(x for x in (
-                    "every device under DEVICE READS" if devices else "",
-                    f"the Shellys: {shellys}" if shellys else "") if x)
-                system = with_device_commands(system, where, approvals=acts)
+            system = self._system(QA_SYSTEM if history is None else
+                                  QA_SYSTEM_TELEGRAM if via == "telegram" else QA_SYSTEM_CHAT,
+                                  ("session" if session else "asked" if owned else "qa") if acts else "",
+                                  owned, shell, cmds)
             t0 = time.time()
-            changes: list = []
             ran: list = []
             src = {**source, "asked": True, "ran": ran} if (acts and owned) else source
+            text, foot = None, ""
             try:
                 with (a.actions.source(**src) if acts else contextlib.nullcontext()), \
                         (a.shell.turn(via, (source or {}).get("question") or question, ran)
@@ -793,19 +797,44 @@ class Chat:
                             self.session_wall_s if session else self.max_wall_s,
                             a.devcmds.paused)
                     finally:
+                        # printed by the code, whatever the model said — or if it said nothing, or
+                        # was stopped before it did
                         changes = list((mt or {}).get("changes") or [])
+                        foot = a.memory.footer(changes) if changes else ""
             except asyncio.TimeoutError:
-                text = None
+                pass
+            except asyncio.CancelledError:
+                if foot and on_event is not None:
+                    on_event("noted", foot)
+                raise
             log.info("question answered in %.1fs (tool calls=%d, ok=%s, ctx peak=%s)",
                      time.time() - t0, a.agent.last_tool_calls, text is not None,
                      a.agent.last_ctx_peak)
             if owned and text:
                 text = strip_footer(text) or None
-            if changes:
-                # printed by the code, whatever the model said — or if it said nothing
-                foot = a.memory.footer(changes)
-                text = f"{text}\n\n{foot}" if text else foot
-            return text
+            return "\n\n".join(x for x in (text, foot) if x) or None
+
+    def _system(self, system: str, acts: str, owned: bool, shell: bool, cmds: bool) -> str:
+        """The question's system prompt, with what this turn may use: the actions (`acts`, the kind
+        of turn for with_actions, "" = none), and for the owner's own question the memory, the
+        shell, the devices' logins and the commands on them."""
+        a = self.a
+        if acts:
+            system = with_actions(system, acts, a.actions.live)
+        if owned:
+            system = with_memory_tools(system)
+        if shell:
+            system = with_shell(system)
+        devices = a.devreads.prompt_list() if owned else ""
+        if devices:
+            system = with_device_reads(system, devices)
+        if cmds:
+            shellys = ", ".join(label(d.name, d.ip) for d in a.devcmds.shellys())
+            where = " and ".join(x for x in (
+                "every device under DEVICE READS" if devices else "",
+                f"the Shellys: {shellys}" if shellys else "") if x)
+            system = with_device_commands(system, where, approvals=bool(acts))
+        return system
 
     async def investigate(self, p: dict) -> Optional[str]:
         """An approved investigation session: the model's own turn to run the checks it asked
@@ -830,18 +859,15 @@ class Chat:
         live = LiveReply(self, chat_id, f"🔎 <b>Investigation #{p['id']}</b>")
         try:
             text = await self._answer_live(live, brief, source=src, session=p)
+            name, why = f"🔎 <b>Investigation #{p['id']}", self.a.agent.last_why
             if live.stopped and not text:
-                await self._reply(chat_id, f"🔎 <b>Investigation #{p['id']}</b> — "
-                                           "⏹ Stopped before it answered." + live.checks())
+                await self._reply(chat_id, f"{name}</b> — " + live.ended(text))
+            elif live.stopped or text:
+                await self._reply(chat_id, f"{name} — findings</b>\n" + live.ended(text))
             else:
-                await self._reply(chat_id, f"🔎 <b>Investigation #{p['id']} — findings</b>\n"
-                                  + ("🦉 " + _html(text) + ("\n\n<i>Stopped.</i>" if live.stopped
-                                                            else "") + live.checks()
-                                     if text else
-                                     "The model did not finish a report"
-                                     + (f" ({_html(self.a.agent.last_repeated)})"
-                                        if self.a.agent.last_repeated else "")
-                                     + " — the checks it ran are on the session's message."))
+                await self._reply(chat_id, f"{name} — findings</b>\nThe model did not finish a report"
+                                  + (f" ({_html(why)})" if why else "")
+                                  + " — the checks it ran are on the session's message.")
         finally:
             await live.close()
         return text
@@ -881,22 +907,24 @@ class Chat:
             text = await self._answer_live(live, question, history=self._tg_history(chat_id),
                                            source=src)
             if live.stopped:
-                await self._reply(chat_id, ("🦉 " + _html(text) + "\n\n<i>Stopped.</i>" if text
-                                            else "⏹ Stopped before it answered.") + live.checks())
+                await self._reply(chat_id, live.ended(text))
             elif text:
                 # a follow-up still knows what this one was about
                 self._tg_keep(chat_id, question + (f"\n(a reply to: «{_cut(reply.get('text', ''), 300)}»)"
                                                    if reply else ""), text)
-                # the model's words: the owl's mark; what it checked, folded under them
-                await self._reply(chat_id, "🦉 " + _html(text) + live.checks())
+                await self._reply(chat_id, live.ended(text))
             elif self.a.no_llm:              # switched off while it was answering
                 await self._reply(chat_id, self._off_text(True))
             else:
                 rep = self.a._last_report
-                why = self.a.agent.last_repeated or "the model did not answer in time"
+                why = self.a.agent.last_why or NO_TIME
                 await self._reply(chat_id, f"🤷 I couldn't work that out ({_html(why)}). "
                                            "Here is what I know for certain:\n\n"
                                   + (format_digest(rep, title="Right now") if rep else ""))
+        except Exception:                    # silence would read as a question that never arrived
+            log.exception("telegram chat: a question failed")
+            await self._reply(chat_id, "🤷 Something broke while I was answering: lanowl's log says what. "
+                                       "Ask again, or /status for what I know for certain.")
         finally:
             await live.close()
 
@@ -953,11 +981,14 @@ class Chat:
                                + format_digest(rep, title="Right now") if rep else ""))
 
     async def _answer_mqtt(self, question: str):
-        text = await self.answer(question)
-        self.a.mqtt.publish("answer", {"q": question, "a": text or (
-            "(no answer — the local model is off)" if self.a.no_llm else
-            f"(no answer — {self.a.agent.last_repeated or 'the model did not respond in time'})"),
-            "ts": time.time()}, retain=True)
+        try:
+            text = await self.answer(question)
+            why = "the local model is off" if self.a.no_llm else self.a.agent.last_why or NO_TIME
+        except Exception:
+            log.exception("mqtt: a question failed")
+            text, why = None, "it broke while answering: lanowl's log says what"
+        self.a.mqtt.publish("answer", {"q": question, "a": text or f"(no answer — {why})",
+                                       "ts": time.time()}, retain=True)
 
     # --- the Telegram conversation ---------------------------------------------
     def _tg_history(self, chat_id: str, now: Optional[float] = None) -> list:

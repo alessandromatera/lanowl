@@ -1,9 +1,10 @@
 """Config + inventory loading and the device data model."""
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Optional
 
 
 @dataclass
@@ -35,7 +36,8 @@ class Inventory:
         """Point a device at a new address (DHCP drift) and refresh the IP index.
         Keeps the originally-configured address in attrs for reference."""
         old_ip = device.ip
-        self.by_ip.pop(old_ip, None)
+        if self.by_ip.get(old_ip) is device:      # two that swapped: the address is the other's already
+            del self.by_ip[old_ip]
         device.attrs.setdefault("configured_ip", old_ip)
         device.ip = new_ip
         self.by_ip[new_ip] = device
@@ -61,7 +63,8 @@ class Inventory:
         d = self.by_ip.pop(ip, None)
         if d is not None:
             self.devices.remove(d)
-            self._names.discard(d.name.casefold())
+            for name in (d.name, d.attrs.get("listed_name")):       # ...and the one before a rename
+                self._names.discard(str(name or "").casefold())
 
     def is_known(self, ip: str) -> bool:
         return ip in self.by_ip
@@ -99,18 +102,21 @@ def inventory_from(raw: dict, path: str) -> Inventory:
     """The inventory from inventory.yaml's parsed data (a save checks a file before it is one)."""
     raw = raw if isinstance(raw, dict) else {}
     devices = []
-    for d in raw.get("devices") or []:
-        attrs = {k: v for k, v in d.items() if k not in _RESERVED}
+    for n, d in enumerate(raw.get("devices") or [], 1):
+        if not isinstance(d, dict) or not d.get("ip"):
+            what = d.get("name") or "no name" if isinstance(d, dict) else d
+            raise ValueError(f"inventory.yaml: device {n} ({what}) has no `ip`")
+        ip = str(d["ip"])
         devices.append(Device(
-            ip=str(d["ip"]),
-            name=d.get("name", str(d["ip"])),
-            group=d.get("group", "misc"),
-            criticality=d.get("criticality", "low"),
-            checks=d.get("checks", [{"type": "icmp"}]) or [{"type": "icmp"}],
-            note=d.get("note", ""),
-            attrs=attrs,
+            ip=ip,
+            name=str(d.get("name") or ip),
+            group=str(d.get("group") or "misc"),
+            criticality=str(d.get("criticality") or "low"),
+            checks=d.get("checks") or [{"type": "icmp"}],
+            note=str(d.get("note") or ""),
+            attrs={k: v for k, v in d.items() if k not in _RESERVED},
         ))
-    return Inventory(devices=devices, groups=raw.get("groups", {}), path=os.path.abspath(path))
+    return Inventory(devices=devices, groups=raw.get("groups") or {}, path=os.path.abspath(path))
 
 
 def _env_override(cfg: dict) -> dict:
@@ -128,13 +134,11 @@ def _env_override(cfg: dict) -> dict:
     # ssh logins by this address, so a wrong value turns every poll into "somebody else
     # logged in", and hides a real stranger who comes from the right address.
     if os.environ.get("LANOWL_HOST_IP"):
-        cfg.setdefault("observer", {})
-        cfg["observer"]["host_ip"] = os.environ["LANOWL_HOST_IP"]
+        cfg["observer"] = {**(cfg.get("observer") or {}), "host_ip": os.environ["LANOWL_HOST_IP"]}
     # The dashboard's port: 80 where lanowl has an address of its own, something else where
     # it shares a host with other services.
     if os.environ.get("LANOWL_WEB_PORT"):
-        cfg.setdefault("web", {})
-        cfg["web"]["port"] = int(os.environ["LANOWL_WEB_PORT"])
+        cfg["web"] = {**(cfg.get("web") or {}), "port": int(os.environ["LANOWL_WEB_PORT"])}
     return cfg
 
 
@@ -277,21 +281,41 @@ def num(v, default, cast=float):
         return cast(default)
 
 
-def main_lans(cfg: dict) -> list:
-    """The main site's own networks: `nets` of the `sites.list` entry keyed "home", else
-    `actions.checks.lan_subnets`, else the whole of 192.168.0.0/16."""
-    import ipaddress
-    site = next((s for s in ((cfg or {}).get("sites") or {}).get("list") or []
-                 if str(s.get("key")) == MAIN_SITE), None)
-    nets = (site or {}).get("nets") or (((cfg or {}).get("actions") or {}).get("checks") or {}).get(
-        "lan_subnets") or ["192.168.0.0/16"]
+def _address(ip):
+    """An address, or None for what is not one."""
+    try:
+        return ipaddress.ip_address(str(ip))
+    except ValueError:
+        return None
+
+
+def _networks(nets) -> list:
+    """The networks in a list from config.yaml; what is not one is passed over."""
     out = []
-    for n in nets:
+    for n in nets or []:
         try:
             out.append(ipaddress.ip_network(str(n), strict=False))
         except ValueError:
             pass
     return out
+
+
+def _site_nets(cfg: dict) -> list:
+    """`sites.list` as (key, `nets` as written), for the entries that are one."""
+    return [(str(s.get("key")), s.get("nets") or []) for s in ((cfg or {}).get("sites") or {}).get("list") or []
+            if isinstance(s, dict)]
+
+
+def _main_nets(cfg: dict) -> list:
+    """`nets` of the first `sites.list` entry keyed "home", as written."""
+    return next((nets for key, nets in _site_nets(cfg) if key == MAIN_SITE), [])
+
+
+def main_lans(cfg: dict) -> list:
+    """The main site's own networks: `nets` of the `sites.list` entry keyed "home", else
+    `actions.checks.lan_subnets`, else the whole of 192.168.0.0/16."""
+    return _networks(_main_nets(cfg) or (((cfg or {}).get("actions") or {}).get("checks") or {}).get(
+        "lan_subnets") or ["192.168.0.0/16"])
 
 
 def best_site(a, pairs, default: str = MAIN_SITE) -> str:
@@ -307,53 +331,24 @@ def best_site(a, pairs, default: str = MAIN_SITE) -> str:
 
 def site_of(cfg: dict, ip: str) -> str:
     """`sites.list`'s key for an address, as sites.py places it; the main site by default."""
-    import ipaddress
-    try:
-        a = ipaddress.ip_address(str(ip))
-    except ValueError:
+    a = _address(ip)
+    if a is None:
         return MAIN_SITE
-    pairs = []
-    for s in ((cfg or {}).get("sites") or {}).get("list") or []:
-        for n in (s or {}).get("nets") or [] if isinstance(s, dict) else []:
-            try:
-                pairs.append((str(s.get("key")), ipaddress.ip_network(str(n), strict=False)))
-            except ValueError:
-                pass
-    return best_site(a, pairs)
+    return best_site(a, [(key, n) for key, nets in _site_nets(cfg) for n in _networks(nets)])
 
 
 def on_main_side(cfg: dict, ip: str) -> bool:
     """Certainly the main site's: on a network its `sites.list` entry names, or on the main
     router's /24 (an access point, a switch). Such a router is no site of its own."""
-    import ipaddress
-    try:
-        a = ipaddress.ip_address(str(ip))
-    except ValueError:
-        return False
-    site = next((s for s in ((cfg or {}).get("sites") or {}).get("list") or []
-                 if isinstance(s, dict) and str(s.get("key")) == MAIN_SITE), None) or {}
-    nets = [str(n) for n in site.get("nets") or []]
-    main = router_host(cfg)
-    if main:
-        nets.append(main + "/24")
-    for n in nets:
-        try:
-            if a in ipaddress.ip_network(n, strict=False):
-                return True
-        except ValueError:
-            pass
-    return False
+    a, main = _address(ip), router_host(cfg)
+    return a is not None and any(a in n for n in _networks([*_main_nets(cfg), *([main + "/24"] if main else [])]))
 
 
 def on_main_lan(cfg: dict, ip: str) -> bool:
     """On the main site's networks, and not on a site of its own (which may sit inside the
     192.168.0.0/16 the main site has by default)."""
-    import ipaddress
-    try:
-        a = ipaddress.ip_address(str(ip))
-    except ValueError:
-        return False
-    return any(a in n for n in main_lans(cfg)) and site_of(cfg, ip) == MAIN_SITE
+    a = _address(ip)
+    return a is not None and any(a in n for n in main_lans(cfg)) and site_of(cfg, ip) == MAIN_SITE
 
 
 def on_own_network(cfg: dict, ip: str) -> bool:
@@ -361,21 +356,9 @@ def on_own_network(cfg: dict, ip: str) -> bool:
     router's own /24 — a new install's 10.x or 172.16.x network names no `nets`) or any
     site's `nets` — a remote site's LAN behind its tunnel, the VPS's own /32. An internet
     address the inventory only watches (a ping target) is on none of them."""
-    import ipaddress
-    try:
-        a = ipaddress.ip_address(str(ip))
-    except ValueError:
-        return False
-    if any(a in n for n in main_lans(cfg) + router_lan(cfg)):
-        return True
-    for s in ((cfg or {}).get("sites") or {}).get("list") or []:
-        for n in (s or {}).get("nets") or [] if isinstance(s, dict) else []:
-            try:
-                if a in ipaddress.ip_network(str(n), strict=False):
-                    return True
-            except ValueError:
-                pass
-    return False
+    a = _address(ip)
+    return a is not None and any(a in n for n in main_lans(cfg) + router_lan(cfg)
+                                 + [n for _, nets in _site_nets(cfg) for n in _networks(nets)])
 
 
 # --- may lanowl scan a device's ports ---------------------------------------------------------
@@ -419,19 +402,14 @@ _LAN_RANGES = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 
 def is_lan(ip: str) -> bool:
     """A home network's address (RFC 1918): not loopback, not public, not a documentation range."""
-    import ipaddress
-    try:
-        a = ipaddress.ip_address(str(ip))
-    except ValueError:
-        return False
-    return a.version == 4 and any(a in ipaddress.ip_network(n) for n in _LAN_RANGES)
+    a = _address(ip)
+    return a is not None and a.version == 4 and any(a in ipaddress.ip_network(n) for n in _LAN_RANGES)
 
 
 def router_lan(cfg: dict) -> list:
     """The main router's own /24: where its ARP table and its monthly scan look for the main
     site's fixed addresses when `sites.list` names no network for it. [] without a router
     known by its address."""
-    import ipaddress
     host = router_host(cfg)
     return [ipaddress.ip_network(host + "/24", strict=False)] if is_lan(host) else []
 

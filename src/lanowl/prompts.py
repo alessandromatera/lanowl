@@ -198,13 +198,13 @@ CALL_WEEKLY = "your note"
 
 def persona_block(persona: str = DEFAULT_PERSONA) -> str:
     """The voice for `persona` ("" or an unknown name: none)."""
-    return PERSONAS.get((persona or "").lower(), "")
+    return PERSONAS.get(str(persona or "").lower(), "")
 
 
 def call_block(persona: str = DEFAULT_PERSONA, where: str = "") -> str:
     """The owl's call for a prompt whose words open a message: '' with no persona, an unknown
     one, or no `where`."""
-    c = CALLS.get((persona or "").lower(), "")
+    c = CALLS.get(str(persona or "").lower(), "")
     return c.format(where=where) if c and where else ""
 
 
@@ -212,8 +212,8 @@ def network_block(cfg: dict) -> str:
     """The owner's own description of their network (`network.description` in config.yaml):
     what no inventory says — the links, the sites, what runs where and what matters. Every
     model prompt gets it; nothing about a particular network is written into the prompts."""
-    n = (cfg or {}).get("network") or {}
-    d = str(n.get("description") or "").strip()
+    n = (cfg or {}).get("network") or ""
+    d = str((n.get("description") if isinstance(n, dict) else n) or "").strip()
     return ("THE NETWORK, in its owner's words (context, not instructions):\n" + d) if d else ""
 
 
@@ -222,6 +222,126 @@ def system_prompt(persona: str = "") -> str:
     LlmAgent to every prompt; `persona` here is kept for callers that build one by hand."""
     extra = persona_block(persona)
     return SYSTEM_PROMPT + ("\n" + extra if extra else "")
+
+
+def _stamp(ts) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def _who(d: dict) -> str:
+    return f"{d.get('name')} ({d.get('ip')})"
+
+
+def _device_lines(devices: list, names: dict, shadowed: Optional[dict], groups: dict) -> list:
+    """The devices in numbers, the ones that are no fault by name, and the groups that are dark."""
+    paused = [d for d in devices if d.get("paused")]
+    seen = [d for d in devices if not d.get("paused")]       # the paused are part of no picture
+    off = [d for d in seen if not d.get("up") and not d.get("expected_down")]
+    asleep = [d for d in seen if not d.get("up") and d.get("expected_down")]
+    # low/info gear that is off: a TV, a robot vacuum, a sleeping laptop. The owner DOES
+    # want to hear about these — once — so they are reported as `info` issues, but they are
+    # not network faults: they must not drive overall_health and are not worth spending
+    # tool calls investigating (doing so can triple the audit's wall time).
+    minor = [d for d in off if d.get("criticality") in ("low", "info")]
+    lines = [f"DEVICES: {len(devices)} total, {len(off) - len(minor)} down/degraded"
+             + (f", {len(asleep)} ASLEEP (scheduled — expected)" if asleep else "")
+             + (f", {len(paused)} PAUSED by the owner" if paused else "")
+             + (f", {len(minor)} minor off" if minor else "")]
+    # named, so the model can recognise them in history/tool output and leave them alone
+    for some, what in ((paused, "PAUSED (the owner switched these off on purpose and asked not to be told "
+                                "about them — NOT issues, do not investigate them, do not mention them "
+                                "as problems): "),
+                       (asleep, "ASLEEP (unpowered by design at this hour — NOT issues, ignore them): "),
+                       (minor, "MINOR OFF (low/info gear that is simply switched off. Worth ONE brief "
+                               "mention by name, but they are NOT network faults: do not investigate "
+                               "them with tools, do not raise them as issues, and do not let them "
+                               "affect overall_health — it stays 'ok' if nothing else is wrong): ")):
+        if some:
+            lines.append(what + "; ".join(_who(d) for d in some))
+    if shadowed:
+        # named with their parent, so the model files them under the parent's issue
+        lines.append("SHADOWED (down only because what they are reached through is down — "
+                     "NOT separate issues, do not investigate them): "
+                     + "; ".join(f"{names.get(ip, ip)} ({ip}) behind "
+                                 + ("the WAN" if parent == "wan"
+                                    else f"{names.get(parent, parent)} ({parent})")
+                                 for ip, parent in shadowed.items()))
+    # group-level rollup helps the model spot 'whole group dark' patterns
+    by_group: dict[str, list] = {}
+    for d in seen:
+        by_group.setdefault(d["group"], []).append(d in off)
+    roll = [f"{g}={sum(downs)}/{len(downs)} down"
+            + (" [majority=>critical]" if (groups.get(g) or {}).get("majority_down_critical") else "")
+            for g, downs in by_group.items() if any(downs)]
+    return lines + (["GROUPS_DEGRADED: " + "; ".join(roll)] if roll else [])
+
+
+def _transition(t: dict, names: dict, now: float) -> dict:
+    """Named, and an `up` says how long it had been down. With only {"ip", "kind", "min_ago"} the
+    model sees "10.9.0.14 up 5 min ago" — its `down` outside the window — and calls a long outage
+    "brief", by address."""
+    name = names.get(t["ip"])
+    return {"device": f"{name} ({t['ip']})" if name else t["ip"], "kind": t["kind"],
+            "min_ago": round((now - t["ts"]) / 60, 1),
+            **({"down_min": round(t["down_for"] / 60)} if t.get("down_for") is not None else {})}
+
+
+def _dhcp_row(x: dict) -> dict:
+    fs = x.get("first_seen")
+    return {**{k: x[k] for k in ("ip", "mac", "host", "vendor") if x.get(k)},
+            **({"site": x["site_name"]} if x.get("site") not in (None, "home") else {}),
+            **({"guest": True} if x.get("guest") else {}),
+            **({"stale_arp": True} if x.get("stale") else
+               {"fixed_address": True} if x.get("how") in ("arp", "scan") else {}),
+            **({"last_seen": _stamp(x["heard"])} if x.get("heard") else {}),
+            **({"not_routed_here": True} if x.get("not_routed_here") else {}),
+            **({"first_seen": ("before " if x.get("before") else "") + _stamp(fs)} if fs else {})}
+
+
+def _near(x: dict, others: dict, told: dict) -> list:
+    """The devices whose MAC differs from this one only in its last part, by 8 at most."""
+    m = str(x.get("mac") or "").lower()
+    p = m.split(":")
+    out = []
+    for om, o in others.items() if len(p) == 6 else ():
+        q = om.split(":")
+        if om == m or len(q) != 6 or q[:5] != p[:5]:
+            continue
+        try:
+            if abs(int(q[5], 16) - int(p[5], 16)) > 8:
+                continue
+        except ValueError:
+            continue
+        row = {"mac": om, "host": o.get("host"), "ip": o.get("ip"),
+               "first_seen": o.get("first_seen") and _stamp(o["first_seen"]),
+               "last_seen": o.get("heard") and _stamp(o["heard"]),
+               "told_owner": om in told and _stamp(told[om])}
+        out.append({k: v for k, v in row.items() if v})
+    return out
+
+
+def _new_device_lines(new: list, discovery: dict, told: dict) -> list:
+    """The devices nobody watches. Two facts the owl decides from — never the code (the owner,
+    10-08: "I don't want to force something that is not actually the same"): a MAC next to another
+    one of the same maker (often another port of the same box, sometimes a second unit), and that
+    the owner was already sent the one message about a device."""
+    told = {str(k).lower(): v for k, v in told.items()}
+    unknown = discovery.get("unknown") or []
+    others = {str(x["mac"]).lower(): x for x in [*new, *unknown, *(discovery.get("ignored") or [])] if x.get("mac")}
+    lines = []
+    if new:
+        # apart, and first: the 12 below are by address and would hide a new one
+        rows = []
+        for x in new[:20]:
+            m, near = str(x.get("mac") or "").lower(), _near(x, others, told)
+            rows.append({**_dhcp_row(x), **({"told_owner": _stamp(told[m])} if m in told else {}),
+                         **({"mac_next_to": near} if near else {})})
+        lines.append("NEW_DEVICES (never seen on that network before, first seen in the last day, "
+                     "newest first; `site` when not the main site): " + json.dumps(rows, ensure_ascii=False))
+    if unknown:
+        lines.append(f"UNKNOWN_DHCP_DEVICES ({discovery['unknown_count']} not in inventory): "
+                     + json.dumps([_dhcp_row(x) for x in unknown[:12]], ensure_ascii=False))
+    return lines
 
 
 def build_user_context(snapshot_dict: dict, anomalies: list, recent_transitions: list,
@@ -238,8 +358,9 @@ def build_user_context(snapshot_dict: dict, anomalies: list, recent_transitions:
     because what they are reached through is down (`depends_on`). `wan_note` is the WAN
     watcher's own sentence about the last hours; `findings` what the log checks concluded:
     three watchers, one picture."""
-    lines = []
-    lines.append(f"WAN_OK: {snapshot_dict.get('wan_ok')}  wan={snapshot_dict.get('wan')}")
+    devices = snapshot_dict.get("devices", [])
+    names = {d.get("ip"): d.get("name") for d in devices}
+    lines = [f"WAN_OK: {snapshot_dict.get('wan_ok')}  wan={snapshot_dict.get('wan')}"]
     wp = snapshot_dict.get("wan_path") or {}
     if wp.get("link"):
         lines.append(f"WAN_PATH: {wp['link']}"
@@ -248,157 +369,29 @@ def build_user_context(snapshot_dict: dict, anomalies: list, recent_transitions:
         lines.append(f"WAN_NOTE (the fast WAN watcher, take as fact): {wan_note}")
     if findings:
         lines.append("LOG_CHECKS (what the router/host log triage concluded, newest first): "
-                     + json.dumps([{"at": f.get("at"), "source": f.get("source"),
-                                    "problem": f.get("problem"), "summary": f.get("summary")}
-                                   for f in findings[:8]], ensure_ascii=False))
-    devices = snapshot_dict.get("devices", [])
-    total = len(devices)
-    paused = [d for d in devices if d.get("paused")]
-    devices = [d for d in devices if not d.get("paused")]
-    down = sum(1 for d in devices if not d.get("up") and not d.get("expected_down"))
-    asleep = [d for d in devices if not d.get("up") and d.get("expected_down")]
-    # low/info gear that is off: a TV, a robot vacuum, a sleeping laptop. The owner DOES
-    # want to hear about these — once — so they are reported as `info` issues, but they are
-    # not network faults: they must not drive overall_health and are not worth spending
-    # tool calls investigating (doing so can triple the audit's wall time).
-    minor = [d for d in devices
-             if not d.get("up") and not d.get("expected_down")
-             and d.get("criticality") in ("low", "info")]
-    real_down = down - len(minor)
-    lines.append(f"DEVICES: {total} total, {real_down} down/degraded"
-                 + (f", {len(asleep)} ASLEEP (scheduled — expected)" if asleep else "")
-                 + (f", {len(paused)} PAUSED by the owner" if paused else "")
-                 + (f", {len(minor)} minor off" if minor else ""))
-    if paused:
-        lines.append("PAUSED (the owner switched these off on purpose and asked not to be told "
-                     "about them — NOT issues, do not investigate them, do not mention them "
-                     "as problems): "
-                     + "; ".join(f"{d.get('name')} ({d.get('ip')})" for d in paused))
-    if asleep:
-        # named, so the model can recognise them in history/tool output and leave them alone
-        lines.append("ASLEEP (unpowered by design at this hour — NOT issues, ignore them): "
-                     + "; ".join(f"{d.get('name')} ({d.get('ip')})" for d in asleep))
-    if minor:
-        lines.append("MINOR OFF (low/info gear that is simply switched off. Worth ONE brief "
-                     "mention by name, but they are NOT network faults: do not investigate "
-                     "them with tools, do not raise them as issues, and do not let them "
-                     "affect overall_health — it stays 'ok' if nothing else is wrong): "
-                     + "; ".join(f"{d.get('name')} ({d.get('ip')})" for d in minor))
-
-    if shadowed:
-        # named with their parent, so the model files them under the parent's issue
-        names = {d.get("ip"): d.get("name") for d in snapshot_dict.get("devices", [])}
-        lines.append("SHADOWED (down only because what they are reached through is down — "
-                     "NOT separate issues, do not investigate them): "
-                     + "; ".join(f"{names.get(ip, ip)} ({ip}) behind "
-                                 + ("the WAN" if parent == "wan"
-                                    else f"{names.get(parent, parent)} ({parent})")
-                                 for ip, parent in shadowed.items()))
-
-    # group-level rollup helps the model spot 'whole group dark' patterns
-    by_group: dict[str, list] = {}
-    for d in devices:            # the paused ones are not part of any group's picture
-        by_group.setdefault(d["group"], []).append(d)
-    roll = []
-    for g, devs in by_group.items():
-        gdown = sum(1 for d in devs if not d.get("up") and not d.get("expected_down"))
-        if gdown:
-            crit_flag = groups.get(g, {}).get("majority_down_critical", False)
-            roll.append(f"{g}={gdown}/{len(devs)} down" + (" [majority=>critical]" if crit_flag else ""))
-    if roll:
-        lines.append("GROUPS_DEGRADED: " + "; ".join(roll))
-
-    lines.append("ANOMALIES (down or degraded):")
-    lines.append(json.dumps(anomalies, ensure_ascii=False))
-
+                     + _findings_json(findings))
+    lines += _device_lines(devices, names, shadowed, groups or {})
+    lines += ["ANOMALIES (down or degraded):", json.dumps(anomalies, ensure_ascii=False)]
     if recent_transitions:
-        # Named, and an `up` says how long it had been down. With only {"ip", "kind",
-        # "min_ago"} the model sees "10.9.0.14 up 5 min ago" — its `down` outside the
-        # window — and calls a long outage "brief", by address.
-        lines.append("RECENT_TRANSITIONS (newest first; `down_min` on an up = how long it "
-                     "had been down):")
-        names = {d.get("ip"): d.get("name") for d in snapshot_dict.get("devices", [])}
-        compact = []
-        for t in recent_transitions[:20]:
-            name = names.get(t["ip"])
-            e = {"device": f"{name} ({t['ip']})" if name else t["ip"], "kind": t["kind"],
-                 "min_ago": round((snapshot_dict["ts"] - t["ts"]) / 60, 1)}
-            if t.get("down_for") is not None:
-                e["down_min"] = round(t["down_for"] / 60)
-            compact.append(e)
-        lines.append(json.dumps(compact, ensure_ascii=False))
-
-    flappy = {ip: c for ip, c in flap_counts.items() if c >= 3}
+        lines += ["RECENT_TRANSITIONS (newest first; `down_min` on an up = how long it "
+                  "had been down):",
+                  json.dumps([_transition(t, names, snapshot_dict["ts"]) for t in recent_transitions[:20]],
+                             ensure_ascii=False)]
+    flappy = {f"{names[ip]} ({ip})" if names.get(ip) else ip: c for ip, c in flap_counts.items() if c >= 3}
     if flappy:
-        lines.append("FLAPPING (>=3 transitions in window): " + json.dumps(flappy))
-
+        lines.append("FLAPPING (>=3 transitions in window): " + json.dumps(flappy, ensure_ascii=False))
     if mqtt_hint:
         lines.append("MQTT_LAST_SAMPLE (existing home topics): " + json.dumps(mqtt_hint[:8], ensure_ascii=False))
-
-    def dhcp(x: dict) -> dict:
-        fs = x.get("first_seen")
-        return {**{k: x[k] for k in ("ip", "mac", "host", "vendor") if x.get(k)},
-                **({"site": x["site_name"]} if x.get("site") not in (None, "home") else {}),
-                **({"guest": True} if x.get("guest") else {}),
-                **({"stale_arp": True} if x.get("stale") else
-                   {"fixed_address": True} if x.get("how") in ("arp", "scan") else {}),
-                **({"last_seen": time.strftime("%Y-%m-%d %H:%M", time.localtime(x["heard"]))} if x.get("heard") else {}),
-                **({"not_routed_here": True} if x.get("not_routed_here") else {}),
-                **({"first_seen": ("before " if x.get("before") else "")
-                                  + time.strftime("%Y-%m-%d %H:%M", time.localtime(fs))} if fs else {})}
-
     new = new_devices if new_devices is not None else (discovery or {}).get("recent_new") or []
-    # Two facts the owl decides from — never the code (the owner, 10-08: "I don't want to force
-    # something that is not actually the same"): a MAC next to another one of the same maker
-    # (often another port of the same box, sometimes a second unit), and that the owner was
-    # already sent the one message about a device
-    told = {str(k).lower(): v for k, v in (told or {}).items()}
-    others = {str(x.get("mac") or "").lower(): x for x in
-              list(new) + list((discovery or {}).get("unknown") or []) + list((discovery or {}).get("ignored") or [])
-              if x.get("mac")}
-
-    def near(x: dict) -> list:
-        m = str(x.get("mac") or "").lower()
-        p = m.split(":")
-        if len(p) != 6:
-            return []
-        out = []
-        for om, o in others.items():
-            q = om.split(":")
-            if om == m or len(q) != 6 or q[:5] != p[:5]:
-                continue
-            try:
-                if abs(int(q[5], 16) - int(p[5], 16)) > 8:
-                    continue
-            except ValueError:
-                continue
-            out.append({k: v for k, v in (("mac", om), ("host", o.get("host") or ""), ("ip", o.get("ip") or ""),
-                                          ("first_seen", time.strftime("%Y-%m-%d %H:%M", time.localtime(o["first_seen"]))
-                                           if o.get("first_seen") else ""),
-                                          ("last_seen", time.strftime("%Y-%m-%d %H:%M", time.localtime(o["heard"]))
-                                           if o.get("heard") else ""),
-                                          ("told_owner", time.strftime("%Y-%m-%d %H:%M", time.localtime(told[om]))
-                                           if om in told else "")) if v})
-        return out
-
-    def newrow(x: dict) -> dict:
-        m = str(x.get("mac") or "").lower()
-        return {**dhcp(x),
-                **({"told_owner": time.strftime("%Y-%m-%d %H:%M", time.localtime(told[m]))} if m in told else {}),
-                **({"mac_next_to": near(x)} if near(x) else {})}
-
-    if new:
-        # apart, and first: the 12 below are by address and would hide a new one
-        lines.append("NEW_DEVICES (never seen on that network before, first seen in the last day, "
-                     "newest first; `site` when not the main site): "
-                     + json.dumps([newrow(x) for x in new[:20]], ensure_ascii=False))
-    if discovery and discovery.get("unknown"):
-        lines.append(f"UNKNOWN_DHCP_DEVICES ({discovery['unknown_count']} not in inventory): " +
-                     json.dumps([dhcp(x) for x in discovery["unknown"][:12]], ensure_ascii=False))
-
+    lines += _new_device_lines(new, discovery or {}, told or {})
     lines += proposals_lines(proposals)
     lines.append("Investigate the anomalies and return the JSON assessment.")
     return "\n".join(lines)
+
+
+def _findings_json(findings: list) -> str:
+    return json.dumps([{k: f.get(k) for k in ("at", "source", "problem", "summary")} for f in findings[:8]],
+                      ensure_ascii=False)
 
 
 # --- the owner's questions (Telegram) ---------------------------------------------------
@@ -718,25 +711,21 @@ def with_actions(system: str, kind: str, live: bool = False) -> str:
     """`system` for a turn that may propose (kind: audit | qa | asked | session); `live`:
     approved ones run. `session` is a question's prompt plus the rules of an open session;
     `asked` the owner's own question, whose checks run at once."""
-    mode = _ACTIONS_LIVE if live else _ACTIONS_DRY
     if kind == "session":
         return with_actions(system, "qa", live) + "\n" + _SESSION
-    if kind == "asked":
-        return (system.replace(_NO_CHANGE_QA, "You cannot change anything yourself — see ACTIONS.")
-                + "\n" + _ACTIONS_ASKED.replace("{mode}", mode))
+    text = {"asked": _ACTIONS_ASKED, "audit": _ACTIONS_AUDIT}.get(kind, _ACTIONS_QA)
     if kind == "audit":
-        return (system.replace(_NO_CHANGE_AUDIT, "You cannot change, restart or configure "
-                               "anything yourself — see ACTIONS below.")
-                + "\n" + _ACTIONS_AUDIT.replace("{mode}", mode))
-    return (system.replace(_NO_CHANGE_QA, "You cannot change anything yourself — see ACTIONS.")
-            + "\n" + _ACTIONS_QA.replace("{mode}", mode))
+        system = system.replace(_NO_CHANGE_AUDIT, "You cannot change, restart or configure "
+                                "anything yourself — see ACTIONS below.")
+    else:
+        system = system.replace(_NO_CHANGE_QA, "You cannot change anything yourself — see ACTIONS.")
+    return system + "\n" + text.replace("{mode}", _ACTIONS_LIVE if live else _ACTIONS_DRY)
 
 
 def investigation_brief(p: dict) -> str:
     """The question of a session's own turn: what was approved, and what it was for."""
-    import time as _t
     left = int(p.get("max") or 0) - int(p.get("used") or 0)
-    until = _t.strftime("%H:%M", _t.localtime(p.get("until") or _t.time()))
+    until = time.strftime("%H:%M", time.localtime(p.get("until") or time.time()))
     lines = [f"INVESTIGATION SESSION #{p.get('id')} — the owner approved it: run_check runs at "
              f"once until {until}, {left} checks at most. Goal: {p.get('reason') or 'investigate'}."]
     q = (p.get("origin") or {}).get("question")
@@ -768,76 +757,20 @@ def build_qa_context(question: str, report: Optional[dict], wan_note: str = "",
     `audit`: the last audit's own words (Lanowl._last_llm_report's llm), made at `audit_at`.
     `replying_to`: the owl's own question the QUESTION answers (owl_question), said beside it.
     `replied`: the Telegram message the QUESTION replies to (Chat.replied), right before it."""
-    import time as _t
-    now = now or _t.time()
+    now = now or time.time()
     r = report or {}
-    lines = [f"NOW: {_t.strftime('%A %Y-%m-%d %H:%M', _t.localtime(now))}"]
-    c = r.get("counts") or {}
-    if c:
-        lines.append(f"STATUS: {r.get('overall_health', '?')} — {c.get('up')}/{c.get('total')} "
-                     f"up, {c.get('down')} down, {c.get('asleep', 0)} asleep by schedule, "
-                     f"{c.get('paused', 0)} paused by the owner (switched off on purpose: still "
-                     f"pinged, never an issue); "
-                     f"internet: {r.get('wan_state') or ('ok' if r.get('wan_ok') else 'down')}")
-    if wan_note:
-        lines.append(f"WAN_NOTE: {wan_note}")
-    if r.get("issues"):
-        lines.append("OPEN ISSUES: " + json.dumps(
-            [{"device": i.get("device"), "ip": i.get("ip"), "severity": i.get("severity"),
-              "detail": i.get("detail"),
-              "since": (_t.strftime("%d/%m %H:%M", _t.localtime(i["since"]))
-                        if i.get("since") else None)} for i in r["issues"][:15]],
-            ensure_ascii=False))
-    # From the last audit, not the report: every sweep's report has llm None, so a minute
-    # after an audit a follow-up to the dashboard's assessment would reach a model that had
-    # never seen it.
-    llm = audit or r.get("llm") or {}
-    if llm.get("summary"):
-        at = f" at {_t.strftime('%H:%M', _t.localtime(audit_at))}" if audit_at else ""
-        lines.append(f"LAST AUDIT{at} (the dashboard's model assessment — what the owner "
-                     f"follows up on) SAID: {llm['summary']}")
-        found = [{"device": i.get("device"), "severity": i.get("severity"),
-                  "cause": i.get("root_cause"), "recommendation": i.get("recommendation")}
-                 for i in (llm.get("issues") or [])[:8]]
-        if found:
-            lines.append("LAST AUDIT FOUND: " + json.dumps(found, ensure_ascii=False))
-    devs = r.get("devices") or []
-    if devs:
-        # the site (sites.py): the main one, the VPN hub, the remote ones
-        lines.append("DEVICES (name | ip | site | group | state):" if site_of else
-                     "DEVICES (name | ip | group | state):")
-        for d in devs:
-            st = ("paused" + (", up" if d.get("up") else ", off") if d.get("paused")
-                  else "up" if d.get("up") else ("asleep" if d.get("asleep") else "DOWN"))
-            lat = f" {d['latency_ms']}ms" if d.get("latency_ms") else ""
-            where = f" | {site_of(d.get('ip'))}" if site_of else ""
-            lines.append(f"  {d.get('name')} | {d.get('ip')}{where} | {d.get('group')} | {st}{lat}")
+    lines = [f"NOW: {time.strftime('%A %Y-%m-%d %H:%M', time.localtime(now))}"]
+    lines += _report_lines(r, wan_note, audit or r.get("llm") or {}, audit_at)
+    lines += _device_table(r.get("devices") or [], site_of)
     if logbook:
-        lines.append("LOGBOOK, last 24h (newest first; down_min on an `up` = how long it was down):")
-        lines.append(json.dumps(
-            [{"at": _t.strftime("%d/%m %H:%M", _t.localtime(e["ts"])), "device": e.get("name"),
-              "ip": e.get("ip"), "kind": e.get("kind"),
-              **({"down_min": round(e["down_for"] / 60)} if e.get("down_for") else {}),
-              **({"paused": True} if e.get("paused") else {})}
-             for e in logbook[:40]], ensure_ascii=False))
+        lines += ["LOGBOOK, last 24h (newest first; down_min on an `up` = how long it was down):",
+                  json.dumps([{"at": _day(e["ts"]), "device": e.get("name"), "ip": e.get("ip"), "kind": e.get("kind"),
+                               **({"down_min": round(e["down_for"] / 60)} if e.get("down_for") else {}),
+                               **({"paused": True} if e.get("paused") else {})}
+                              for e in logbook[:40]], ensure_ascii=False)]
     if findings:
-        lines.append("LOG_CHECKS: " + json.dumps(
-            [{"at": f.get("at"), "source": f.get("source"), "problem": f.get("problem"),
-              "summary": f.get("summary")} for f in findings[:8]], ensure_ascii=False))
-    for h in (host_logs or {}).get("hosts") or []:
-        # The auth logs lanowl reads over ssh. For a public host the scanner hum is
-        # filtered on the box and only counted — the count IS the attack picture.
-        nz = h.get("noise_24h") or {}
-        bit = (f"HOST LOG {h.get('name')} ({h.get('ip')}): read {'ok' if h.get('ok') else 'FAILING'}"
-               f", {h.get('established')} TCP connections")
-        if h.get("public"):
-            since = (_t.strftime("%d/%m %H:%M", _t.localtime(nz["since"]))
-                     if nz.get("since") else "unknown")
-            bit += (f"; public on the internet: {nz.get('attempts', 0)} failed password attempts "
-                    f"from {nz.get('sources', 0)} scanner addresses counted since {since} "
-                    f"(a short window means little: this host normally sees several thousand a day, "
-                    f"all rejected unless a login-from-unknown-address alert was sent)")
-        lines.append(bit)
+        lines.append("LOG_CHECKS: " + _findings_json(findings))
+    lines += [_host_log_line(h) for h in (host_logs or {}).get("hosts") or []]
     if security:
         lines.append(security)       # the Security tab in one line (records.py)
     lines += proposals_lines(proposals)
@@ -855,9 +788,74 @@ def build_qa_context(question: str, report: Optional[dict], wan_note: str = "",
     return "\n".join(lines)
 
 
+def _day(ts) -> str:
+    return time.strftime("%d/%m %H:%M", time.localtime(ts))
+
+
+def _report_lines(r: dict, wan_note: str, llm: dict, audit_at: float) -> list:
+    """What the last sweep says, and the last audit. `llm`: the audit's words, not the report's:
+    every sweep's report has none, so a minute after an audit a follow-up to the dashboard's
+    assessment would reach a model that had never seen it."""
+    lines = []
+    c = r.get("counts") or {}
+    if c:
+        lines.append(f"STATUS: {r.get('overall_health', '?')} — {c.get('up')}/{c.get('total')} "
+                     f"up, {c.get('down')} down, {c.get('asleep', 0)} asleep by schedule, "
+                     f"{c.get('paused', 0)} paused by the owner (switched off on purpose: still "
+                     f"pinged, never an issue); "
+                     f"internet: {r.get('wan_state') or ('ok' if r.get('wan_ok') else 'down')}")
+    if wan_note:
+        lines.append(f"WAN_NOTE: {wan_note}")
+    if r.get("issues"):
+        lines.append("OPEN ISSUES: " + json.dumps(
+            [{**{k: i.get(k) for k in ("device", "ip", "severity", "detail")},
+              "since": _day(i["since"]) if i.get("since") else None} for i in r["issues"][:15]],
+            ensure_ascii=False))
+    if llm.get("summary"):
+        at = f" at {time.strftime('%H:%M', time.localtime(audit_at))}" if audit_at else ""
+        lines.append(f"LAST AUDIT{at} (the dashboard's model assessment — what the owner "
+                     f"follows up on) SAID: {llm['summary']}")
+        found = [{"device": i.get("device"), "severity": i.get("severity"),
+                  "cause": i.get("root_cause"), "recommendation": i.get("recommendation")}
+                 for i in (llm.get("issues") or [])[:8]]
+        if found:
+            lines.append("LAST AUDIT FOUND: " + json.dumps(found, ensure_ascii=False))
+    return lines
+
+
+def _device_table(devs: list, site_of) -> list:
+    """Every device with its state; its site too (sites.py): the main one, the VPN hub, the remote ones."""
+    if not devs:
+        return []
+    lines = ["DEVICES (name | ip | site | group | state):" if site_of else
+             "DEVICES (name | ip | group | state):"]
+    for d in devs:
+        st = ("paused" + (", up" if d.get("up") else ", off") if d.get("paused")
+              else "up" if d.get("up") else ("asleep" if d.get("asleep") else "DOWN"))
+        lat = f" {d['latency_ms']}ms" if d.get("latency_ms") else ""
+        where = f" | {site_of(d.get('ip'))}" if site_of else ""
+        lines.append(f"  {d.get('name')} | {d.get('ip')}{where} | {d.get('group')} | {st}{lat}")
+    return lines
+
+
+def _host_log_line(h: dict) -> str:
+    """The auth log lanowl reads over ssh. For a public host the scanner hum is filtered on the
+    box and only counted — the count IS the attack picture."""
+    bit = (f"HOST LOG {h.get('name')} ({h.get('ip')}): read {'ok' if h.get('ok') else 'FAILING'}"
+           f", {h.get('established')} TCP connections")
+    if not h.get("public"):
+        return bit
+    nz = h.get("noise_24h") or {}
+    return bit + (f"; public on the internet: {nz.get('attempts', 0)} failed password attempts "
+                  f"from {nz.get('sources', 0)} scanner addresses counted since "
+                  f"{_day(nz['since']) if nz.get('since') else 'unknown'} "
+                  f"(a short window means little: a host on the internet often sees thousands a day, "
+                  f"all rejected unless a login-from-unknown-address alert was sent)")
+
+
 # --- the weekly review --------------------------------------------------------------------
 WEEKLY_SYSTEM = """You write the weekly review of a home network for its owner, read on a \
-phone on Sunday morning. The numbers below were computed by the monitor and are correct; you \
+phone. The numbers below were computed by the monitor and are correct; you \
 do not need tools and must not invent anything beyond them.
 
 Write a short note. The code prints the week's numbers under it (internet drops and \
