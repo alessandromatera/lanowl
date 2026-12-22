@@ -173,6 +173,19 @@ def verdict_kind(verdict: dict, default: str) -> str:
     return k if k in ("security", "health") else default
 
 
+def verdict_problem(verdict: dict) -> bool:
+    """The verdict says there is something to tell. A model may write its false as a word."""
+    p = verdict.get("problem")
+    return p.strip().lower() in ("true", "yes") if isinstance(p, str) else bool(p)
+
+
+def verdict_severity(verdict: dict) -> str:
+    """critical, warning or info. A problem with any other word for it ("high"), or none, is a
+    warning: a severity nobody knows must not keep it from the owner."""
+    s = str(verdict.get("severity") or "").strip().lower()
+    return s if s in ("critical", "warning", "info") else "warning" if verdict_problem(verdict) else "info"
+
+
 # RouterOS renders log timestamps a few different ways depending on version and on whether
 # the entry is from today. Try them all rather than guess.
 _TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%b/%d/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%H:%M:%S")
@@ -1142,12 +1155,12 @@ class WanWatcher:
             log.info("router-log triage: no usable verdict")
             return
         self._note_finding(verdict, n, lines)
-        if not verdict.get("problem"):
+        if not verdict_problem(verdict):
             log.info("router-log triage: nothing worth reporting (%s)",
                      str(verdict.get("summary", ""))[:80])
             return
 
-        sev = str(verdict.get("severity", "warning")).lower()
+        sev = verdict_severity(verdict)
         summary = str(verdict.get("summary", "")).strip() or "unusual router log activity"
         detail = str(verdict.get("detail", "")).strip()
         log.warning("router-log triage: %s — %s", sev.upper(), summary)
@@ -1169,9 +1182,9 @@ class WanWatcher:
     def _note_finding(self, verdict: dict, n: int, lines: str = ""):
         from .records import kept_lines
         f = {"ts": time.time(), "source": "router log", "lines": n,
-             "problem": bool(verdict.get("problem")),
+             "problem": verdict_problem(verdict),
              "kind": verdict_kind(verdict, "health"),
-             "severity": str(verdict.get("severity", "info")).lower(),
+             "severity": verdict_severity(verdict),
              "summary": str(verdict.get("summary", ""))[:200],
              # whole: cut at 300 it loses its last sentence on the dashboard
              "detail": str(verdict.get("detail", ""))[:1500],

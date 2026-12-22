@@ -54,12 +54,14 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .gone import drop_rows, say
+from .hostlog import HEAD, PROG, last_addr
+from .mask import mask_log
 from .model import router_host
 from .prompts import CALL_SUMMARY
 from .records import kept_lines
 from .report import _html, blabel, human_duration, label, plural
 from .reviews import MODEL_MAX
-from .wanwatch import verdict_kind
+from .wanwatch import verdict_kind, verdict_problem, verdict_severity
 
 log = logging.getLogger("lanowl.devwatch")
 
@@ -68,6 +70,7 @@ CONFIRM_S = 60          # a slower port is read again this long after, before it
 WEEK = 7 * 86400
 QUIET_AFTER = 2         # drops and returns in a week that make a port "changes by itself"
 SETTLE_S = 7 * 86400    # a port slower for this long runs at its new speed: its usual from then
+GONE_S = 30 * 86400     # a port not read for this long leaves the record
 UNQUIET_S = 30 * 86400  # a quiet port with no change for this long is told again
 ANCHOR_N = 40           # the last lines of a read, remembered: where the next read's new ones start
 RECENT_N = 30           # lines worth a look kept a device, for its sheet
@@ -203,14 +206,31 @@ TAGS = (
                                 r"auth(?:entication)? fail|Bad password", re.I)),
     ("config", re.compile(r"changed by|added by|removed by|configuration (?:has )?changed", re.I)),
 )
+# what journalctl says of itself, never a program's line (those start with their time)
+_NO_RIGHTS = re.compile(r"^(?:Hint: You are currently )?not seeing messages from other users|"
+                        r"^No journal files were opened due to insufficient permissions", re.M)
+_NO_CURSOR = re.compile(r"Failed to (?:seek|get cursor)")
+# a line sudo wrote about lanowl's own command (a long one goes on in a second line)
+_OWN_SUDO = re.compile(HEAD + r"sudo(?:\[\d+\])?:\s+\S+ : (?:\(command continued\)|.*COMMAND=).*=== lanowl:")
+_NAMED = re.compile(r"(?:[Ii]nvalid user|for user|for(?: invalid user)?)\s+(\S+) from ")
 # a login or a session, the shape lanowl's own leave in a log
 _SESSION = re.compile(r"logged (?:in|out)|login|session|Accepted|auth succeeded|Child connection|"
                       r"Exit \(|Disconnect|connection from|via ssh|SSH", re.I)
-# where a login came from, in each kind's words: to learn the address a device sees lanowl at
-_FROM = (re.compile(r"user (\S+) logged in from (\S+) via ssh"),                    # RouterOS
-         re.compile(r"auth succeeded for '([^']+)' from \[?([0-9a-fA-F.:]+?)\]?:\d+"),  # dropbear
-         re.compile(r"SSH session was opened for '([^@']+)@([^']+)'"),              # ESXi
-         re.compile(r"Accepted \S+ for (\S+) from (\S+)"))                          # OpenSSH
+# who logged in and from where, in each kind's words, read from the line's start (hostlog.HEAD): the
+# same words inside a user name somebody typed are not a login, nor are another kind's. ESXi's lines start in many ways, so
+# what comes before is any text without the words a refused login is written with.
+_ESX_LEAD = r"^(?:(?!login|password|[Uu]ser |['@]).)*"
+_UNIX_LOGIN = (re.compile(HEAD + PROG + r"Accepted \S+ for (\S+) from (\S+) port "),                   # OpenSSH
+               re.compile(r"^(?:[^:]*:\d\d:\d\d(?:\s+\S+){1,3}?\s+dropbear\[\d+\]:\s+)?(?:\w+ )?auth succeeded for "
+                          r"'([^']+)'(?: with [^']*)? from \[?([0-9a-fA-F.:]+?)\]?:\d+"))              # dropbear
+_LOGIN = {
+    "mikrotik": (re.compile(r"^(?:\S+ )?(?:\S+ [\w,-]+: )?user (\S+) logged (?:in|out) from (\S+) via [\w-]+\s*$"),),
+    "esxi": (re.compile(_ESX_LEAD + r"SSH session was (?:opened|closed) for '([^@']+)@([^']+)'"),
+             re.compile(_ESX_LEAD + r"User ([^@\s]+)@(\S+) logged (?:in|out)\b")),
+    "linux": _UNIX_LOGIN, "openwrt": _UNIX_LOGIN, "unifi": _UNIX_LOGIN,
+}
+# a line that says somebody got in
+_GOT_IN = re.compile(r"\bAccepted \S+ for |auth succeeded|logged in\b|session was opened")
 
 
 # --- ports -----------------------------------------------------------------------------------------
@@ -390,12 +410,21 @@ def sections(text: str) -> dict:
 
 
 def ros_line(raw: str) -> tuple:
-    """'*2A|2026-03-14 07:05:12|system;error;critical|router was …' -> (key, shown line, topics)."""
+    """'*2A|2026-03-14 07:05:12|system;error;critical|router was …' -> (key, shown line, topics).
+    The key has the line's minute and second: after a restart the ids start again, and the same boot
+    writes the same words under the same ones. Not its date, which RouterOS writes another way the
+    next day, nor its hour, which the summer time may move."""
     p = raw.split("|", 3)
     if len(p) < 4:
         return raw, raw, set()
     topics = {t for t in p[2].split(";") if t}
-    return f"{p[0]}|{p[2]}|{p[3]}", f"{p[1]} {','.join(p[2].split(';'))}: {p[3]}", topics
+    return f"{p[0]}|{p[1][-5:]}|{p[2]}|{p[3]}", f"{p[1]} {','.join(p[2].split(';'))}: {p[3]}", topics
+
+
+def _old_key(key: str) -> str:
+    """ros_line's key as records written before 0.6.2 hold it: without the time."""
+    p = key.split("|", 3)
+    return f"{p[0]}|{p[2]}|{p[3]}" if len(p) == 4 else key
 
 
 def _h(s: str) -> str:
@@ -424,28 +453,40 @@ def hum(kind: str, line: str, topics: set) -> bool:
     return bool(_SYSLOG_HUM.search(line))
 
 
-def learn_self(lines: list, user: str) -> str:
-    """The address the device saw lanowl's own login come from: the last login of lanowl's user
+def login_of(line: str, kind: str) -> tuple:
+    """(user, address) of a line of this kind of device that says a login went through, or ended;
+    ("", "") for any other."""
+    m = next((m for m in (rx.search(line) for rx in _LOGIN.get(kind, ())) if m), None)
+    return (m.group(1), m.group(2).strip("[]")) if m else ("", "")
+
+
+def learn_self(lines: list, user: str, kind: str) -> str:
+    """The address the device saw lanowl's own login come from: the last ssh login of lanowl's user
     in what was just read (the read ran inside it). '' when none."""
     for ln in reversed(lines):
-        for rx in _FROM:
-            m = rx.search(ln)
-            if m and m.group(1) == user:
-                return m.group(2).strip("[]")
+        who, addr = login_of(ln, kind)
+        if who and who == user and (" via " not in ln or ln.rstrip().endswith(" via ssh")):
+            return addr
     return ""
 
 
-def own(line: str, user: str, addrs: set) -> bool:
+def own(line: str, user: str, addrs: set, kind: str) -> bool:
     """lanowl's own login, logout or command — not news. A login as lanowl's user from anywhere
-    else is somebody else, and stays."""
-    if any(a and re.search(rf"(?<![\d.]){re.escape(a)}(?![\d])", line) for a in addrs):
-        return bool(_SESSION.search(line))
-    if "lanowl:" in line:                       # its own command, in a sudo line
+    else, or as another user from lanowl's machine, is somebody else, and stays: so does one written
+    in a way that does not say who."""
+    who, addr = login_of(line, kind)
+    if who:
+        return addr in addrs and user in ("", who)
+    if _GOT_IN.search(line):
+        return False
+    if last_addr(line) in addrs - {""} and _SESSION.search(line):
+        m = _NAMED.search(line)
+        return not user or m is None or m.group(1) == user
+    if _OWN_SUDO.search(line):
         return True
-    if user and re.search(rf"pam_unix\((?:sshd|sudo):session\): session (?:opened|closed) for user "
-                          rf"(?:{re.escape(user)}\b|root\(uid=0\) by {re.escape(user)}\b)", line):
-        return True
-    return False
+    return bool(user and re.search(
+        HEAD + PROG + r"pam_unix\((?:sshd|sudo):session\): session (?:opened|closed) for user "
+        rf"(?:{re.escape(user)}\b|root\(uid=0\) by {re.escape(user)}\b)", line))
 
 
 # --- the shape of a line ---------------------------------------------------------------------------
@@ -689,7 +730,7 @@ def history_items(batch: list, now: float) -> list:
     for ln in batch:
         h = [x for x in _line_tags(ln) if x in HISTORY_TAGS]
         if h:
-            out.append((event_shape(ln), h[0], line_time(ln, now)))
+            out.append((event_shape(ln), h[0], line_epoch(ln, now)))
     return out
 
 
@@ -746,7 +787,7 @@ NOT_RESTARTED = ("CORRECTION: your verdict said the machine restarted. lanowl re
                  "without a restart; \"restarted\" is false. Say a problem only if one is left.")
 # Said when a verdict tells a VM's restart that lanowl already told the owner at once (asked once more)
 ALREADY_TOLD = ("CORRECTION: your verdict tells the machine's restart. lanowl already told the owner that "
-                "restart, with what its host logged. Judge the lines again for anything else; \"restarted\" "
+                "restart. Judge the lines again for anything else; \"restarted\" "
                 "is false. Say a problem only if something else is left.")
 
 # The words for an event that recurs, asked only AFTER the verdict above said it is worth telling:
@@ -835,7 +876,8 @@ class DevWatch:
     # --- what is read ------------------------------------------------------------------------
     def _hostlog_reads(self, ip: str) -> bool:
         hl = getattr(self.a, "hostlog", None)
-        return bool(hl is not None and hl.enabled and any(h.ip == ip for h in hl.watched))
+        return bool(hl is not None and hl.enabled and any(
+            h.ip == ip and not getattr(h, "blind", False) for h in hl.watched))
 
     def targets(self) -> list:
         """Every device this reads: a kind with ports and a log, a login of the sort it needs
@@ -1002,7 +1044,7 @@ class DevWatch:
             d["last"] = now                     # claimed: a slow or failed one is not retried at once
         ok, out = await self._exec(t, self.command(t, ports_only), root=bool(d.get("root")))
         if ok and t.kind == "linux" and t.logs and not ports_only and not d.get("root") \
-                and re.search(r"not seeing messages from other users|insufficient permissions", out):
+                and _NO_RIGHTS.search(out):
             d["root"] = True                    # the journal is root's (or adm's) on this one
             ok, out = await self._exec(t, self.command(t), root=True)
         d["ok"], d["error"] = ok, "" if ok else out
@@ -1022,6 +1064,7 @@ class DevWatch:
         for p in ports:
             key = f"{t.ip}|{p.name}"
             st = self.rec["ports"].setdefault(key, {})
+            st.pop("gone", None)
             # kept with the port: a restart (a deploy, Restart to apply) must not leave every sheet
             # saying "not read yet" until the device's next hourly round
             st["last"] = {"at": now, "up": p.up, "mbps": p.mbps, "full": p.full}
@@ -1030,11 +1073,12 @@ class DevWatch:
                 self._recheck[t.ip] = now + CONFIRM_S
             elif ev in ("drop", "back"):
                 self._tell_port(t, p, st, ev, now)
-        # a port that no longer exists (renamed, a NIC taken out) leaves the record
+        # a port not in this read: off its sheet at once, but its usual speed and its mute are kept —
+        # one read that failed for it must not make 100 Mbps its usual. Out of the record in a month.
         seen = {f"{t.ip}|{p.name}" for p in ports}
-        for k in [k for k in self.rec["ports"] if k.startswith(t.ip + "|") and k not in seen]:
-            if not self.rec["ports"][k].get("low_since"):
-                self.rec["ports"].pop(k, None)
+        for k, st in list(self.rec["ports"].items()):
+            if k.startswith(t.ip + "|") and k not in seen and now - st.setdefault("gone", now) > GONE_S:
+                del self.rec["ports"][k]
 
     def _tell_port(self, t: Target, p: Port, st: dict, ev: str, now: float):
         who = label(t.name, t.ip)
@@ -1098,68 +1142,81 @@ class DevWatch:
 
     # --- logs: what is new, what is routine, what the owl reads -------------------------------
     async def _logs(self, t: Target, d: dict, sec: dict, now: float):
-        lg = self.a.access.login(t.ip)
-        user = (lg.user if lg is not None else "") or ""
         logs = {k[4:]: v for k, v in sec.items() if k.startswith("log:")}
         if not logs:
             d["log_error"] = "no log to read on it (no journal, syslog or logread)"
             return
         d.pop("log_error", None)
-        cands, routine = [], 0
+        cands, routine = self._new_lines(t, d, logs)
+        fresh, learned = self._not_learned(d, cands, now)
+        routine += learned
+        d["routine"] = int(d.get("routine") or 0) + routine
+        if learned and not fresh:
+            log.info("devwatch: %s: only routine lines (%d)", t.name, learned)
+        if fresh:
+            d["recent"] = (list(d.get("recent") or []) + [{"ts": now, "line": x} for x in pick(fresh, RECENT_N)])[-RECENT_N:]
+            waiting = list(d.get("pending") or []) + fresh
+            d["pending"] = pick(waiting, PENDING_MAX)
+            d["left_out"] = int(d.get("left_out") or 0) + len(waiting) - len(d["pending"])
+        # the lines are kept before anything slow: the place in the log has moved past them
+        if d.get("boot_tell"):
+            await self._tell_restart(t, d, now)
+        if d.get("pending"):            # these, or the ones of a round the owl was busy or off in
+            await self._triage(t, d, routine)
+
+    def _new_lines(self, t: Target, d: dict, logs: dict) -> tuple:
+        """([(line, its tags)] written since the last read and not routine, how many were)."""
+        lg = self.a.access.login(t.ip)
+        user = (lg.user if lg is not None else "") or ""
+        out, routine = [], 0
         anchors = d.setdefault("anchor", {})
+        old_keys = t.kind == "mikrotik" and d.get("anchor_v") != 2
         for src, text in logs.items():
             if t.kind == "linux" and src == "journal":
-                lines = self._journal(d, text)
-                if lines is None:
+                shown = self._journal(d, text)
+                if shown is None:
                     continue                        # the first read: only where it is now
-                keys, shown, topics = lines, lines, [set()] * len(lines)
+                topics = [set()] * len(shown)
             else:
                 raw = [ln for ln in text.splitlines() if ln.strip()]
-                if t.kind == "mikrotik":
-                    parsed = [ros_line(x) for x in raw]
-                    keys, shown, topics = [x[0] for x in parsed], [x[1] for x in parsed], [x[2] for x in parsed]
-                else:
-                    keys, shown, topics = raw, raw, [set()] * len(raw)
+                keys, shown, topics = (zip(*map(ros_line, raw)) if raw and t.kind == "mikrotik"
+                                       else (raw, raw, [set()] * len(raw)))
                 before = anchors.get(src)
-                start, found = new_since(keys, before or [])
+                start, found = new_since([_old_key(k) for k in keys] if old_keys else keys, before or [])
                 anchors[src] = [_h(k) for k in keys[-ANCHOR_N:]]
                 if before is None:
                     continue                        # the first read of this log: nothing told
                 if not found and before and keys:
                     log.info("devwatch: %s's %s turned over since the last read", t.name, src)
-                keys, shown, topics = keys[start:], shown[start:], topics[start:]
-            me = learn_self(shown, user)
+                shown, topics = shown[start:], topics[start:]
+            me = learn_self(shown, user, t.kind)
             if me:
                 d["self"] = sorted(set(d.get("self") or []) | {me})[-4:]
             addrs = set(d.get("self") or []) | {self._source(t.ip)}
             for ln, tp in zip(shown, topics):
-                if own(ln, user, addrs) or hum(t.kind, ln, tp):
+                if own(ln, user, addrs, t.kind) or hum(t.kind, ln, tp):
                     routine += 1
-                    continue
-                cands.append((ln[:400], tags_of(ln)))
-        if d.get("boot_tell"):
-            await self._tell_restart(t, d, now)
-        # what this device writes all the time, learned from the owl's own verdicts (below)
+                else:
+                    out.append((mask_log(ln[:2000])[:400], tags_of(ln)))
+        if t.kind == "mikrotik":
+            d["anchor_v"] = 2
+        return out, routine
+
+    def _not_learned(self, d: dict, cands: list, now: float) -> tuple:
+        """([line as the owl gets it], how many were left out): without what this device writes all
+        the time, learned from the owl's own verdicts (below)."""
         shapes = self._shapes(d, now)
         per_read = Counter(shape_of(ln) for ln, tg in cands if not tg)
         fresh, learned = [], 0
         for ln, tg in cands:
-            st = None if tg or not self.routine_after else shapes.get(shape_of(ln))
-            if st is not None and self._is_routine(st) and per_read[shape_of(ln)] <= ROUTINE_BURST * max(1, int(st.get("max") or 1)):
+            sp = "" if tg or not self.routine_after else shape_of(ln)
+            st = shapes.get(sp) if sp else None
+            if st is not None and self._is_routine(st) and per_read[sp] <= ROUTINE_BURST * max(1, int(st.get("max") or 1)):
                 st["seen"], st["last"] = int(st.get("seen") or 0) + 1, now         # still written: not forgotten
                 learned += 1
                 continue
             fresh.append((f"[{','.join(tg)}] " if tg else "") + local_front(ln, now))
-        d["routine"] = int(d.get("routine") or 0) + routine + learned
-        if learned and not fresh:
-            log.info("devwatch: %s: only routine lines (%d)", t.name, learned)
-        if not fresh:
-            return
-        d["recent"] = (list(d.get("recent") or []) + [{"ts": now, "line": x} for x in pick(fresh, RECENT_N)])[-RECENT_N:]
-        waiting = list(d.get("pending") or []) + fresh
-        d["pending"] = pick(waiting, PENDING_MAX)
-        d["left_out"] = int(d.get("left_out") or 0) + len(waiting) - len(d["pending"])
-        await self._triage(t, d, routine + learned)
+        return fresh, learned
 
     # --- the routine this device writes all the time, learned ----------------------------------
     def _is_routine(self, st: dict) -> bool:
@@ -1258,7 +1315,7 @@ class DevWatch:
                 # Ours is the last line of the read, so a forged one before it is overwritten.
                 if time.time() - 3650 * 86400 <= bt <= time.time() + 86400:
                     d["boot_at"] = bt
-            elif re.search(r"Failed to (?:seek|get) (?:to )?cursor|Failed to seek", ln):
+            elif _NO_CURSOR.match(ln):
                 d.pop("cursor", None)               # rotated away: start again from where it is
                 return None
             elif ln.startswith("-- ") or ln.startswith("Hint: ") or not ln.strip():
@@ -1304,7 +1361,7 @@ class DevWatch:
     @staticmethod
     def _says_restart(v: dict) -> bool:
         """The verdict tells the device itself started again: its "restarted", or, left out, its words."""
-        if not v.get("problem") or verdict_kind(v, "health") == "security":
+        if not verdict_problem(v) or verdict_kind(v, "health") == "security":
             return False                    # someone getting in is told whatever it says of a boot
         if "restarted" in v:
             return v.get("restarted") is True or str(v.get("restarted")).lower() == "true"
@@ -1429,7 +1486,8 @@ class DevWatch:
         bits = [f"DEVICE: {label(t.name, t.ip)} — {ABOUT.get(t.kind, t.kind)}"
                 + (f"; the owner says: {about or dev.note}" if dev is not None and (about or dev.note) else "")]
         ports = [f"{k.split('|', 1)[1]} {link_words(v['last']['mbps'], v['last']['full']) if v['last']['up'] else 'no link'}"
-                 for k, v in self.rec["ports"].items() if k.startswith(t.ip + "|") and v.get("last")]
+                 for k, v in self.rec["ports"].items()
+                 if k.startswith(t.ip + "|") and v.get("last") and not v.get("gone")]
         if ports:
             bits.append("ITS PORTS NOW: " + "; ".join(ports))
         from .actions import CATALOG
@@ -1440,41 +1498,48 @@ class DevWatch:
                 acts.append(f"{CATALOG.get(p.get('action'), p.get('action'))} — {p.get('status')}"
                             + (f" at {time.strftime('%H:%M', time.localtime(p['done_ts']))}" if p.get("done_ts") else ""))
         bits.append("LANOWL'S OWN ACTIONS on it in this hour: " + ("; ".join(acts) if acts else "none"))
-        boot = self._same_boot(t, d, batch, now)
-        bt = float(d.get("boot_at") or 0)
-        at = f" at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bt))} (its kernel's boot time)" if bt else ""
-        if boot is True:
-            bits.append("ITS BOOT (lanowl compared the journal's boot id with the last read): the same boot, so "
-                        "the machine did NOT restart since the last read"
-                        + (f"; it has been up since {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bt))}" if bt else "")
-                        + ". Services stopping and starting, systemd re-executing itself "
-                        "(\"Reexecuting\", \"systemd … running in system mode\", \"Detected virtualization\") or the "
-                        "journal starting again are a package update or a service restart, not a boot: "
-                        "\"restarted\" is false.")
-        elif boot is False:
-            if d.get("boot_new"):
-                bits.append("ITS BOOT (lanowl compared the journal's boot id with the last read): a new boot, the "
-                            f"machine started again{at or ' since the last read'}.")
-            else:
-                bits.append(f"ITS BOOT: the machine started again{at}. Lines stamped in its first minutes are that "
-                            "boot's own, read late (a boot writes more lines than one read takes): never say it "
-                            "did not restart.")
-            if self._boot_told(d):
-                told = float(d.get("boot_told_at") or 0)
-                bits.append("lanowl ALREADY TOLD THE OWNER this restart"
-                            + (f" at {time.strftime('%H:%M', time.localtime(told))}" if told else "")
-                            + ", with what its host logged: \"restarted\" is false; say a problem only for "
-                            "something else in these lines.")
-            host = d.get("host_lines")
-            if isinstance(host, list) and host:
-                bits.append("WHAT ITS HOST LOGGED in the hour before the boot (disks, hardware, memory, links): "
-                            + " | ".join(str(x) for x in host))
+        bits += self._boot_words(t, d, batch, now)
         ww = getattr(self.a, "wanwatch", None)
         wan = ww._wan_context(now) if ww is not None else ""
         if wan:
             bits.append(f"WHAT WAS HAPPENING ON THE INTERNET CONNECTION: {wan}")
         bits.append(f"ROUTINE LINES ALREADY REMOVED: {routine}.")
         return "\n".join(bits)
+
+    def _boot_words(self, t: Target, d: dict, batch: Optional[list], now: float) -> list:
+        """What the journal's boot id and the kernel's boot time say of a restart, for the owl."""
+        boot = self._same_boot(t, d, batch, now)
+        if boot is None:
+            return []
+        bt = float(d.get("boot_at") or 0)
+        since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(bt)) if bt else ""
+        if boot:
+            return ["ITS BOOT (lanowl compared the journal's boot id with the last read): the same boot, so "
+                    "the machine did NOT restart since the last read" + (f"; it has been up since {since}" if bt else "")
+                    + ". Services stopping and starting, systemd re-executing itself "
+                    "(\"Reexecuting\", \"systemd … running in system mode\", \"Detected virtualization\") or the "
+                    "journal starting again are a package update or a service restart, not a boot: "
+                    "\"restarted\" is false."]
+        at = f" at {since} (its kernel's boot time)" if bt else ""
+        host = d.get("host_lines")
+        host = host if isinstance(host, list) else []
+        if d.get("boot_new"):
+            bits = ["ITS BOOT (lanowl compared the journal's boot id with the last read): a new boot, the "
+                    f"machine started again{at or ' since the last read'}."]
+        else:
+            bits = [f"ITS BOOT: the machine started again{at}. Lines stamped in its first minutes are that "
+                    "boot's own, read late (a boot writes more lines than one read takes): never say it "
+                    "did not restart."]
+        if self._boot_told(d):
+            told = float(d.get("boot_told_at") or 0)
+            bits.append("lanowl ALREADY TOLD THE OWNER this restart"
+                        + (f" at {time.strftime('%H:%M', time.localtime(told))}" if told else "")
+                        + (", with what its host logged" if "host_lines" in d else "")
+                        + ": \"restarted\" is false; say a problem only for something else in these lines.")
+        if host:
+            bits.append("WHAT ITS HOST LOGGED in the hour before the boot (disks, hardware, memory, links): "
+                        + " | ".join(str(x) for x in host))
+        return bits
 
     # --- recurring events: the same tagged line on many nights ----------------------------------
     def _events(self, d: dict, now: float) -> dict:
@@ -1582,78 +1647,58 @@ class DevWatch:
             except Exception:
                 pass
 
+    async def _ready(self, t: Target) -> bool:
+        """The owl can be asked now: there is one, it is on, and the hourly audit has left it."""
+        if self.agent is None or (self.model_on is not None and not self.model_on()):
+            return False                            # the lines are kept on its sheet, waiting
+        for _ in range(40):
+            if self.llm_busy is None or not self.llm_busy():
+                return True
+            await asyncio.sleep(15)
+        log.info("devwatch: %s's lines wait for the next round (the model is busy)", t.name)
+        return False
+
+    async def _ask(self, t: Target, system: str, text: str, what: str = "triage") -> Optional[dict]:
+        try:
+            v = await self.agent.ask_json(system, text, timeout_s=self.timeout_s, call=CALL_SUMMARY)
+        except Exception as e:
+            log.warning("devwatch: %s's %s failed: %s", t.name, what, e)
+            return None
+        if not v:
+            log.info("devwatch: %s's %s: no usable verdict", t.name, what)
+        return v or None
+
     async def _triage(self, t: Target, d: dict, routine: int):
+        """The waiting lines, read by the owl. With no verdict they go on waiting."""
+        self._backfill(time.time())
+        if not await self._ready(t):
+            return
+        now = time.time()
         pending = list(d.get("pending") or [])
         batch = pick(pending, self.max_lines)
         left = int(d.get("left_out") or 0) + len(pending) - len(batch)
-        now = time.time()
-        self._backfill(now)
         items = history_items(batch, now)
         judged = self._judge(d, items, now) if items else {}
-        minute = _minute(items[0][2]) if items else 0
-        if self.agent is None or (self.model_on is not None and not self.model_on()):
-            return                                  # kept on its sheet, waiting
-        for _ in range(40):                         # the hourly audit has the model: wait for it
-            if self.llm_busy is None or not self.llm_busy():
-                break
-            await asyncio.sleep(15)
-        else:
-            log.info("devwatch: %s's lines wait for the next round (the model is busy)", t.name)
-            return
-        now = time.time()
         ctx = self._context(t, d, routine, now, batch)
         lines = (f"\n\nNEW LINES ({len(batch)}"
                  + (f"; {left} more were read with them and left out: lanowl kept the tagged lines and those "
                     "with an error word first, then the newest" if left else "")
                  + "):\n" + "\n".join(batch))
         about = ABOUT.get(t.kind, t.kind)
-        try:
-            v = await self.agent.ask_json(SYSTEM.format(about=about), ctx + lines,
-                                          timeout_s=self.timeout_s, call=CALL_SUMMARY)
-        except Exception as e:
-            log.warning("devwatch: %s's triage failed: %s", t.name, e)
-            return
+        v = await self._ask(t, SYSTEM.format(about=about), ctx + lines)
         if not v:
-            log.info("devwatch: %s's triage: no usable verdict", t.name)
             return
-        boot = self._same_boot(t, d, batch, now)
-        if self._says_restart(v) and (boot is True or (boot is False and self._boot_told(d))):
-            # the boot id is the code's fact, and a VM's restart was told at once: asked once more
-            # with it, then the claim is dropped
-            same = boot is True
-            log.info("devwatch: %s: the owl says it restarted, %s — asked again", t.name,
-                     "the journal's boot id is unchanged" if same else "that restart was already told")
-            try:
-                w = await self.agent.ask_json(SYSTEM.format(about=about),
-                                              ctx + lines + "\n\n" + (NOT_RESTARTED if same else ALREADY_TOLD),
-                                              timeout_s=self.timeout_s, call=CALL_SUMMARY)
-            except Exception as e:
-                log.warning("devwatch: %s's triage, asked again, failed: %s", t.name, e)
-                w = None
-            if w and not self._says_restart(w):
-                v = w
-            else:
-                log.info("devwatch: %s: dropped %r — it says the machine restarted; %s", t.name,
-                         str(v.get("summary") or "")[:160],
-                         "the journal's boot id is unchanged" if same else "that restart was already told")
-                v = {**v, "problem": False, "restarted": False,
-                     "summary": ("Hoo. Nothing needs you: services restarted, the machine did not since the last "
-                                 "read (its boot is unchanged)." if same else
-                                 "Hoo. Nothing new: its restart was already told, with what its host logged.")}
+        v = await self._restart_checked(t, d, v, batch, SYSTEM.format(about=about), ctx + lines, now)
+        restarted = self._says_restart(v) and self._same_boot(t, d, batch, now) is False
+        for k in ("left_out", "boot_new"):
+            d.pop(k, None)
         d["pending"] = []
-        d.pop("left_out", None)
-        d.pop("boot_new", None)
-        sev = str(v.get("severity") or "info").lower()
-        problem = bool(v.get("problem"))
+        problem, sev = verdict_problem(v), verdict_severity(v)
         if problem and any(j["pat"] for j in judged.values()):
             # it recurs: the same verdict, its words written again with the count (see AGAIN)
-            try:
-                w = await self.agent.ask_json(AGAIN.format(about=about, sev=sev),
-                                              ctx + "\n" + self._history_block(judged, minute) + lines,
-                                              timeout_s=self.timeout_s, call=CALL_SUMMARY)
-            except Exception as e:
-                log.warning("devwatch: %s: the words for a recurring event failed (%s): the first ones stand", t.name, e)
-                w = None
+            w = await self._ask(t, AGAIN.format(about=about, sev=sev),
+                                ctx + "\n" + self._history_block(judged, _minute(items[0][2])) + lines,
+                                "words for a recurring event (the first ones stand)")
             if w and str(w.get("summary") or "").strip():
                 v = {**v, "summary": w["summary"], "detail": w.get("detail") or v.get("detail")}
         self._learn(d, batch, problem, now)
@@ -1662,11 +1707,37 @@ class DevWatch:
             for s in judged:
                 if judged[s]["pat"] and s in d["events"]:
                     d["events"][s]["told"] = now
+        if self._deliver(t, v, batch, problem, sev, now) and restarted:
+            # this boot's later lines (a boot writes more than one read takes) do not tell it again
+            d["boot_told"], d["boot_told_at"] = d["boot"], now
+
+    async def _restart_checked(self, t: Target, d: dict, v: dict, batch: list, system: str, asked: str,
+                               now: float) -> dict:
+        """The verdict, unless it tells a restart that did not happen (the boot id is the code's fact)
+        or was told already: then it is asked once more with that, and a claim repeated is dropped."""
+        boot = self._same_boot(t, d, batch, now)
+        if not self._says_restart(v) or not (boot is True or (boot is False and self._boot_told(d))):
+            return v
+        why = "the journal's boot id is unchanged" if boot else "that restart was already told"
+        log.info("devwatch: %s: the owl says it restarted, %s — asked again", t.name, why)
+        w = await self._ask(t, system, asked + "\n\n" + (NOT_RESTARTED if boot else ALREADY_TOLD), "triage, asked again,")
+        if w and not self._says_restart(w):
+            return w
+        log.info("devwatch: %s: dropped %r — it says the machine restarted; %s", t.name,
+                 str(v.get("summary") or "")[:160], why)
+        return {**v, "problem": False, "restarted": False,
+                "summary": ("Hoo. Nothing needs you: services restarted, the machine did not since the last "
+                            "read (its boot is unchanged)." if boot else
+                            "Hoo. Nothing new: its restart was already told.")}
+
+    def _deliver(self, t: Target, v: dict, batch: list, problem: bool, sev: str, now: float) -> bool:
+        """The verdict to its door: kept, held in the first days, at once from a critical device or
+        for a critical verdict, else in the next digest. Whether the owner is told."""
         summary = str(v.get("summary") or "").strip()
-        held = problem and sev in self.notify and now < self.quiet_until
-        # the door: at once from a critical device, or for a critical verdict; else the digest
+        tell = problem and sev in self.notify
+        held = tell and now < self.quiet_until
         dev = self.a.inv.get(t.ip)
-        later = (problem and sev in self.notify and not held and sev != "critical"
+        later = (tell and not held and sev != "critical"
                  and (dev is None or dev.criticality != "critical"))
         f = {"ts": now, "source": f"device log {t.name}", "ip": t.ip, "lines": len(batch),
              "problem": problem, "kind": verdict_kind(v, "health"), "severity": sev,
@@ -1676,31 +1747,31 @@ class DevWatch:
         self._add_finding(f)
         if not problem:
             log.info("devwatch: %s: nothing worth telling (%s)", t.name, summary[:80])
-            return
+            return False
         seclog = getattr(self.a, "seclog", None)
-        notify = sev in self.notify and not held
         if seclog is not None and f["kind"] == "security" and sev in ("critical", "warning"):
             seclog.add(source=f["source"], ip=t.ip, sev=sev, title=summary or "a login that does not fit",
-                       detail=f["detail"], by="model", paged=notify and not later)
+                       detail=f["detail"], by="model", paged=tell and not held and not later)
         if held:
             log.info("devwatch: %s: %s — kept, not sent (the first %g days)", t.name, summary[:80],
                      self.quiet_days)
-            return
+            return False
+        if not tell:
+            return False
         if later:
             self.rec["digest"] = (list(self.rec.get("digest") or [])
                                   + [{"ts": now, "ip": t.ip, "name": t.name, "severity": sev,
                                       "summary": summary[:MODEL_MAX],
-                                      "at": min((line_time(ln, now) for ln in batch if _line_tags(ln)), default=now)}])[-DIGEST_MAX:]
+                                      "at": min((line_epoch(ln, now) for ln in batch if _line_tags(ln)), default=now)}])[-DIGEST_MAX:]
             self._save()
             log.info("devwatch: %s: %s — for the next digest (a %s device)", t.name, summary[:80],
                      dev.criticality if dev is not None else "removed")
-            return
-        if not notify:
-            return
+            return True
         emoji = {"critical": "🔴", "warning": "🟡"}.get(sev, "⚪")
         self.on_alert(f"{emoji} <b>DEVICE LOG</b> {time.strftime('%H:%M:%S')} — {blabel(t.name, t.ip)}\n\n"
                       + (f"🦉 {_html(summary)}" if summary else "something unusual in its log")
                       + f"\n<i>from {plural(len(batch), 'new log line')}</i>", f"devlog:{t.ip}")
+        return True
 
     # --- the digest ------------------------------------------------------------------------------
     def digest_news(self) -> list:
@@ -1741,7 +1812,7 @@ class DevWatch:
         now = time.time()
         out = []
         for k, st in sorted(self.rec["ports"].items()):
-            if not k.startswith(ip + "|"):
+            if not k.startswith(ip + "|") or (st.get("gone") and not st.get("low_since")):
                 continue
             lv = st.get("last") or {}
             out.append({"name": k.split("|", 1)[1], "up": lv.get("up"), "mbps": lv.get("mbps"),

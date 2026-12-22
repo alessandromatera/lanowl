@@ -259,7 +259,7 @@ def format_weekly(facts: dict, narrative: Optional[str]) -> str:
     se = facts.get("security_events") or {}                       # seclog.py
     if se.get("raised_this_week") or se.get("still_open"):
         lines.append(f"🛡️ Security events from the logs: {se.get('raised_this_week', 0)} this week"
-                     + (f", {len(se['still_open'])} still open on the Security tab"
+                     + (f", {se.get('open') or len(se['still_open'])} still open on the Security tab"
                         if se.get("still_open") else ", all handled"))
     for sec in facts.get("updates") or []:                        # updates.py, exposure.py, reviews…
         sec = [sec] if isinstance(sec, str) else sec

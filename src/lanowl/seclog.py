@@ -59,6 +59,8 @@ class SecLog:
                 f = json.loads(e["detail"])
             except (TypeError, ValueError):
                 continue
+            if not isinstance(f, dict):
+                continue
             src = str(f.get("source") or "")
             kind = f.get("kind") or ("security" if src.startswith("host log") else "health")
             if not f.get("problem") or kind != "security" or f.get("severity") not in ("critical", "warning"):
@@ -159,15 +161,17 @@ class SecLog:
         return " — ".join(w for w in (PICKS.get(hd.get("pick") or ""), hd.get("note") or "") if w)
 
     def weekly(self, now: Optional[float] = None, days: int = 7) -> dict:
-        """The week's security events for the weekly review: how many, which are still open,
-        and the owner's words on the ones they handled."""
+        """The week's security events for the weekly review: how many, how many are still open and
+        the newest of them, and the owner's words on the ones they handled this week."""
         now = now or time.time()
-        xs = self.since(now - days * 86400)
-        opened = [x for x in self.rec["items"] if not x.get("handled")]
-        return {"raised_this_week": len(xs),
-                "still_open": [f"{x['sev']}: {x['title']} ({x['source']})" for x in opened][:6],
+        cut = now - days * 86400
+        v = self.view(now)
+        handled = [x for x in v["handled"] if x["handled"]["ts"] >= cut]
+        return {"raised_this_week": len(self.since(cut)),
+                "open": len(v["open"]),
+                "still_open": [f"{x['sev']}: {x['title']} ({x['source']})" for x in v["open"]][:6],
                 "handled_this_week": [{"event": x["title"], "owner_said": self.owner_words(x) or "nothing"}
-                                      for x in xs if x.get("handled")][:6]}
+                                      for x in handled][:6]}
 
     # --- internals --------------------------------------------------------------------------
     def _get(self, item_id: str) -> Optional[dict]:

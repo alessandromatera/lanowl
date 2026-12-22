@@ -131,9 +131,10 @@ def parse_profile(text: str, source: str = "") -> Profile:
         bad = set(spec) - OP_KEYS
         if bad:
             raise ValueError(f"{name}: unknown key(s) {', '.join(sorted(bad))}")
+        rcs = spec.get("ok_rc") or [0]
         op = {"cmd": str(spec["cmd"]).strip(), "sudo": bool(spec.get("sudo", False)),
               "timeout_s": float(spec.get("timeout_s", 60)),
-              "ok_rc": [int(x) for x in (spec.get("ok_rc") or [0])]}
+              "ok_rc": [int(x) for x in (rcs if isinstance(rcs, list) else [rcs])]}
         if not 1 <= op["timeout_s"] <= 3600:
             raise ValueError(f"{name}: timeout_s between 1 and 3600")
         p = spec.get("parse", DEFAULT_PARSE.get(name, "text"))
@@ -247,9 +248,33 @@ class DevicePlan:
     off: dict = field(default_factory=dict)        # feature -> the config switch that is off
 
 
+# the options that are a list (one value alone is a list of one), and those that are a number
+LISTS = ("trusted", "tunnel_from", "tunnel_names", "also_hold", "units")
+NUMBERS = ("hold_min", "max_established")
+
+
+def _is_number(v) -> bool:
+    try:
+        return not isinstance(v, bool) and 0 <= float(v) < float("inf")
+    except (TypeError, ValueError):
+        return False
+
+
 def _opts(dev, f: str) -> dict:
+    """The device's options of one feature, as the modules read them: a value alone where a list is
+    meant is a list of one, a number that is none is left out (derive says it)."""
     v = dev.attrs.get(f)
-    return dict(v) if isinstance(v, dict) else {}
+    out = {k: x for k, x in v.items() if k not in NUMBERS or _is_number(x)} if isinstance(v, dict) else {}
+    for k in LISTS:
+        if k in out and not isinstance(out[k], (list, tuple)):
+            out[k] = [] if out[k] is None else [str(out[k])]
+    return out
+
+
+def _bad_numbers(dev, f: str) -> list:
+    v = dev.attrs.get(f)
+    return [f"{f}.{k} is a number, not {v[k]!r}: ignored" for k in NUMBERS
+            if isinstance(v, dict) and v.get(k) not in (None, "") and not _is_number(v[k])]
 
 
 def _login_words(lg) -> str:
@@ -342,6 +367,7 @@ def derive(cfg: dict, inv, access, profiles: dict) -> list:
             if f not in FEATURES:
                 pl.problems.append(f"unknown feature {f!r}: one of {', '.join(FEATURES)}")
                 continue
+            pl.problems += _bad_numbers(d, f)
             how, why = _how(f, kind, d, lg, prof, ctx)
             if how:
                 pl.features[f] = how

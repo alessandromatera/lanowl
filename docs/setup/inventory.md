@@ -130,7 +130,7 @@ with a login in [`secrets.yaml`](secrets.md):
 
 | Feature | What lanowl does | Switched on by |
 |---|---|---|
-| `logs` | Reads its own log every hour; the owl tells what is not routine (MikroTik, OpenWrt, ESXi, UniFi, Linux). A Linux machine by lanowl's key: its auth log every two minutes too, with `hostlog.enabled` | `devwatch.enabled` (on unless switched off) |
+| `logs` | Reads its own log every hour; the owl tells what is not routine (MikroTik, OpenWrt, ESXi, UniFi, Linux). A Linux machine by lanowl's key: its auth log every two minutes too, with `hostlog.enabled` (its user must be able to read the journal: root, or in the `adm` or `systemd-journal` group) | `devwatch.enabled` (on unless switched off) |
 | `updates` | Checks its updates every morning | `updates.enabled` |
 | `upgrade` | May propose installing them | `actions.enabled` |
 | `reboot` | May propose a reboot | `actions.enabled` |

@@ -50,6 +50,7 @@ _URL_RE = re.compile(r"(?i)((?<![\w+.-])[a-z][\w+.-]*://[^\s:/@]*:)([^\s@/]+)(?=
 _HEAD_RE = re.compile(r"^ *(?:# +)?[A-Z][A-Z0-9-]*(?: +[A-Z][A-Z0-9-]*)* *$")   # one column too
 _AUTH_RE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)([\w.~+/=-]{8,})")
 _HASH_RE = re.compile(r"\$(?:1|2[aby]?|5|6|y|apr1)\$[^\s:\"']+")
+_SUDO_PWD = re.compile(r"\bTTY=\S+ ; PWD=(/[^;]*) ; USER=")
 _SECRET_NAME = re.compile(r"(?i)" + _SECRET)
 
 
@@ -113,6 +114,15 @@ def mask_secrets(text: str, also=()) -> str:
     text = _FLAG_RE.sub(_hide, text)
     text = _mask_columns(text)
     return _HASH_RE.sub("$***", text)
+
+
+def mask_log(line: str) -> str:
+    """mask_secrets for a line of a log. A sudo line's PWD= is the folder the command ran in, and
+    that is worth reading: it stays."""
+    m = _SUDO_PWD.search(line)
+    if m is None:
+        return mask_secrets(line)
+    return mask_secrets(line[:m.start(1)]) + m.group(1) + mask_secrets(line[m.end(1):])
 
 
 def mask_data(v, also=()):

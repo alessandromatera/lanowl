@@ -40,6 +40,7 @@ import time
 from typing import Optional
 
 from . import probes
+from .access import sudo_sh
 from .report import plural
 
 log = logging.getLogger("lanowl.reboot")
@@ -238,14 +239,14 @@ class Rebooter:
     async def _check_homeassistant(self, ip, name, d) -> dict:
         st, j = await self._ha("GET", "/api/config")
         if st != 200 or not isinstance(j, dict):
-            return {"ok": False, "note": f"Home Assistant's API does not answer (HTTP {st})"}
+            return {"ok": False, "note": "Home Assistant's API does not answer" + _http(st)}
         return {"ok": True, "note": f"Home Assistant {j.get('version')}, {j.get('state', '?')}"}
 
     async def _check_ha_button(self, ip, name, d) -> dict:
         ent = str(d.get("entity") or "")
         st, j = await self._ha("GET", f"/api/states/{ent}")
         if st != 200 or not isinstance(j, dict):
-            return {"ok": False, "note": f"Home Assistant has no button {ent} (HTTP {st})"}
+            return {"ok": False, "note": f"Home Assistant has no button {ent}" + _http(st)}
         if j.get("state") == "unavailable":
             return {"ok": False, "note": f"Home Assistant cannot reach {name} right now "
                                          f"({ent} is unavailable)"}
@@ -366,9 +367,7 @@ class Rebooter:
 
     async def _send_ssh(self, ip, chk) -> tuple:
         root = chk.get("uid") == "0"
-        cmd = DETACHED if root else ("sudo -S -p '' sh -c '( sleep 2; reboot ) </dev/null "
-                                     ">/dev/null 2>&1 &' && echo REBOOTING")
-        rc, out, err = await self.a.access.ssh(ip, cmd, sudo_pw=not root, timeout_s=20)
+        rc, out, err = await self.a.access.ssh(ip, DETACHED if root else sudo_sh(DETACHED), sudo_pw=not root, timeout_s=20)
         if "REBOOTING" not in (out or ""):
             return False, f"the reboot command did not run: {_last(err) or f'rc {rc}'}"
         return True, ""
@@ -395,12 +394,12 @@ class Rebooter:
         st, _ = await self._ha("POST", "/api/services/hassio/host_reboot", {}, timeout_s=15)
         if st in (200, None):             # None: it went down before it answered
             return True, ""
-        return False, f"Home Assistant refused the reboot (HTTP {st})"
+        return False, "Home Assistant refused the reboot" + _http(st)
 
     async def _send_ha_button(self, ip, chk) -> tuple:
         ent = str((self.devices.get(ip) or {}).get("entity") or "")
         st, _ = await self._ha("POST", "/api/services/button/press", {"entity_id": ent})
-        return (True, "") if st == 200 else (False, f"Home Assistant refused it (HTTP {st})")
+        return (True, "") if st == 200 else (False, "Home Assistant refused it" + _http(st))
 
     # --- the device APIs ------------------------------------------------------------
     async def _reolink(self, ip: str, cmds: list, logout: bool = True) -> dict:
@@ -462,6 +461,11 @@ class Rebooter:
                     return r.status, j
         except Exception:
             return None, None
+
+
+def _http(st) -> str:
+    """What `_ha` got, in words: its status, None with no answer, 0 with nothing to ask with."""
+    return f" (HTTP {st})" if st else " (no answer)" if st is None else " (no address or token for it)"
 
 
 def _last(text: str) -> str:

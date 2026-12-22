@@ -56,6 +56,13 @@ async def ping(ip: str, timeout_ms: int = 1000, count: int = 2) -> ProbeResult:
     return await _ping_system(ip, timeout_ms, count)
 
 
+def _kill(proc):
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
 async def _ping_system(ip: str, timeout_ms: int, count: int = 2) -> ProbeResult:
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -66,10 +73,7 @@ async def _ping_system(ip: str, timeout_ms: int, count: int = 2) -> ProbeResult:
             out, _ = await asyncio.wait_for(proc.communicate(),
                                             timeout=timeout_ms / 1000 + 1.0 + 0.5 * count)
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+            _kill(proc)
             return ProbeResult(False, None, "icmp:timeout")
         if proc.returncode == 0:
             m = _PING_TIME_RE.search(out.decode(errors="ignore"))
@@ -165,7 +169,7 @@ async def ollama_check(url: str, model: str, timeout_ms: int = 4000) -> ProbeRes
                     return ProbeResult(False, None, f"http {resp.status}")
                 tags = await resp.json()
             latency = (loop.time() - start) * 1000
-            if not wanted & {m.get("name") for m in tags.get("models", [])}:
+            if not wanted & {m.get("name") for m in tags.get("models") or []}:
                 return ProbeResult(False, latency, f"{model} not installed")
             async with s.get(f"{url}/api/ps") as resp:
                 ps = await resp.json() if resp.status == 200 else {}
@@ -173,18 +177,14 @@ async def ollama_check(url: str, model: str, timeout_ms: int = 4000) -> ProbeRes
         return ProbeResult(False, None, "not answering (timeout)")
     except Exception as e:
         return ProbeResult(False, None, f"not answering ({type(e).__name__})")
-    loaded = bool(wanted & {m.get("name") for m in ps.get("models", [])})
+    loaded = bool(wanted & {m.get("name") for m in ps.get("models") or []})
     return ProbeResult(True, latency, "loaded" if loaded else "ready", {"loaded": loaded})
 
 
 # ---------------------------------------------------------------------------
 # SNMP (via net-snmp CLI if present; otherwise unavailable, not fatal)
 # ---------------------------------------------------------------------------
-# A couple of universally-useful read-only OIDs.
 OID_SYSUPTIME = "1.3.6.1.2.1.1.3.0"
-OID_SYSDESCR = "1.3.6.1.2.1.1.1.0"
-
-snmp_available = _SNMP_BIN is not None
 
 
 async def snmp_get(ip: str, oid: str = OID_SYSUPTIME, community: str = "public",
@@ -197,13 +197,15 @@ async def snmp_get(ip: str, oid: str = OID_SYSUPTIME, community: str = "public",
             "-Oqv", ip, oid,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s + 1.5)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s + 1.5)
+        except asyncio.TimeoutError:
+            _kill(proc)
+            return ProbeResult(False, None, "snmp:timeout")
         if proc.returncode == 0:
             val = out.decode(errors="ignore").strip().strip('"')
             return ProbeResult(True, None, "snmp", {"oid": oid, "value": val})
         return ProbeResult(False, None, f"snmp:{err.decode(errors='ignore').strip()[:60]}")
-    except asyncio.TimeoutError:
-        return ProbeResult(False, None, "snmp:timeout")
     except Exception as e:
         return ProbeResult(False, None, f"snmp:{type(e).__name__}")
 

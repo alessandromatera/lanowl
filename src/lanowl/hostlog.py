@@ -45,15 +45,18 @@ import logging
 import re
 import shlex
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
 
 from . import access
+from .checks import _exec
+from .mask import mask_log
 from .prompts import CALL_SUMMARY
 from .records import kept_lines
 from .report import _html, blabel, plural
 from .seclog import rank
-from .wanwatch import verdict_kind
+from .wanwatch import verdict_kind, verdict_problem, verdict_severity
 
 log = logging.getLogger("lanowl.hostlog")
 
@@ -62,6 +65,9 @@ _DIGITS = re.compile(r"\d+")
 _LINE = re.compile(r"^(?P<ts>\S+)\s+(?P<host>\S+)\s+(?P<src>[^:]+):\s*(?P<msg>.*)$")
 _CURSOR = re.compile(r"^-- cursor:\s*(?P<c>\S+)\s*$")
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_TOKENS = re.compile(r"[\s=<>\[\]()'\",;@]+")
+PENDING_MAX = 400        # lines waiting for the owl, a host: it was busy, off, or in its pause
+PENDING_S = 86400        # ...and for how long: older, they are no news
 
 # The journal query. An OR of three match groups: the auth and authpriv facilities (every
 # sshd/sudo/pam/samba line) plus kernel messages at error and critical, which is where a
@@ -151,6 +157,38 @@ def _local_ts(line: str) -> str:
         return line
     return t.isoformat() + line[m.end():]
 
+
+# What a syslog or a journal puts before the program's name. A line is read from its start, because
+# the rest of it can hold what somebody typed (a user name) or what their client said.
+HEAD = r"^(?:[^:]*:\d\d:\d\d\S*\s+\S+\s+)?"
+PROG = r"(?:[\w.-]+(?:\[\d+\])?:\s+)?"
+# the two lines where sshd writes the client's own words AFTER the address
+_THEN_WORDS = re.compile(HEAD + PROG + r"(?:error: )?(?:Received disconnect from|Unable to negotiate with) (\S+) port \d+")
+# RouterOS: "login failure for user x from A via ssh", where A is a MAC for a login on layer 2
+_ROS_VIA = re.compile(r" from (\S+) via [\w-]+\s*$")
+
+
+def last_addr(text: str) -> str:
+    """The last address on a WHOLE log line (its time in front: HEAD would take one from a name
+    otherwise), "" with none: where it came from. Every login daemon writes it after the user name,
+    and that name is chosen by whoever knocks: an address inside it is not one."""
+    m = _THEN_WORDS.match(text) or _ROS_VIA.search(text)
+    if m:
+        text = m.group(1)
+    # "Connection from A port 5 on <this host> port 22": only at the line's end, where no name can be
+    text = re.sub(r" on \S+ port \d+(?: rdomain \S+)?\s*$", "", text)
+    for tok in reversed(_TOKENS.split(text)):
+        try:
+            a = ipaddress.ip_address(tok.strip(".,:") if "::" not in tok else tok)
+        except ValueError:
+            m = _IPV4.search(tok)                              # 192.168.10.7:50000, ipv4:192.168.10.7:50000
+            if m:
+                return m.group()
+            continue
+        return str(getattr(a, "ipv4_mapped", None) or a)
+    return ""
+
+
 # What a host is, for the model: each host's own `about:` in config says it best (what runs
 # there, how people reach it, which source addresses are normal). This is the default.
 DEFAULT_ABOUT = """a Linux server on a home LAN behind the main router, with no port forwarded
@@ -235,7 +273,9 @@ class _Host:
     peers: int = 0                    # ...from this many distinct remote addresses
     conns_over: int = 0               # consecutive polls above the ceiling
     conns_told: float = 0.0
-    _shapes: set = field(default_factory=set)        # message shapes already triaged
+    _shapes: dict = field(default_factory=dict)      # message shapes already triaged, oldest first
+    blind: bool = False               # its login may not read the journal (devwatch.py reads it by sudo)
+    pending: list = field(default_factory=list)      # [(when read, line)]: waiting for the owl
     # --- per-host settings ---
     public: bool = False              # on the internet: scanner hum is filtered on the host
     about: str = ""                   # how the model is told what this host is
@@ -292,7 +332,6 @@ class HostLogWatcher:
     hosts: list = field(default_factory=list)
     findings: list = field(default_factory=list)    # recent triage verdicts, newest last
     _triage_task: Optional[asyncio.Task] = None
-    _last_triage: float = 0.0
     _stop: bool = False
 
     def __post_init__(self):
@@ -313,7 +352,7 @@ class HostLogWatcher:
                                     public=public, about=str(h.get("about") or ""),
                                     trusted=nets,
                                     burst=bool(h.get("burst", not public)),
-                                    max_established=int(h.get("max_established") or 0),
+                                    max_established=int(float(h.get("max_established") or 0)),
                                     tunnel_from=[str(x) for x in (h.get("tunnel_from") or [])],
                                     tunnel_names=[str(x) for x in (h.get("tunnel_names") or [])]))
         if self.enabled:
@@ -364,15 +403,18 @@ class HostLogWatcher:
         # of history and re-triaging it would page about logins from last week. Same rule
         # the router-log watermark follows.
         for h in self.watched:
-            await self._poll(h, prime=True)
+            await self._poll_safely(h, prime=True)
         while not self._stop:
             t0 = time.time()
             for h in self.watched:
-                try:
-                    await self._poll(h)
-                except Exception as e:                # never let the watcher die
-                    log.exception("host-log poll of %s failed: %s", h.ip, e)
+                await self._poll_safely(h)
             await asyncio.sleep(max(5.0, interval - (time.time() - t0)))
+
+    async def _poll_safely(self, h: _Host, prime: bool = False):
+        try:
+            await self._poll(h, prime=prime)
+        except Exception as e:                        # never let the watcher die
+            log.exception("host-log poll of %s failed: %s", h.ip, e)
 
     def stop(self):
         self._stop = True
@@ -399,36 +441,25 @@ class HostLogWatcher:
         argv += [f"{h.user}@{h.ip}", remote]
         return argv
 
-    async def _ssh(self, h: _Host, remote: str) -> Optional[str]:
+    async def _run(self, h: _Host, remote: str) -> tuple:
+        """(rc, out, err) of `remote` on the host; rc None = did not run. A changed host key is told
+        (hostkeys.py) and said in err's last line."""
         s = (self._cfg().get("ssh") or {})
-        try:
-            p = await asyncio.create_subprocess_exec(
-                *self._ssh_argv(h, remote),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        except FileNotFoundError:
-            h.ok, h.last_error = False, "ssh binary not found"
-            log.warning("host-log: ssh binary not found")
-            return None
-        try:
-            out, err = await asyncio.wait_for(
-                p.communicate(), timeout=float(s.get("command_timeout_s", 25)))
-        except asyncio.TimeoutError:
-            p.kill()
-            h.ok, h.last_error = False, "ssh timeout"
-            log.warning("host-log: %s timed out", h.ip)
-            return None
-        etext = err.decode(errors="replace")
-        hk = access.hostkey_change(etext) if p.returncode == 255 else None
-        if hk or p.returncode == 0:
+        rc, out, err = await _exec(self._ssh_argv(h, remote), float(s.get("command_timeout_s", 25)))
+        hk = access.hostkey_change(err) if rc == 255 else None
+        if hk:
+            err = err.rstrip("\n") + "\n" + access.hostkey_words(hk)
+        if hk or rc == 0:
             self._heard(h.ip, hk)
-        if p.returncode != 0:
-            h.ok = False
-            h.last_error = (access.hostkey_words(hk) if hk else
-                            (etext.strip().splitlines() or [""])[-1][:160])
-            log.warning("host-log: %s ssh rc=%s: %s", h.ip, p.returncode, h.last_error)
+        return rc, out, err
+
+    async def _ssh(self, h: _Host, remote: str) -> Optional[str]:
+        rc, out, err = await self._run(h, remote)
+        h.ok, h.last_error = rc == 0, "" if rc == 0 else _last(err)
+        if rc != 0:
+            log.warning("host-log: %s ssh rc=%s: %s", h.ip, rc, h.last_error)
             return None
-        h.ok, h.last_error = True, ""
-        return out.decode(errors="replace")
+        return out
 
     def _heard(self, ip: str, hk: Optional[dict]):
         if self.on_hostkey is not None:
@@ -453,10 +484,12 @@ class HostLogWatcher:
         if h.cursor:
             # --after-cursor is exact and survives rotation and clock changes, which
             # --since does not: the journal's own bookmark, not our guess at one.
-            sel = f"--after-cursor='{h.cursor}' -n {cap}"
+            sel = f"--after-cursor='{h.cursor}' -n {cap} {match}"
         else:
-            sel = "-n 1"          # priming: we want the cursor, not the history
-        jc = f"journalctl -o short-iso --no-pager --show-cursor {sel} {match} 2>/dev/null"
+            # priming: we want the cursor, not the history — of the journal's newest line, not of the
+            # newest one that matches, which a quiet host may not have
+            sel = "-n 1"
+        jc = f"journalctl -o short-iso --no-pager --show-cursor {sel} 2>/dev/null"
         if h.public:
             # Counted, not shown: lines, failed-password attempts, and the sources (first
             # IPv4 on the line). The cursor line passes through untouched. And where the host
@@ -469,12 +502,16 @@ class HostLogWatcher:
                   "s[substr($0, RSTART, RLENGTH)] = 1; next } { print } "
                   'END { printf "--- noise %d %d", n, a; k = 0; '
                   'for (i in s) { if (k++ < 500) printf " %s", i }; printf "\\n" }\'')
+        if not h.cursor:
+            # a login that may not read the journal gets its own lines and a hint: that is not a quiet host
+            jc += ('; echo "--- blind $(journalctl -n 1 2>&1 >/dev/null | grep -c -e \'not seeing messages\' '
+                   '-e \'insufficient permissions\' -e \'not found\')"')
         if not self._ccfg().get("enabled", True):
             return jc
         census = ("echo '--- conns ---'; "
                   "ss -Htn state established 2>/dev/null | wc -l; "
                   "ss -Htn state established 2>/dev/null "
-                  "| awk '{n=split($4,a,\":\"); print a[1]}' | sort -u | wc -l")
+                  "| awk '{sub(/:[0-9]+$/,\"\",$4); print $4}' | sort -u | wc -l")
         return f"{jc}; {census}"
 
     # --- one poll ----------------------------------------------------------
@@ -489,33 +526,13 @@ class HostLogWatcher:
         body, _, census = raw.partition("--- conns ---")
         self._read_census(h, census)
 
-        lines, cursor = [], None
-        for ln in body.splitlines():
-            t = ln.strip()
-            m = _CURSOR.match(t)
-            if m:
-                cursor = m.group("c")
-                continue
-            if t.startswith("--- self "):
-                addr = t[len("--- self "):].strip()
-                if addr:
-                    h.self_addrs = (h.self_addrs | {addr}) if len(h.self_addrs) < 20 else {addr}
-                    h.self_addr = addr
-                continue
-            if t.startswith("--- noise "):
-                if not prime:
-                    self._read_noise(h, t)
-                continue
-            # journalctl's own meta lines — '-- No entries --', '-- Boot ... --',
-            # '-- Reboot --'. Dropped: they are not log entries and '-- No entries --'
-            # arrives on every quiet poll, which would otherwise be a 'new line' forever.
-            # A reboot loses nothing by this: sshd's own 'Server listening on 0.0.0.0
-            # port 22' is in this same stream and is not on the routine list.
-            if not t or (t.startswith("-- ") and t.endswith("--")):
-                continue
-            lines.append(ln.rstrip())
-
+        lines, cursor, h.blind = self._parse(h, body, prime)
         if prime or h.cursor is None:
+            if h.blind:
+                h.ok, h.last_error = False, ("its journal cannot be read: its user needs the adm or "
+                                             "systemd-journal group (or it has no journalctl)")
+                log.warning("host-log: %s: %s", h.ip, h.last_error)
+                return
             h.cursor = cursor
             h.primed_at = h.primed_at or time.time()
             log.info("host-log: %s primed at cursor %s (%d historic line(s) skipped)",
@@ -533,9 +550,47 @@ class HostLogWatcher:
         self._burst_check(h, lines)
         await self._login_check(h, lines)
         self._check_census(h)
-        fresh = self._interesting(h, lines) if lines else []
-        if fresh:
-            self._consider_triage(h, fresh)
+        self._prune(h)
+        # The journal's cursor has moved: a line the owl cannot take now waits here, or it would
+        # never be read by anyone.
+        self._wait(h, self._interesting(h, lines))
+        if h.pending:
+            self._consider_triage(h)
+
+    def _parse(self, h: _Host, body: str, prime: bool) -> tuple:
+        """([journal lines], cursor, whether the journal cannot be read) of one answer."""
+        lines, cursor, blind = [], None, False
+        for ln in body.splitlines():
+            t = ln.strip()
+            m = _CURSOR.match(t)
+            if m:
+                cursor = m.group("c")
+            elif t.startswith("--- blind "):
+                blind = t.split()[-1] not in ("0", "blind")
+            elif t.startswith("--- self "):
+                addr = t[len("--- self "):].strip()
+                if addr:
+                    h.self_addrs = (h.self_addrs | {addr}) if len(h.self_addrs) < 20 else {addr}
+                    h.self_addr = addr
+            elif t.startswith("--- noise "):
+                if not prime:
+                    self._read_noise(h, t)
+            # journalctl's own meta lines — '-- No entries --', '-- Boot ... --',
+            # '-- Reboot --'. Dropped: they are not log entries and '-- No entries --'
+            # arrives on every quiet poll, which would otherwise be a 'new line' forever.
+            # A reboot loses nothing by this: sshd's own 'Server listening on 0.0.0.0
+            # port 22' is in this same stream and is not on the routine list.
+            elif t and not (t.startswith("-- ") and t.endswith("--")):
+                lines.append(ln.rstrip())
+        return lines, cursor, blind
+
+    @staticmethod
+    def _prune(h: _Host):
+        """What the rules remember, kept no longer than it is used."""
+        now = time.time()
+        h.covered = {k: v for k, v in list(h.covered.items())[-2000:] if now - v[0] < PENDING_S}
+        h.logins_told = {k: v for k, v in h.logins_told.items() if now - v < 86400}
+        h.burst_told = {k: v for k, v in h.burst_told.items() if now - v < 86400}
 
     def _read_census(self, h: _Host, census: str):
         nums = [int(x) for x in census.split() if x.strip().isdigit()]
@@ -593,65 +648,71 @@ class HostLogWatcher:
         or when it could not be checked, it is a 🔴."""
         if not h.public and not h.tunnel_from:
             return
-        now = time.time()
         for ln in lines:
-            m = _ACCEPTED.search(ln)
+            m = _ACCEPTED.match(self._msg(ln))
             if not m:
                 continue
-            method, user, src = m.group(1), m.group(2), m.group(3)
+            method, user, src = m.groups()
             tunnel = src in h.tunnel_from
             if not tunnel and (not h.public or self._trusted(h, src)):
                 continue
-            lm = _LINE.match(ln)
-            msg = lm.group("msg") if lm else ln
-            key = f"hostlog-login:{h.ip}:{src}"
-            page = (now - h.logins_told.get(src, 0.0)) >= 86400
             guarded = (await self._access(h)) if tunnel else None
-            names = ", ".join(h.tunnel_names) or "the Cloudflare Tunnel"
-            sev = "warning" if guarded else "critical"
-            if tunnel and guarded:
-                title = f"{user} logged in with a {method} through {names}, past Cloudflare Access"
-                advice = (f"If this was not you: change {user}'s password, check "
-                          f"~{user}/.ssh/authorized_keys and who your Access policy lets in.")
-            elif tunnel:
-                title = (f"{user} logged in with a {method} through the Cloudflare Tunnel — from the "
-                         f"internet, " + ("no Cloudflare Access in front" if guarded is False
-                                          else "Cloudflare Access could not be checked"))
-                advice = (f"If this was not you: change {user}'s password and check "
-                          f"~{user}/.ssh/authorized_keys.")
-            else:
-                title = f"{user} logged in with a {method} from {src} — not the network's own address, not a VPN peer"
+            self._tell_login(h, self._msg(ln), method, user, src, tunnel, guarded)
+
+    def _tell_login(self, h: _Host, msg: str, method: str, user: str, src: str, tunnel: bool,
+                    guarded: Optional[bool]):
+        """One such login: its row on the Security tab, and the page (once a source a day)."""
+        now = time.time()
+        key = f"hostlog-login:{h.ip}:{src}"
+        page = (now - h.logins_told.get(src, 0.0)) >= 86400
+        names = ", ".join(h.tunnel_names) or "the Cloudflare Tunnel"
+        sev = "warning" if guarded else "critical"
+        advice = (f"If this was not you: change {user}'s password and check "
+                  f"~{user}/.ssh/authorized_keys.")
+        if guarded:
+            title = f"{user} logged in with a {method} through {names}, past Cloudflare Access"
+            advice = (f"If this was not you: change {user}'s password, check "
+                      f"~{user}/.ssh/authorized_keys and who your Access policy lets in.")
+        elif tunnel:
+            title = (f"{user} logged in with a {method} through the Cloudflare Tunnel — from the "
+                     f"internet, " + ("no Cloudflare Access in front" if guarded is False
+                                      else "Cloudflare Access could not be checked"))
+        else:
+            title = f"{user} logged in with a {method} from {src} — not the network's own address, not a VPN peer"
+            if user == "root":
                 advice = ("If this was not you: change the root password and check "
                           "/root/.ssh/authorized_keys.")
-            item = None
-            if self.seclog is not None:
-                item = self.seclog.add(source=f"host log {h.name}", ip=h.ip, sev=sev, title=title,
-                                       detail=f"{msg.strip()}\n{advice}", by="rule", key=key, paged=page)
-            h.covered[msg] = (now, item, sev)
-            if not page:
-                log.info("host-log: %s login from %s (%s, %s) — already told today, on the "
-                         "Security tab only", h.ip, src, user, method)
-                continue
-            h.logins_told[src] = now
-            log.warning("host-log: %s LOGIN from %s %s (%s, %s)", h.ip,
-                        "untrusted" if not guarded else "the tunnel, past Cloudflare Access,",
-                        src, user, method)
-            who = f"{blabel(h.name, h.ip)}: <b>{_html(user)}</b> logged in with a <b>{_html(method)}</b>"
-            # the facts, one a line; the line of the log quoted as it is (a device's own words);
-            # the advice after a blank line (owner, 2026-11-20: readability)
-            if tunnel and guarded:
-                head = (f"🟡 <b>LOGIN THROUGH CLOUDFLARE ACCESS</b> {time.strftime('%H:%M:%S')}\n"
-                        f"{who} through <b>{_html(names)}</b>\n"
-                        f"Past the Cloudflare Access login (checked just now).\n")
+        item = None
+        if self.seclog is not None:
+            item = self.seclog.add(source=f"host log {h.name}", ip=h.ip, sev=sev, title=title,
+                                   detail=f"{msg.strip()}\n{advice}", by="rule", key=key, paged=page)
+        h.covered[msg] = (now, item, sev)
+        if not page:
+            log.info("host-log: %s login from %s (%s, %s) — already told today, on the "
+                     "Security tab only", h.ip, src, user, method)
+            return
+        h.logins_told[src] = now
+        log.warning("host-log: %s LOGIN from %s %s (%s, %s)", h.ip,
+                    "untrusted" if not guarded else "the tunnel, past Cloudflare Access,",
+                    src, user, method)
+        who = f"{blabel(h.name, h.ip)}: <b>{_html(user)}</b> logged in with a <b>{_html(method)}</b>"
+        # the facts, one a line; the line of the log quoted as it is (a device's own words);
+        # the advice after a blank line (owner, 2026-11-20: readability)
+        if guarded:
+            head = (f"🟡 <b>LOGIN THROUGH CLOUDFLARE ACCESS</b> {time.strftime('%H:%M:%S')}\n"
+                    f"{who} through <b>{_html(names)}</b>\n"
+                    f"Past the Cloudflare Access login (checked just now).\n")
+        else:
+            head = f"🔴 <b>LOGIN FROM AN UNKNOWN ADDRESS</b> {time.strftime('%H:%M:%S')}\n"
+            if tunnel:
+                head += (f"{who} through the <b>Cloudflare Tunnel</b> (seen as {_html(src)})\n"
+                         "From the INTERNET"
+                         + (", and Cloudflare Access is NOT in front of it (checked just now)"
+                            if guarded is False and h.tunnel_names else "") + ".\n")
             else:
-                head = (f"🔴 <b>LOGIN FROM AN UNKNOWN ADDRESS</b> {time.strftime('%H:%M:%S')}\n"
-                        + (f"{who} through the <b>Cloudflare Tunnel</b> (seen as {_html(src)})\n"
-                           "From the INTERNET"
-                           + (", and Cloudflare Access is NOT in front of it (checked just now)"
-                              if guarded is False and h.tunnel_names else "") + ".\n"
-                           if tunnel else f"{who} from <b>{_html(src)}</b>\n"
-                                          "Not the network's own address, not a VPN peer.\n"))
-            self.on_alert(head + f"<i>{_html(self._trim(msg))}</i>\n\n<i>{_html(advice)}</i>", key)
+                head += (f"{who} from <b>{_html(src)}</b>\n"
+                         "Not the network's own address, not a VPN peer.\n")
+        self.on_alert(head + f"<i>{_html(self._trim(msg))}</i>\n\n<i>{_html(advice)}</i>", key)
 
     async def _access(self, h: _Host) -> Optional[bool]:
         """Is Cloudflare Access in front of every name routed to this sshd — right now?
@@ -688,8 +749,10 @@ class HostLogWatcher:
         'Failed password for root from 10.8.0.5 port 41000' and the same line from another
         port are one recurring condition, not two findings. Without this a brute force
         would triage once per attempt, which is the per-edge spam the alert gate exists to
-        prevent; with it, the burst rule below is what notices the repetition."""
-        return _DIGITS.sub("#", msg)[:120]
+        prevent; with it, the burst rule below is what notices the repetition. A login that
+        succeeded keeps its address: from another one it is another event."""
+        m = _ACCEPTED.match(msg)
+        return (f"{m.group(3)} " if m else "") + _DIGITS.sub("#", msg)[:120]
 
     def _is_ours(self, msg: str, h: Optional[_Host] = None) -> bool:
         """Is this line lanowl's own SSH poll?
@@ -700,7 +763,7 @@ class HostLogWatcher:
         A public host sees us arrive from the network's public address instead (`self_addrs`,
         which it reports itself on every poll)."""
         addrs = {self.observer_ip} | (h.self_addrs if h is not None else set())
-        if not any(a and re.search(rf"\b{re.escape(a)}\b", msg) for a in addrs):
+        if last_addr(msg) not in addrs - {""}:
             return False
         users = {h.user} if h is not None else {x.user for x in self.hosts}
         return any(u and f" {u} " in f" {msg} " for u in users)
@@ -709,22 +772,19 @@ class HostLogWatcher:
         """Drop the hum and anything whose shape has already had its say."""
         out = []
         for ln in lines:
-            m = _LINE.match(ln)
-            msg = m.group("msg") if m else ln
-            if not msg or any(p in msg for p in _ROUTINE) or self._is_ours(ln, h):
-                continue
-            shape = self._shape(msg)
-            if shape in h._shapes:
-                continue
-            out.append(ln)
+            msg = self._msg(ln)
+            if msg and not any(p in msg for p in _ROUTINE) and not self._is_ours(ln, h) \
+                    and self._shape(msg) not in h._shapes:
+                out.append(ln)
         return out
 
     # --- deterministic rules ----------------------------------------------
     def _burst_check(self, h: _Host, lines: list):
         """Page on a run of failed authentications, without asking the model.
 
-        This is the rule the LLM triage is explicitly NOT the safety net for. Counted per
-        source address so one fat-fingered password from the owner's laptop can never add
+        This is the rule the LLM triage is explicitly NOT the safety net for. Attempts are
+        counted, not lines (_attempts), and per source address: a fat-fingered password from
+        the owner's laptop can never add
         up with a scan from somewhere else, and re-armed only after `repeat_s` so a scanner
         that hammers for an hour still costs one message — the rule."""
         b = self._bcfg()
@@ -734,22 +794,18 @@ class HostLogWatcher:
         need = int(b.get("fail_attempts", 8))
         now = time.time()
         for ln in lines:
-            m = _LINE.match(ln)
-            msg = m.group("msg") if m else ln
-            if self._is_ours(ln, h) or not any(k in msg for k in _FAIL_MARKS):
-                continue
-            src = (_IPV4.findall(msg) or ["?"])[-1]
-            h.fails.append((now, src, msg))
+            msg = self._msg(ln)
+            if any(k in msg for k in _FAIL_MARKS) and not self._is_ours(ln, h):
+                h.fails.append((now, last_addr(ln), msg))
         h.fails = [f for f in h.fails if (now - f[0]) <= window]
-        if not h.fails:
-            return
 
         by_src: dict = {}
         for t, src, msg in h.fails:
             by_src.setdefault(src, []).append(msg)
         repeat = float(b.get("repeat_s", 3600))
         for src, msgs in by_src.items():
-            if len(msgs) < need:
+            n = self._attempts(msgs)
+            if n < need:
                 continue
             if (now - h.burst_told.get(src, 0.0)) < repeat:
                 continue
@@ -757,21 +813,36 @@ class HostLogWatcher:
             users = sorted({u for u in (self._user_of(m) for m in msgs) if u})[:5]
             who = f" (users: {', '.join(users)})" if users else ""
             mins = max(1, round(window / 60))
-            log.warning("host-log: %d failed auths on %s from %s", len(msgs), h.ip, src)
-            key = f"hostlog-burst:{h.ip}:{src}"
+            log.warning("host-log: %d failed auths on %s from %s", n, h.ip, src or "itself")
+            # no address on the line: sudo, su or its console
+            where = f"from {src}" if src else "on the machine itself"
+            where_b = f"from <b>{_html(src)}</b>" if src else "<b>on the machine itself</b>"
+            key = f"hostlog-burst:{h.ip}:{src or 'local'}"
             item = None
             if self.seclog is not None:
                 item = self.seclog.add(
                     source=f"host log {h.name}", ip=h.ip, sev="critical", by="rule", key=key,
-                    title=f"{len(msgs)} failed logins from {src} in {mins} min{who}",
+                    title=f"{n} failed logins {where} in {mins} min{who}",
                     detail=msgs[-1].strip())
             for x in msgs:
                 h.covered[x] = (now, item, "critical")
             self.on_alert(
                 f"🔴 <b>FAILED LOGINS</b> {time.strftime('%H:%M:%S')}\n"
-                f"{blabel(h.name, h.ip)}: {plural(len(msgs), 'failed login')} from <b>{_html(src)}</b> "
+                f"{blabel(h.name, h.ip)}: {plural(n, 'failed login')} {where_b} "
                 f"in the last {mins} min{_html(who)}\n"
                 f"<i>{_html(self._trim(msgs[-1]))}</i>", key)
+
+    @classmethod
+    def _rank(cls, ln: str) -> int:
+        """0 a login that went through, 1 any other line, 2 a failed login: which the owl reads first."""
+        msg = cls._msg(ln)
+        return 0 if _ACCEPTED.match(msg) else 2 if any(k in msg for k in _FAIL_MARKS) else 1
+
+    @staticmethod
+    def _attempts(msgs: list) -> int:
+        """How many tries these lines are. One try writes up to four of them ("Invalid user", PAM's,
+        "Failed password", "Connection closed"), each at most once: the most frequent says it."""
+        return max(Counter(k for m in msgs for k in _FAIL_MARKS if k in m).values(), default=0)
 
     @staticmethod
     def _msg(ln: str) -> str:
@@ -782,7 +853,7 @@ class HostLogWatcher:
     def _user_of(msg: str) -> str:
         # 'Invalid user x from', 'Failed password for (invalid user) x', and sshd's own
         # 'Connection closed by invalid user x'
-        m = re.search(r"(?:[Ii]nvalid user|for(?: invalid user)?)\s+(\S+)", msg)
+        m = re.search(r"(?:[Ii]nvalid user|for user|for(?: invalid user)?)\s+(\S+)", msg)
         u = m.group(1) if m else ""
         return "" if u in ("password", "publickey", "keyboard-interactive") else u
 
@@ -831,14 +902,36 @@ class HostLogWatcher:
             f"hostlog-conns:{h.ip}")
 
     # --- LLM triage --------------------------------------------------------
-    def _consider_triage(self, h: _Host, lines: list):
-        """Rate-limited hand-off of the leftover lines to the model.
+    def _wait(self, h: _Host, fresh: list):
+        """Add these lines to the ones waiting for the owl. A shape it judged meanwhile, and what is
+        a day old, no longer waits; over PENDING_MAX, one line a shape is kept, by _rank:
+        whoever knocks chooses how many lines that writes."""
+        now = time.time()
+        rows = [r for r in h.pending if now - r[0] < PENDING_S
+                and self._shape(self._msg(r[1])) not in h._shapes] + [(now, ln) for ln in fresh]
+        if len(rows) > PENDING_MAX:
+            rows = list({self._shape(self._msg(r[1])): r for r in rows}.values())
+            rows = sorted(sorted(rows, key=lambda r: -self._rank(r[1]))[-PENDING_MAX:], key=lambda r: r[0])
+        h.pending = rows
 
-        The shape memo is only written once a triage actually starts: lines skipped because
-        the model was busy stay unexplained and are offered again on the next poll, exactly
-        as the router's separate triage watermark does."""
+    def _batch(self, h: _Host, n: int) -> list:
+        """At most `n` of the waiting lines, in their order: one of each shape first, so a line
+        written a hundred times does not take the place of the one written once, by _rank."""
+        first, more, seen = [], [], set()
+        for i, (_, ln) in enumerate(h.pending):
+            shape = self._shape(self._msg(ln))
+            (more if shape in seen else first).append(i)
+            seen.add(shape)
+        first = sorted(first, key=lambda i: self._rank(h.pending[i][1]))[:n]
+        room = n - len(first)
+        return [h.pending[i] for i in sorted(first + (more[-room:] if room else []))]
+
+    def _consider_triage(self, h: _Host):
+        """Rate-limited hand-off of the waiting lines to the model. Busy, or in the pause after its
+        last read: they stay waiting for a later poll."""
         if self.agent is None or (self.model_on is not None and not self.model_on()):
-            return                                    # none, or switched off (Lanowl.set_model)
+            h.pending = []                            # none, or switched off (Lanowl.set_model): as on
+            return                                    # the router's log, the hours off are not replayed
         t = self._tcfg()
         if not t.get("enabled", True):
             return
@@ -848,22 +941,18 @@ class HostLogWatcher:
         if (time.time() - h.last_triage) < float(t.get("cooldown_s", 900)):
             return
         if self.llm_busy is not None and self.llm_busy():
-            # The hourly audit has the model. Don't queue behind it — the cursor has already
-            # moved, but the shape memo has not, so nothing is lost that a later poll of the
-            # same condition would not raise again.
             log.debug("host-log triage deferred: an LLM audit is running")
             return
 
-        batch = lines[-int(t.get("max_lines", 40)):]
-        for ln in batch:
-            m = _LINE.match(ln)
-            h._shapes.add(self._shape(m.group("msg") if m else ln))
-        if len(h._shapes) > 500:                      # keep the memo bounded
-            h._shapes = set(list(h._shapes)[-250:])
-
-        self._last_triage = h.last_triage = time.time()
-        log.info("host-log triage: %d new line(s) from %s -> LLM", len(batch), h.ip)
-        self._triage_task = asyncio.ensure_future(self._run_triage(h, batch))
+        rows = self._batch(h, int(t.get("max_lines", 40)))
+        for _, ln in rows:
+            h._shapes[self._shape(self._msg(ln))] = None
+        if len(h._shapes) > 500:                      # keep the memo bounded: the oldest go
+            h._shapes = dict.fromkeys(list(h._shapes)[-250:])
+        self._wait(h, [])                             # what is asked now no longer waits
+        h.last_triage = time.time()
+        log.info("host-log triage: %d new line(s) from %s -> LLM", len(rows), h.ip)
+        self._triage_task = asyncio.ensure_future(self._run_triage(h, rows))
 
     def _context(self, h: _Host) -> str:
         bits = []
@@ -908,7 +997,17 @@ class HostLogWatcher:
         if h is not None:
             h.own_runs = [r for r in h.own_runs if time.time() - r[1] < 7200][-4:] + [(start, end, what)]
 
-    async def _run_triage(self, h: _Host, batch: list):
+    async def _run_triage(self, h: _Host, rows: list):
+        verdict = await self._ask(h, [mask_log(ln) for _, ln in rows])
+        if not verdict:
+            # not judged: they wait again, and are asked after the pause
+            for _, ln in rows:
+                h._shapes.pop(self._shape(self._msg(ln)), None)
+            h.pending = rows + h.pending
+            return
+        self._judged(h, [ln for _, ln in rows], verdict)
+
+    async def _ask(self, h: _Host, batch: list) -> Optional[dict]:
         t = self._tcfg()
         # Context first, evidence second: a model that meets the lines before the note has
         # usually made up its mind by the time it reads it. Same ordering as the router's.
@@ -924,41 +1023,40 @@ class HostLogWatcher:
                 timeout_s=float(t.get("timeout_s", 90)), call=CALL_SUMMARY)
         except Exception as e:
             log.warning("host-log triage failed: %s", e)
-            return
+            return None
         if not verdict:
             log.info("host-log triage: no usable verdict")
-            return
+        return verdict
+
+    def _judged(self, h: _Host, batch: list, verdict: dict):
+        """A verdict: kept for the dashboard, and a problem told."""
+        problem, sev = verdict_problem(verdict), verdict_severity(verdict)
+        said = str(verdict.get("summary") or "").strip()
+        detail = str(verdict.get("detail") or "").strip()
         f = {"ts": time.time(), "source": f"host log {h.name}", "lines": len(batch),
-             "problem": bool(verdict.get("problem")),
-             "kind": verdict_kind(verdict, "security"),
-             "severity": str(verdict.get("severity", "info")).lower(),
-             "summary": str(verdict.get("summary", ""))[:200],
+             "problem": problem, "kind": verdict_kind(verdict, "security"), "severity": sev,
+             "summary": said[:200],
              # whole: cut at 300 it loses its last sentence on the dashboard
-             "detail": str(verdict.get("detail", ""))[:1500],
+             "detail": detail[:1500],
              # what it read, word for word: a verdict of "fine" can be checked against it
-             "log": kept_lines(batch)}
+             "log": kept_lines([mask_log(ln) for ln in batch])}
         self.findings = (self.findings + [f])[-30:]
         if self.on_event is not None:
             try:
                 self.on_event("finding", None, json.dumps(f, ensure_ascii=False), None)
             except Exception:
                 pass
-        if not verdict.get("problem"):
-            log.info("host-log triage: nothing worth reporting (%s)",
-                     str(verdict.get("summary", ""))[:80])
+        if not problem:
+            log.info("host-log triage: nothing worth reporting (%s)", said[:80])
             return
 
-        sev = str(verdict.get("severity", "warning")).lower()
-        summary = str(verdict.get("summary", "")).strip() or "unusual activity in the host log"
-        detail = str(verdict.get("detail", "")).strip()
+        summary = said or "unusual activity in the host log"
         log.warning("host-log triage: %s — %s (%s)", sev.upper(), summary, h.ip)
-        notify = sev in (t.get("notify_severities") or ["critical", "warning"])
+        notify = sev in (self._tcfg().get("notify_severities") or ["critical", "warning"])
         # One login, one message (not the rule's 🔴 and this 🟡 seconds apart about the
         # same line). When a rule already paged for any of these lines, the model's
         # words go on the rule's row; only a verdict WORSE than that page is sent as well.
-        now = time.time()
-        h.covered = {k: v for k, v in h.covered.items() if now - v[0] < 3600}
-        hits = [h.covered[m] for m in (self._msg(ln) for ln in batch) if m in h.covered]
+        hits = [h.covered[m] for m in map(self._msg, batch) if m in h.covered]
         if hits:
             top = max(hits, key=lambda x: rank(x[2]))
             if self.seclog is not None and top[1]:
@@ -975,7 +1073,6 @@ class HostLogWatcher:
             return                                    # logged and on the dashboard, but quiet
         emoji = {"critical": "🔴", "warning": "🟡"}.get(sev, "⚪")
         # the owl's one text under its mark; the evidence stays on the dashboard (wanwatch.py)
-        said = str(verdict.get("summary", "")).strip()
         self.on_alert(f"{emoji} <b>HOST LOG</b> {time.strftime('%H:%M:%S')} — {blabel(h.name, h.ip)}\n\n"
                       + (f"🦉 {_html(summary)}" if said else _html(summary))
                       + f"\n<i>from {plural(len(batch), 'new log line')}</i>",
@@ -1032,24 +1129,12 @@ class HostLogWatcher:
             cmd += f" | grep -F -i -e {shlex.quote(search)}"
         # a few spare for lanowl's own logins, dropped below
         cmd += f" | tail -n {limit + 20}; true"
-        s = (self._cfg().get("ssh") or {})
-        try:
-            p = await asyncio.create_subprocess_exec(
-                *self._ssh_argv(h, cmd), stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE)
-            out, err = await asyncio.wait_for(
-                p.communicate(), timeout=float(s.get("command_timeout_s", 25)))
-        except FileNotFoundError:
-            return {"error": "ssh is not installed here"}
-        except asyncio.TimeoutError:
-            p.kill()
-            return {"error": f"reading {h.name}'s log timed out"}
-        if p.returncode != 0:
-            return {"error": f"could not read {h.name}'s log: "
-                             + ((err.decode(errors='replace').strip().splitlines() or ['?'])[-1][:160])}
-        lines = [ln for ln in out.decode(errors="replace").splitlines()
+        rc, out, err = await self._run(h, cmd)
+        if rc != 0:
+            return {"error": f"could not read {h.name}'s log: {_last(err)}"}
+        lines = [ln for ln in out.splitlines()
                  if ln.strip() and not ln.startswith("-- ") and not self._is_ours(ln, h)]
-        lines = [_local_ts(ln)[:240] for ln in lines[-limit:]]
+        lines = [_local_ts(mask_log(ln))[:240] for ln in lines[-limit:]]
         return {"host": f"{h.name} ({h.ip})", "window": f"last {mins / 60:g}h",
                 "unit": unit or "all", "search": search or None,
                 "noise": ("included" if noise or not h.public else
@@ -1060,3 +1145,7 @@ class HostLogWatcher:
                          else f"the last {len(lines)} matching lines, oldest first"
                          + (" (there may be more: raise limit or narrow the search)"
                             if len(lines) == limit else ""))}
+
+
+def _last(text: str) -> str:
+    return ((text or "").strip().splitlines() or ["no answer"])[-1][:160]

@@ -288,7 +288,14 @@ class Connection:
                 else:
                     p.future.set_result(p.rows)
         elif p.on_end is not None:
-            p.on_end(p.error or "the router ended the command")
+            self._ended(p, p.error or "the router ended the command")
+
+    @staticmethod
+    def _ended(p: _Pending, why: str):
+        try:
+            p.on_end(why)
+        except Exception:                      # a consumer's bug must not end the socket
+            log.exception("router API: stream end handler failed")
 
     def _fail_all(self, why: str):
         if not self.closed:
@@ -298,10 +305,7 @@ class Connection:
             if p.future is not None and not p.future.done():
                 p.future.set_exception(ApiDown(why))
             elif p.on_end is not None:
-                try:
-                    p.on_end(why)
-                except Exception:
-                    log.exception("router API: stream end handler failed")
+                self._ended(p, why)
         try:
             self._w.close()
         except Exception:
@@ -332,6 +336,7 @@ def _keepalive(sock):
 # --- the kept connection + REST fallback --------------------------------------------------
 class Router:
     """The main router, read over the API when it is up and over REST when it is not."""
+    FOLLOW_AGAIN_S = 300        # a follow the router ended by itself is asked for again after this long
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -358,6 +363,7 @@ class Router:
         self._stopped = False
         self._follows: dict = {}         # name -> (cmd, attrs, on_row, on_state)
         self._follow_tags: dict = {}     # name -> tag on the current connection
+        self._follow_ended: dict = {}    # name -> when it stopped
 
         # what the dashboard and the log can say about it
         self.connects = 0
@@ -493,6 +499,7 @@ class Router:
                         await c.call("/system/identity/print", timeout_s=self.timeout_s)
                         if time.time() - self.connected_since >= 60:
                             self._backoff = 0.0      # it has stayed up: the next loss starts afresh
+                        self._refollow(c)
                     except Exception as e:
                         self._drop(c, f"heartbeat failed: {type(e).__name__} {e}".strip())
                 if not self.up:
@@ -530,12 +537,21 @@ class Router:
         else:
             on_state(False, "router API disabled")
 
+    def _refollow(self, c: Connection):
+        """Take up again what the router ended while the connection stayed: nothing else would,
+        until the next reconnect."""
+        for name in self._follows:
+            if name not in self._follow_tags and not c.closed \
+                    and time.time() - self._follow_ended.get(name, 0.0) >= self.FOLLOW_AGAIN_S:
+                self._subscribe(c, name)
+
     def _subscribe(self, c: Connection, name: str):
         cmd, attrs, on_row, on_state = self._follows[name]
 
         def ended(why):
             if self._follow_tags.get(name) == tag:
                 self._follow_tags.pop(name, None)
+            self._follow_ended[name] = time.time()
             log.info("router API: follow %s stopped (%s)", name, why)
             on_state(False, str(why or "stopped"))
 

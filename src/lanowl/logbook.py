@@ -76,9 +76,9 @@ def main():
     ap.add_argument("--db", default=None, help="sqlite file (default: state.db_path)")
     args = ap.parse_args()
 
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cfg = load_config(args.config or os.path.join(here, "config.yaml"))
-    inv = load_inventory(args.inventory or os.path.join(here, "inventory.yaml"))
+    # the same files lanowl reads (main.py)
+    cfg = load_config(args.config or os.environ.get("LANOWL_CONFIG") or "config.yaml")
+    inv = load_inventory(args.inventory or os.environ.get("LANOWL_INVENTORY") or "inventory.yaml")
     db = args.db or cfg.get("state", {}).get("db_path", "lanowl_state.sqlite")
     if not os.path.exists(db):      # StateStore would quietly create an empty one
         sys.exit(f"no history at {os.path.abspath(db)} — run from lanowl's state "
