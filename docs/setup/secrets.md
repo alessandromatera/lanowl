@@ -23,6 +23,10 @@ and the file as it was is kept in lanowl's state (mode 600, the last 30 versions
 put it back. A value set in the environment (`LANOWL_TG_TOKEN`, below) is not changed from
 the page: it says where it comes from.
 
+The page never shows a password, but a logged-in browser can have lanowl use one: a login given
+to a device, or tried on one, is sent to that device's address. Keep the dashboard's sessions
+to devices you hold.
+
 Those kept versions hold the secrets too: whoever backs up lanowl's state volume backs them up.
 
 The page sends a typed password to lanowl once, over the dashboard's connection: plain HTTP

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
-from .model import Inventory, model_cfg, model_name, router_host
+from .model import Inventory, in_loop, model_cfg, model_name, router_host
 from .sweep import OLLAMA_KEY, Snapshot
 
 # device criticality -> issue severity when that device is down
@@ -109,7 +109,8 @@ def shadowed_ips(snapshot: Snapshot, down_ips: set) -> dict:
     one sweep before its parent must not slip out as an issue of its own for that sweep.
     `wan` is the sweep's own verdict (which the WAN watcher already overrides).
 
-    Only a down device is ever shadowed; a remote site that answers is judged on its own.
+    Only a down device is ever shadowed; a remote site that answers is judged on its own. Two
+    devices written behind each other, or one behind itself, explain nothing: each is told.
     The parent's issue stands, and names what went dark with it."""
     parents = {d.ip: str(d.attrs.get("depends_on") or "") for d in snapshot.devices
                if (d.attrs or {}).get("depends_on")}
@@ -124,7 +125,7 @@ def shadowed_ips(snapshot: Snapshot, down_ips: set) -> dict:
         if parent == "wan":
             if not snapshot.wan_ok:
                 out[d.ip] = "wan"
-        elif parent in down_ips or raw_up.get(parent) is False:
+        elif (parent in down_ips or raw_up.get(parent) is False) and not in_loop(d.ip, parents):
             out[d.ip] = parent
     return out
 

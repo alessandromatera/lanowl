@@ -281,6 +281,18 @@ def num(v, default, cast=float):
         return cast(default)
 
 
+def in_loop(ip: str, parents: dict) -> bool:
+    """Is a device behind itself — `depends_on` its own address, or one that is behind it in turn?
+    `parents`: {ip: what it is reached through}."""
+    seen, at = set(), parents.get(ip)
+    while at and at not in seen:
+        if at == ip:
+            return True
+        seen.add(at)
+        at = parents.get(at)
+    return False
+
+
 def _address(ip):
     """An address, or None for what is not one."""
     try:

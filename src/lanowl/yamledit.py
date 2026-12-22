@@ -32,6 +32,8 @@ class EditError(Exception):
 
 COMMENT_COL = 36           # where a new key's comment starts, as in the example files
 _PLAIN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/@+]*$")
+# what YAML reads as a line's end or refuses, though JSON writes it bare
+_ESCAPED = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]")
 
 
 # --- the data side: what the file must say afterwards -----------------------------------
@@ -39,54 +41,65 @@ def load(text: str):
     return yaml.safe_load(text) if text.strip() else None
 
 
+def not_yaml(e: Exception) -> str:
+    """Where a file stops being YAML, for the page, Telegram and the log: never the parser's own
+    words, which quote the line — in secrets.yaml, the password on it."""
+    mark = getattr(e, "problem_mark", None)
+    return (f"line {mark.line + 1}: " if mark else "") + "not valid YAML"
+
+
 def expected(data, ops: list):
     """The data with the operations applied — what the edited text must parse to."""
     d = copy.deepcopy(data) if data is not None else {}
     for op in ops:
         path, kind = list(op["path"]), op["op"]
-        if kind in ("set", "del"):
-            parent = d
-            for k in path[:-1]:
-                nxt = parent[k] if isinstance(parent, list) else parent.get(k)
-                if nxt is None:
-                    if kind == "del":
-                        parent = None
-                        break
-                    nxt = {}
-                    parent[k] = nxt
-                parent = nxt
-            if parent is None:
-                continue
-            if kind == "set":
-                parent[path[-1]] = copy.deepcopy(op["value"])
-            elif isinstance(parent, dict):
+        if kind == "set":
+            parent = _dget(d, path[:-1], make=True)
+            if parent is None:                        # inside a list's empty item
+                raise EditError(f"{_dots(path[:-1])} is empty")
+            _dget(parent, path[-1:], path)            # a place that can hold it, or EditError
+            parent[path[-1]] = copy.deepcopy(op["value"])
+        elif kind == "del":
+            parent = _dget(d, path[:-1])
+            if isinstance(parent, dict):
                 parent.pop(path[-1], None)
         elif kind == "insert":
             lst = _dget(d, path)
             if lst is None:
-                lst = []
-                _dset(d, path, lst)
-            i = op.get("index", len(lst))
+                lst = _dget(d, path[:-1], make=True)[path[-1]] = []
+            if not isinstance(lst, list):
+                raise EditError(f"{_dots(path)} is not a list")
+            i = op.get("index")
             lst.insert(len(lst) if i is None else i, copy.deepcopy(op["value"]))
         elif kind == "remove":
-            _dget(d, path[:-1]).pop(path[-1])
+            lst = _dget(d, path[:-1])
+            if not isinstance(lst, list) or not isinstance(path[-1], int) or not 0 <= path[-1] < len(lst):
+                raise EditError(f"{_dots(path[:-1])} has no such item")
+            lst.pop(path[-1])
         else:
             raise EditError(f"unknown operation {kind!r}")
     return d
 
 
-def _dget(d, path):
-    for k in path:
-        if d is None:
+def _dots(path) -> str:
+    return ".".join(map(str, path)) or "the file"
+
+
+def _dget(d, path, whole=None, make: bool = False):
+    """The value at `path`, None when it is not there; EditError where something on the way is
+    neither a section nor a list that has the item. `make`: the sections missing are made."""
+    for i, k in enumerate(path):
+        if isinstance(d, dict):
+            if make and d.get(k) is None:
+                d[k] = {}
+            d = d.get(k)
+        elif isinstance(d, list) and isinstance(k, int) and 0 <= k < len(d):
+            d = d[k]
+        elif d is None:
             return None
-        d = d[k] if isinstance(d, list) else d.get(k)
+        else:
+            raise EditError(f"{_dots((whole or path)[:len(whole or path) - len(path) + i])} is not a section")
     return d
-
-
-def _dset(d, path, v):
-    for k in path[:-1]:
-        d = d.setdefault(k, {}) if isinstance(d, dict) else d[k]
-    d[path[-1]] = v
 
 
 # --- rendering values --------------------------------------------------------------------
@@ -105,15 +118,15 @@ def scalar(v, style: Optional[str] = None) -> str:
         s = repr(v)
         return s.replace("e", ".0e") if "e" in s and "." not in s else s
     s = str(v)
-    if style == "'":
+    if style == "'" and not _ESCAPED.search(s):
         return "'" + s.replace("'", "''") + "'"
     if style is None and _PLAIN.match(s):
         try:
             if yaml.safe_load(s) == s:
                 return s
-        except yaml.YAMLError:
+        except (yaml.YAMLError, ValueError):
             pass
-    return json.dumps(s, ensure_ascii=False)
+    return _ESCAPED.sub(lambda m: f"\\u{ord(m[0]):04x}", json.dumps(s, ensure_ascii=False))
 
 
 def flow(v, style: Optional[str] = None) -> str:
@@ -186,7 +199,7 @@ def _compose(text: str):
     try:
         return yaml.compose(text, Loader=yaml.SafeLoader) if text.strip() else None
     except yaml.YAMLError as e:
-        raise EditError(f"the file does not parse: {e}") from None
+        raise EditError(f"the file does not parse ({not_yaml(e)})") from None
 
 
 def _child(node, key):
@@ -288,7 +301,8 @@ class _Editor:
         trail = self._walk(path)
         if len(trail) == len(path):
             k, v = trail[-1]
-            self._replace(path, k, v, value)
+            in_flow = any(getattr(n, "flow_style", False) for _, n in trail[:-1])
+            self._replace(k, v, value, in_flow)
             return
         # the deepest part that exists gets the rest as a new key
         have = len(trail)
@@ -304,7 +318,7 @@ class _Editor:
         elif isinstance(parent, MappingNode):
             self._insert_key(parent, rest[0], nested, path[:have])
         else:
-            raise EditError(f"{'.'.join(map(str, path[:have]))} is not a section")
+            raise EditError(f"{_dots(path[:have])} is not a section")
 
     def delete(self, path):
         trail = self._walk(path)
@@ -325,7 +339,7 @@ class _Editor:
             return
         start = _bol(self.text, k.start_mark.index)
         if self.text[start:k.start_mark.index].strip():
-            raise EditError(f"{'.'.join(map(str, path))} starts a list item and cannot be removed alone")
+            raise EditError(f"{_dots(path)} starts a list item and cannot be removed alone")
         self._splice(start, _after_line(self.text, _end(v)), "")
 
     def insert(self, path, index, value):
@@ -352,7 +366,7 @@ class _Editor:
                 self._splice(eol, eol, "\n" + "\n".join(lines))
             return
         if not isinstance(seq, SequenceNode):
-            raise EditError(f"{'.'.join(map(str, path))} is not a list")
+            raise EditError(f"{_dots(path)} is not a list")
         n = len(seq.value)
         i = n if index is None else max(0, min(int(index), n))
         st = _style(seq) or self.new_style
@@ -421,9 +435,17 @@ class _Editor:
             return
         self._splice(a, b, s)
 
-    def _replace(self, path, k, v, value):
+    def _gap(self, k, v) -> str:
+        """What a value needs before it where the key is there and its value is not: `key:` ends
+        at the colon, and a bare `{key}` has no colon either."""
+        a = v.start_mark.index
+        if a != v.end_mark.index or a == 0 or self.text[a - 1] in " \n":
+            return ""
+        return ": " if k is not None and k.end_mark.index == a else " "
+
+    def _replace(self, k, v, value, in_flow: bool):
         st = _style(v)
-        if isinstance(value, str) and "\n" in value.strip("\n"):
+        if isinstance(value, str) and "\n" in value.strip("\n") and not in_flow:
             self._literal(k, v, value)
             return
         inline = isinstance(v, ScalarNode) and v.style not in ("|", ">") or \
@@ -434,7 +456,7 @@ class _Editor:
             self._splice(v.start_mark.index, end, flow(value, '"') + nl)
             return
         if inline:
-            self._inline(v.start_mark.index, v.end_mark.index, flow_like(v, value, self.new_style))
+            self._inline(v.start_mark.index, v.end_mark.index, self._gap(k, v) + flow_like(v, value, self.new_style))
             return
         # a block collection
         if isinstance(value, (dict, list)) and value and k is not None:
@@ -467,7 +489,7 @@ class _Editor:
         eol = _eol(self.text, v.end_mark.index)
         rest = self.text[v.end_mark.index:eol]
         cm = rest.strip() if rest.strip().startswith("#") else ""
-        self._splice(v.start_mark.index, eol, ind + ("  " + cm if cm else "") + "\n" + body)
+        self._splice(v.start_mark.index, eol, self._gap(k, v) + ind + ("  " + cm if cm else "") + "\n" + body)
 
     def _line(self, key, value, path, col: int) -> list:
         """A new `key: value` at `col`, as lines; a comment from the example on the first."""
@@ -648,8 +670,8 @@ def apply(text: str, ops: list, order: Optional[Callable] = None, comment: Optio
     (inventory.yaml). EditError if the result would not be exactly the change."""
     try:
         before = load(text)
-    except yaml.YAMLError as e:
-        raise EditError(f"the file does not parse: {e}") from None
+    except Exception as e:      # not only YAMLError: a date that is none is a ValueError, `!!bool x` a KeyError
+        raise EditError(f"the file does not parse ({not_yaml(e)})") from None
     want = expected(before, ops)
     ed = _Editor(text, order, comment, quoted, new_style)
     for op in _fine(text, ops):
@@ -664,8 +686,8 @@ def apply(text: str, ops: list, order: Optional[Callable] = None, comment: Optio
             ed.remove(path)
     try:
         got = load(ed.text)
-    except yaml.YAMLError as e:
-        raise EditError(f"the edit would break the file: {e}") from None
+    except Exception as e:
+        raise EditError(f"the edit would break the file ({not_yaml(e)})") from None
     if (got or {}) != (want or {}):
         raise EditError("the edit would not come out exactly as asked")
     return ed.text

@@ -33,16 +33,20 @@ the file was writable and is not now, and asks for the container to be restarted
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import html
+import json
 import logging
 import os
 import re
 import time
 from typing import Optional
 
+import yaml
+
 from . import access, schema
-from .yamledit import EditError, apply, expected, load
+from .yamledit import EditError, apply, expected, load, not_yaml
 
 log = logging.getLogger("lanowl.settings")
 
@@ -63,18 +67,35 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+def parsed(text: str) -> tuple:
+    """(a file's sections, "") — or ({}, where it is broken): one edited by hand into something
+    YAML cannot read must not close Settings, where its older versions are."""
+    try:
+        raw = load(text)
+    except Exception as e:           # YAMLError, or ValueError for a date that is none (2026-99-99)
+        return {}, not_yaml(e)
+    if raw is not None and not isinstance(raw, dict):
+        return {}, "not a file of `section:` lines"
+    return raw or {}, ""
+
+
 def running_digest(name: str, text: str) -> str:
     """What a restart would change: the file's values, without the ones lanowl takes up as
     soon as they are saved — the dashboard's password (login.py) — and without its comments.
     A file YAML cannot read counts by its text."""
-    import json
-    try:
-        raw = load(text)
-    except Exception:
+    raw, err = parsed(text)
+    if err:
         return digest(text)
-    if name == "config" and isinstance(raw, dict) and isinstance(raw.get("web"), dict):
+    if name == "config" and isinstance(raw.get("web"), dict):
         raw = {**raw, "web": {k: v for k, v in raw["web"].items() if k != "password_hash"}}
-    return digest(json.dumps(raw, sort_keys=True, default=str))
+    return digest(json.dumps(_worded(raw), sort_keys=True, default=str))
+
+
+def _worded(v):
+    """The same data with every key a word: `1:` beside `office:` cannot be sorted otherwise."""
+    if isinstance(v, dict):
+        return {str(k): _worded(x) for k, x in v.items()}
+    return [_worded(x) for x in v] if isinstance(v, list) else v
 
 
 class ConfigFile:
@@ -89,6 +110,10 @@ class ConfigFile:
                 return f.read()
         except FileNotFoundError:
             return ""
+
+    def data(self) -> dict:
+        """Its sections; {} when it does not parse."""
+        return parsed(self.read())[0]
 
     def status(self) -> dict:
         """{"exists", "writable", "why"}: why is "", "missing", "replaced" (renamed over on
@@ -108,24 +133,40 @@ class ConfigFile:
         return {"exists": True, "writable": True, "why": ""}
 
     def write(self, text: str):
-        """In place: the same file, its owner and mode kept — never a rename."""
+        """In place: the same file, its owner, mode and line ends kept — never a rename. A write
+        that fails half way (a full disk) puts the old text back before it says so."""
+        with open(self.path, "rb") as f:
+            old = f.read()
         data = text.encode("utf-8")
+        if b"\r\n" in old and old.count(b"\r\n") == old.count(b"\n"):
+            data = data.replace(b"\n", b"\r\n")
         fd = os.open(self.path, os.O_WRONLY)
         try:
-            view, n = memoryview(data), 0
-            while n < len(data):
-                n += os.write(fd, view[n:])
-            os.ftruncate(fd, len(data))
-            os.fsync(fd)
+            try:
+                self._put(fd, data)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    self._put(fd, old)
+                raise
         finally:
             os.close(fd)
+
+    @staticmethod
+    def _put(fd: int, data: bytes):
+        os.lseek(fd, 0, os.SEEK_SET)
+        view, n = memoryview(data), 0
+        while n < len(data):
+            n += os.write(fd, view[n:])
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
 
 
 WHY = {"missing": "{name} is not there", "readonly": "{name} is read-only for lanowl: its "
        "compose file mounts the config folder read-only — mount it read-write "
        "(docker/compose.yaml: ../config:/config; docs/running/upgrading.md)", "replaced": "{name} was replaced on the host (an editor "
        "that saves by renaming, or rsync), which drops its read-write mount: restart the "
-       "container (docker compose restart lanowl), then save"}
+       "container (docker compose restart lanowl), then save",
+       "broken": "{name} does not parse ({err}): mend it by hand, or put an older version back in Settings → History"}
 
 
 def think_field(value, info: Optional[dict]) -> dict:
@@ -224,6 +265,17 @@ def _site_words(old, new) -> list:
     return out
 
 
+def _shown(v, example):
+    """A value as the form shows it. YAML reads an unquoted 14:30 as the number 870 (its base-60
+    integers): where the example has a time of day, it is one."""
+    from .reviews import hhmm
+    if isinstance(v, list) and isinstance(example, list) and example:
+        return [_shown(x, example[0]) for x in v]
+    if isinstance(v, int) and not isinstance(v, bool) and isinstance(example, str) and hhmm(example):
+        return hhmm(v) or v
+    return v
+
+
 def _by_ip(raw) -> dict:
     """inventory.yaml's devices (its parsed data) by address."""
     devs = raw.get("devices") if isinstance(raw, dict) else None
@@ -272,9 +324,7 @@ def describe(name: str, old, new) -> list:
         for ip, d in od.items():
             if ip not in nd and ip not in moved.values():
                 out.append(f"{d.get('name') or ip} ({ip}) removed")
-        if o.get("groups") != n.get("groups"):
-            out.append("groups changed")
-        return out
+        return out + [f"{k} changed" for k in dict.fromkeys(list(o) + list(n)) if k != "devices" and o.get(k) != n.get(k)]
     oleaves, nleaves = dict(_leaves(old or {})), dict(_leaves(new or {}))
     out += _site_words(oleaves.get(SITES), nleaves.get(SITES))
     for p in list(dict.fromkeys(list(oleaves) + list(nleaves))):
@@ -293,20 +343,16 @@ def describe(name: str, old, new) -> list:
 
 # --- secrets.yaml: what a page may see of it --------------------------------------------
 DOTS = "••••••••"
+_HASH_LINE = re.compile(r"(password_hash[\"']?\s*:).*")      # config.yaml's: never in a diff either
+_HASH_TEXT = re.compile(r"scrypt\$[^\s\"',}]+")
 _KEY = re.compile(r'^(\s*)(?:-\s+)?("(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\'|[^\s:#{}\[\],"\'][^:#{}\[\],]*?)\s*:(?=\s|$)')
-_QUOTED = r'"(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\''
-_FLOW_VAL = re.compile(r'((?:^|[{,])\s*("(?:[^"\\]|\\.)*"|[^\s:,{}"\'][^:,{}]*?)\s*:\s*)(' + _QUOTED + r'|[^,{}\s][^,{}]*?)(?=\s*[,}])')
+_COMMENT = re.compile(r"#.*")
+_OWN_KEYS = {"logins", "tokens", "devices", "ssh_key", "user", "password", "key", *access.TOKENS}
 
 
 def _secret_values(text: str) -> dict:
     """{("logins", name): password, ("tokens", name): token} of a secrets.yaml text."""
-    try:
-        raw = load(text) or {}
-    except Exception:
-        return {}
-    out = {}
-    if not isinstance(raw, dict):
-        return out
+    raw, out = parsed(text)[0], {}
     for n, v in (raw.get("logins") or {}).items() if isinstance(raw.get("logins"), dict) else ():
         if isinstance(v, dict) and v.get("password") not in (None, ""):
             out[("logins", str(n))] = str(v["password"])
@@ -321,86 +367,88 @@ def _unq(k: str) -> str:
 
 
 def mask(text: str, other: Optional[str] = None) -> str:
-    """secrets.yaml's text with every password and token as dots, for a diff. `other`: the
-    text it is compared with — a value that is not the other's says "(new)". Whatever the
-    file's layout, no value comes out: a text where one still would is masked whole."""
+    """secrets.yaml's text for a diff: the names in it, the users, and dots for everything else —
+    every password and token, any key lanowl does not know, the words of every comment (an old
+    password is often one). `other`: the text it is compared with — a value that is not the
+    other's says "(new)". YAML's own parser says where each value starts and ends, so no layout
+    of the file lets one through."""
+    if parsed(text)[1]:
+        return _mask_unread(text)
     mine = _secret_values(text)
     theirs = _secret_values(other) if other is not None else None
+    pieces = {p.strip() for v in mine.values() for p in [v] + v.splitlines() if len(p.strip()) >= 3}
+    spans: dict = {}                 # (start, end) -> None: it shows; (section, name): dots
+    _mask_walk(yaml.compose(text, Loader=yaml.SafeLoader), (), spans, set())
+    out, at = [], 0
+    for (a, b), where in sorted(spans.items()):
+        shown = text[a:b]
+        out.append(_COMMENT.sub("# " + DOTS, text[at:a]))
+        if where is None and "\n" not in shown and not any(x in shown for x in pieces):
+            out.append(shown)
+        elif shown:
+            new = theirs is not None and where in mine and theirs.get(where) != mine.get(where)
+            out.append(DOTS + (" (new)" if new else "") + ("\n" if shown.endswith("\n") else ""))
+        at = b
+    return "".join(out) + _COMMENT.sub("# " + DOTS, text[at:])
 
-    def dots(where: tuple) -> str:
-        if theirs is not None and where in mine and theirs.get(where) != mine.get(where):
-            return DOTS + " (new)"
-        return DOTS
 
-    out, stack, block = [], [], None
+def _mask_walk(node, path: tuple, spans: dict, seen: set):
+    """Every scalar of the file, into `spans`; one that two paths reach (an alias) is dots if it
+    is on either."""
+    path = path[:4]                  # nothing deeper shows, and a file that holds itself has an end
+    if node is None or (id(node), path) in seen:
+        return
+    seen.add((id(node), path))
+    if isinstance(node, yaml.MappingNode):
+        for k, v in node.value:
+            name = k.value if isinstance(k, yaml.ScalarNode) else None
+            known = name is not None and _known_key(path, name, isinstance(v, yaml.MappingNode))
+            _mask_walk(k, ("",) if known else path + ("?",), spans, seen)
+            _mask_walk(v, path + (str(name),), spans, seen)
+    elif isinstance(node, yaml.SequenceNode):
+        for v in node.value:
+            _mask_walk(v, path + ("-",), spans, seen)
+    else:
+        span = (node.start_mark.index, node.end_mark.index)
+        if not _may_show(path, node.value):
+            spans[span] = path[:2]
+        else:
+            spans.setdefault(span, None)
+
+
+def _known_key(path: tuple, name: str, section: bool) -> bool:
+    """Is a key one lanowl knows? A missing space (`telegram:123`) makes a value part of a key."""
+    if path == ("logins",):
+        return section
+    if path == ("devices",):
+        return access.is_address(name)
+    return name in {(): _OWN_KEYS, ("tokens",): access.TOKENS}.get(path, ("user", "password", "key"))
+
+
+def _may_show(path: tuple, value: str) -> bool:
+    """What of secrets.yaml is no secret: a key it knows, a login's user, which login a device uses, where
+    a key file is."""
+    if not path:
+        return False
+    if path == ("",) or (path[0] == "devices" and len(path) == 2 and access.is_address(path[1])):
+        return True
+    if path == ("ssh_key",) or (path[0] == "logins" and len(path) == 3 and path[2] == "key"):
+        return value.lower() in ("", "true", "false", "null", "~") or bool(re.fullmatch(r"[~.]?/[^\s]*", value))
+    return path[0] == "logins" and len(path) == 3 and path[2] == "user"
+
+
+def _mask_unread(text: str) -> str:
+    """A secrets.yaml that does not parse: what is a value there nobody can tell, so only the
+    file's own words show."""
+    out = []
     for ln in text.split("\n"):
         st = ln.lstrip()
-        ind = len(ln) - len(st)
-        if block is not None:
-            if not st or ind > block:
-                out.append((" " * ind + DOTS) if st else ln)
-                continue
-            block = None
-        if not st or st.startswith("#"):
-            out.append(ln)
-            continue
         m = _KEY.match(ln)
-        if not m:
-            out.append(ln)
-            continue
-        key = _unq(m.group(2).strip())
-        while stack and stack[-1][0] >= ind:
-            stack.pop()
-        stack.append((ind, key))
-        path = [k for _, k in stack]
-        rest = ln[m.end():]
-        top = path[0]
-        if top not in ("logins", "tokens"):
-            out.append(ln)
-            continue
-        body = rest.strip()
-        lead = ln[:m.end()] + rest[:len(rest) - len(rest.lstrip())]
-        if body.startswith("{"):                     # a flow map: every token, every password
-            def sub(mm, path=path):
-                k = _unq(mm.group(2).strip())
-                if top == "tokens" and len(path) == 1:
-                    return mm.group(1) + dots(("tokens", k))
-                if k == "password":
-                    return mm.group(1) + dots(("logins", path[1] if len(path) > 1 else ""))
-                if top == "logins" and len(path) == 1:
-                    return mm.group(0)                # a login's name in `logins: {...}`: below
-                return mm.group(0)
-            masked = _FLOW_VAL.sub(sub, body)
-            if top == "logins" and len(path) == 1:     # logins: {a: {user: x, password: y}}
-                masked = re.sub(r'(password\s*:\s*)(' + _QUOTED + r'|[^,{}\s][^,{}]*?)(?=\s*[,}])',
-                                lambda mm: mm.group(1) + DOTS, masked)
-            out.append(lead + masked)
-            continue
-        value_here = body and not body.startswith("#")
-        if (top == "tokens" and len(path) == 2) or (top == "logins" and len(path) >= 3 and key == "password"):
-            where = ("tokens", path[1]) if top == "tokens" else ("logins", path[1])
-            if value_here:
-                if body[0] in "|>":
-                    block = ind
-                out.append(lead + dots(where))
-            else:
-                out.append(ln)
-            continue
-        out.append(ln)
-    # the net under it: a line that still holds a value (a layout the walk does not know, a
-    # value written in a comment, a line of a multi-line one) keeps its key and loses the rest
-    pieces = {p.strip() for v in mine.values() for p in [v] + v.splitlines() if len(p.strip()) >= 3}
-    final = []
-    for ln in out:
-        if not any(p in ln for p in pieces):
-            final.append(ln)
-            continue
-        st = ln.lstrip()
-        pad = ln[:len(ln) - len(st)]
-        m = _KEY.match(ln)
-        final.append(pad + "# " + DOTS if st.startswith("#") else
-                     ln[:m.end()] + " " + DOTS if m and not any(p in ln[:m.end()] for p in pieces) else pad + DOTS)
-    return "\n".join(final)
+        if m and _unq(m.group(2).strip()) in _OWN_KEYS:
+            out.append(ln[:m.end()] + (" " + DOTS if ln[m.end():].strip() else ""))
+        else:
+            out.append(ln[:len(ln) - len(st)] + DOTS if st else ln)
+    return "\n".join(out)
 
 
 def describe_secrets(old, new) -> list:
@@ -410,6 +458,8 @@ def describe_secrets(old, new) -> list:
     out = []
     ol = o.get("logins") if isinstance(o.get("logins"), dict) else {}
     nl = n.get("logins") if isinstance(n.get("logins"), dict) else {}
+    # what is there and is not what belongs there (a password indented under `user:`) is never said
+    user = lambda v: DOTS if isinstance(v.get("user"), (dict, list)) else v.get("user")
     how = lambda v: "lanowl's key" + (" and a password" if v.get("password") else "") if v.get("key") \
         else "a password"
     for name in dict.fromkeys(list(ol) + list(nl)):
@@ -418,13 +468,13 @@ def describe_secrets(old, new) -> list:
         if a == b:
             continue
         if a is None:
-            out.append(f"login {name} added ({b.get('user') or 'no user'}, {how(b)})")
+            out.append(f"login {name} added ({user(b) or 'no user'}, {how(b)})")
         elif b is None:
             out.append(f"login {name} removed")
         else:
             bits = []
             if a.get("user") != b.get("user"):
-                bits.append(f"user {a.get('user') or '(none)'} → {b.get('user') or '(none)'}")
+                bits.append(f"user {user(a) or '(none)'} → {user(b) or '(none)'}")
             if bool(a.get("key")) != bool(b.get("key")):
                 bits.append("now " + how(b))
             if a.get("password") != b.get("password") and b.get("password"):
@@ -442,9 +492,11 @@ def describe_secrets(old, new) -> list:
     nd = n.get("devices") if isinstance(n.get("devices"), dict) else {}
     for ip in dict.fromkeys(list(od) + list(nd)):
         if od.get(ip) != nd.get(ip):
-            out.append(f"devices: {ip} → {nd.get(ip) or '(none)'}")
+            out.append(f"devices: {ip} → {nd.get(ip) or '(none)'}" if access.is_address(ip) else
+                       "devices: a line with no address changed")
     if o.get("ssh_key") != n.get("ssh_key"):
-        out.append(f"ssh_key {_fmt(o.get('ssh_key'))} → {_fmt(n.get('ssh_key'))}")
+        a, b = (_fmt(k) if k is None or _may_show(("ssh_key",), str(k)) else DOTS for k in (o.get("ssh_key"), n.get("ssh_key")))
+        out.append(f"ssh_key {a} → {b}")
     for k in dict.fromkeys(list(o) + list(n)):
         if k not in ("logins", "tokens", "devices", "ssh_key") and o.get(k) != n.get(k):
             out.append(f"{k} changed")
@@ -458,6 +510,7 @@ class Settings:
                       "secrets": ConfigFile(access.secrets_path(lanowl.cfg))}
         self.at_start = {k: digest(f.read()) for k, f in self.files.items()}
         self.running = {k: running_digest(k, self.files[k].read()) for k in RESTART}
+        self._was_read: dict = {}           # file -> (its digest, its running digest): asked every 2 s
         for f in self.files.values():
             f.writable_at_start = f.status()["writable"]
         self.started = time.time()
@@ -537,12 +590,10 @@ class Settings:
         from .model import model_name
         if any(list(op["path"][:2]) == ["model", "temperature"] or list(op["path"]) == ["model"] for op in ops):
             return []
+        was = parsed(old)[0]
         try:
-            was = load(old) or {}
             now = expected(was, ops)
-        except Exception:                  # `apply` says what is wrong with the file or the ops
-            return []
-        if not isinstance(was, dict) or not isinstance(now, dict):
+        except EditError:                  # `apply` says what is wrong with the ops
             return []
         m = now.get("model")
         t = m.get("temperature") if isinstance(m, dict) else None
@@ -553,16 +604,16 @@ class Settings:
     def _planned(self, name: str, old: str, new: str, base: str, secrets_text: Optional[str] = None,
                  config_text: Optional[str] = None, inventory_text: Optional[str] = None) -> dict:
         import difflib
-        if name == "secrets":            # never a value: dots, "(new)" where one changes
-            a, b = mask(old), mask(new, old)
-            changes = describe_secrets(load(old), load(new))
+        (was, broken), now = parsed(old), parsed(new)[0]
+        # secrets.yaml: never a value, only dots, and "(new)" where one changes
+        a, b = (mask(old), mask(new, old)) if name == "secrets" else (old, new)
+        if broken:                       # broken by hand, and put back: no list of every device "added"
+            changes = [f"it did not parse ({broken}), and reads again"]
         else:
-            a, b = old, new
-            changes = describe(name, load(old), load(new))
+            changes = describe_secrets(was, now) if name == "secrets" else describe(name, was, now)
         diff = list(difflib.unified_diff(a.splitlines(), b.splitlines(), NAMES[name], NAMES[name],
                                          lineterm="", n=2))[2:]
-        diff = [ln if "password_hash" not in ln or not ln.startswith(("+", "-"))
-                else ln.split("password_hash")[0] + "password_hash: (hidden)" for ln in diff]
+        diff = [_HASH_TEXT.sub("(hidden)", _HASH_LINE.sub(r"\1 (hidden)", ln)) for ln in diff]
         return {"ok": True, "base": base, "text": new, "diff": diff, "changes": changes,
                 "problems": self.problems(name, new, secrets_text, config_text, inventory_text)}
 
@@ -571,11 +622,13 @@ class Settings:
         """The ✗ lines `lanowl --check` gives with the new file that it does not give now.
         `config_text`, `inventory_text`: the config.yaml or inventory.yaml the same save writes too
         (the setup's, a removal's), as it will be."""
-        from .main import check_report
-        from .model import config_from, inventory_from
+        broken = parsed(new)[1]
+        if broken:
+            return [f"{NAMES[name]} would not parse: {broken}"]
+        mend = bool(parsed(self.files[name].read())[1])     # broken now: any version that reads is better
         try:
             texts = {k: self.files[k].read() for k in RESTART}
-            before = self._check(texts, config_from, inventory_from, check_report)
+            before = [] if mend else self._check(texts)
             if name == "secrets":
                 secrets_text = new
             else:
@@ -584,15 +637,17 @@ class Settings:
                 texts["config"] = config_text
             if inventory_text is not None and name != "inventory":
                 texts["inventory"] = inventory_text
-            after = self._check(texts, config_from, inventory_from, check_report, secrets_text)
+            after = self._check(texts, secrets_text)
         except Exception as e:           # a check that crashes must not hide the reason
             log.warning("settings: check failed", exc_info=True)
             return [f"lanowl --check could not read the new file: {type(e).__name__}: {e}"]
-        return [x for x in after if x not in before]
+        return [] if mend else [x for x in after if x not in before]
 
-    def _check(self, texts, config_from, inventory_from, check_report, secrets_text=None) -> list:
-        cfg = config_from(load(texts["config"]) or {}, self.files["config"].path)
-        inv = inventory_from(load(texts["inventory"]) or {}, self.files["inventory"].path)
+    def _check(self, texts: dict, secrets_text: Optional[str] = None) -> list:
+        from .main import check_report
+        from .model import config_from, inventory_from
+        cfg = config_from(parsed(texts["config"])[0], self.files["config"].path)
+        inv = inventory_from(parsed(texts["inventory"])[0], self.files["inventory"].path)
         if secrets_text is None:
             text, _ = check_report(cfg, inv)
         else:
@@ -601,6 +656,49 @@ class Settings:
         return [ln.strip()[1:].strip() for ln in text.splitlines() if ln.strip().startswith("✗")]
 
     # --- saving -----------------------------------------------------------------------
+    def blocked(self, name: str, base: str, then: str = "save") -> Optional[dict]:
+        """Why a file cannot be written now — not writable, or not the one the page read — or None."""
+        st = self.files[name].status()
+        if not st["writable"]:
+            return {"ok": False, "why": st["why"], "error": WHY[st["why"]].format(name=NAMES[name])}
+        if digest(self.files[name].read()) != base:
+            return {"ok": False, "why": "changed", "error": f"{NAMES[name]} changed since this page "
+                                                             f"read it: look at it again, then {then}"}
+        return None
+
+    @staticmethod
+    def _refused(p: dict) -> Optional[dict]:
+        """Why a plan is not written — it could not be made, or --check has a new ✗ — or None."""
+        if not p["ok"]:
+            return p
+        return {"ok": False, "why": "check", "error": "lanowl --check would say: " + "; ".join(p["problems"]),
+                "problems": p["problems"]} if p["problems"] else None
+
+    def plan_all(self, files: list) -> dict:
+        """The plans of one change to several files, [(name, ops)] in the order they are written:
+        each is checked with the ones before it as they will be."""
+        out, texts = {}, {}
+        for name, ops in files:
+            p = out[name] = self.plan(name, ops, **texts)
+            if p["ok"]:
+                texts[name + "_text"] = p["text"]
+        return out
+
+    def save_all(self, files: list, ip: str = "", how: str = "save", tell: bool = True) -> dict:
+        """One change to several files, [(name, ops, base)]: every file is looked at before the
+        first is written, so that it is all of them or none. {name: what `save` gave}, up to the
+        first that was refused."""
+        plans = self.plan_all([(n, ops) for n, ops, _ in files])
+        for no in [(n, self.blocked(n, base)) for n, _, base in files] + [(n, self._refused(p)) for n, p in plans.items()]:
+            if no[1]:
+                return dict([no])
+        out = {}
+        for name, ops, base in files:
+            out[name] = self.save(name, ops, base, ip, how=how, tell=tell)
+            if not out[name]["ok"]:
+                break
+        return out
+
     def save(self, name: str, ops: list, base: str, ip: str = "", how: str = "save",
              text: Optional[str] = None, note: str = "", secrets_text: Optional[str] = None,
              tell: bool = True, config_text: Optional[str] = None) -> dict:
@@ -609,20 +707,15 @@ class Settings:
         new file (undo) instead of `ops`. `tell`: False when the caller sends one line for
         several saves (the setup)."""
         f = self.files[name]
-        st = f.status()
-        if not st["writable"]:
-            return {"ok": False, "why": st["why"], "error": WHY[st["why"]].format(name=NAMES[name])}
+        no = self.blocked(name, base)
+        if no:
+            return no
         old = f.read()
-        if digest(old) != base:
-            return {"ok": False, "why": "changed", "error": f"{NAMES[name]} changed since this page "
-                                                             "read it: look at it again, then save"}
         p = self._planned(name, old, text, base, secrets_text, config_text) if text is not None else \
             self.plan(name, ops, old, secrets_text, config_text)
-        if not p["ok"]:
-            return p
-        if p["problems"]:
-            return {"ok": False, "why": "check", "error": "lanowl --check would say: " + "; ".join(p["problems"]),
-                    "problems": p["problems"]}
+        no = self._refused(p)
+        if no:
+            return no
         if p["text"] == old:
             return {"ok": True, "same": True, "changes": []}
         try:
@@ -656,7 +749,7 @@ class Settings:
         text before it): {"gone": [(ip, name)], "sops": secrets.yaml's operations, "notes": what the
         preview says besides the changes, "stay": why secrets.yaml is left as it is ("" when it is
         written), "keys": the addresses whose ssh host key is there}. Nothing gone, nothing else."""
-        gone = gone_devices(load(old), load(new))
+        gone = gone_devices(parsed(old)[0], parsed(new)[0])
         out = {"gone": [(ip, str(d.get("name") or ip)) for ip, d in gone], "sops": [], "notes": [],
                "stay": "", "keys": []}
         if not gone:
@@ -681,14 +774,11 @@ class Settings:
         """(operations, notes, why not) for secrets.yaml when the devices `gone` [(ip, device)] leave:
         the line of each in its `devices:` map, and the login each used when nothing left names it
         (login_users, on the inventory as it will be). A login still named stays, and says by whom."""
-        import yaml
         from .model import config_from, inventory_from
         from .settingsweb import login_users
-        try:
-            raw = load(self.files["secrets"].read()) or {}
-        except yaml.YAMLError:
+        raw, broken = parsed(self.files["secrets"].read())
+        if broken:
             return [], [], "secrets.yaml does not parse"
-        raw = raw if isinstance(raw, dict) else {}
         devs = raw.get("devices") if isinstance(raw.get("devices"), dict) else {}
         logins = raw.get("logins") if isinstance(raw.get("logins"), dict) else {}
         ops = [{"op": "del", "path": ["devices", ip]} for ip, _ in gone if ip in devs]
@@ -697,14 +787,11 @@ class Settings:
         if not names:
             return ops, [], ""
         try:
-            inv = inventory_from(load(new), self.files["inventory"].path)
+            inv = inventory_from(parsed(new)[0], self.files["inventory"].path)
         except (KeyError, TypeError, AttributeError, ValueError):
             return [], [], "inventory.yaml could not be read"
-        cfgs = [self.a.cfg]          # what runs now, and what a restart will run
-        try:
-            cfgs.append(config_from(load(self.files["config"].read()) or {}, self.files["config"].path))
-        except yaml.YAMLError:
-            pass
+        # what runs now, and what a restart will run
+        cfgs = [self.a.cfg, config_from(self.files["config"].data(), self.files["config"].path)]
         after, users = expected(raw, ops), {}          # secrets.yaml as the devices' lines go
         for cfg in cfgs:
             for n, who in login_users(cfg, inv, after).items():
@@ -898,16 +985,9 @@ class Settings:
         """Both files as they were, or neither: every file, base and ✗ is checked before the first
         write. secrets.yaml goes first: a device must never name a login that is not there."""
         for p in self._restore_plans(pair):
-            name = p["file"]
-            st = self.files[name].status()
-            if not st["writable"]:
-                return {"ok": False, "why": st["why"], "error": WHY[st["why"]].format(name=NAMES[name])}
-            if p["base"] != bases[name]:
-                return {"ok": False, "why": "changed", "error": f"{NAMES[name]} changed since this page "
-                                                                 "read it: look at it again, then put it back"}
-            if p["problems"]:
-                return {"ok": False, "why": "check", "error": "lanowl --check would say: " + "; ".join(p["problems"]),
-                        "problems": p["problems"]}
+            no = self.blocked(p["file"], bases[p["file"]], "put it back") or self._refused(p)
+            if no:
+                return no
         done = {}
         for e, text in sorted(pair, key=lambda x: x[0]["file"] != "secrets"):
             r = self.save(e["file"], [], bases[e["file"]], ip, how="restore", text=text, note=note, tell=False)
@@ -930,7 +1010,9 @@ class Settings:
             f = self.files[name]
             text = f.read()
             now = digest(text)
-            if now != self.at_start[name] and running_digest(name, text) != self.running[name]:
+            if now != self.at_start[name] and self._was_read.get(name, ("",))[0] != now:
+                self._was_read[name] = (now, running_digest(name, text))
+            if now != self.at_start[name] and self._was_read[name][1] != self.running[name]:
                 saves = [s for s in self.rec["saves"] if s["file"] == name and s["ts"] >= self.started]
                 out[name] = {"saves": [{"id": s["id"], "ts": s["ts"]} for s in saves],
                              "hand": not saves or saves[-1].get("after") != now}
@@ -951,57 +1033,53 @@ class Settings:
                 | {"kept": os.path.exists(os.path.join(self.dir, s["before"]))}
                 for s in reversed(self.rec["saves"])]
 
+    def file_view(self, name: str) -> dict:
+        """A file for the page: may it be changed, and if not, why. One that does not parse is
+        not changed there either — only put back, from the History."""
+        f = self.files[name]
+        text, st = f.read(), f.status()
+        err = parsed(text)[1]
+        if err and st["exists"]:
+            st = {**st, "writable": False, "why": "broken"}
+        return {"path": f.path, "base": digest(text), **st,
+                "why_text": WHY[st["why"]].format(name=NAMES[name], err=err) if st["why"] else ""}
+
     def view(self) -> dict:
-        files = {}
-        for name, f in self.files.items():
-            text = f.read()
-            st = f.status()
-            files[name] = {"path": f.path, "base": digest(text), **st,
-                           "why_text": WHY[st["why"]].format(name=NAMES[name]) if st["why"] else ""}
+        files = {name: self.file_view(name) for name in self.files}
         return {"files": files, "pending": self.pending(), "history": self.history()[:KEEP * 2]}
 
     def values(self) -> dict:
         """config.yaml's sections as forms: each field with its value and where it comes from
         (the file, the environment — which wins — or not set)."""
-        raw = load(self.files["config"].read()) or {}
-        out = []
-        for sec in schema.sections(self.example()):
-            fields = []
-            for fd in sec["fields"]:
-                fd = dict(fd)
-                if fd["type"] != "group":
-                    v = raw
-                    present = True
-                    for k in fd["path"]:
-                        if isinstance(v, dict) and k in v:
-                            v = v[k]
-                        else:
-                            present = False
-                            break
-                    env = fd["env"] and schema.env(fd["env"])
-                    if env:
-                        fd["source"], fd["value"] = "env", env
-                    elif present:
-                        fd["source"], fd["value"] = "file", v
-                    else:
-                        fd["source"], fd["value"] = "default", None
-                    if fd["source"] == "default" and tuple(fd["path"]) in schema.DEFAULTS:
-                        fd["default"] = schema.DEFAULTS[tuple(fd["path"])]
-                    if fd["path"] == ["observer", "host_ip"] and fd["source"] != "env" and not fd["value"]:
-                        fd["found"] = str(self.a.cfg.get("_host_ip_found") or "")
-                    if fd["path"] == ["model", "think"]:
-                        fd.update(think_field(fd["value"] if fd["source"] == "file" else None,
-                                              getattr(getattr(self.a, "agent", None), "think_info", None)))
-                    if fd["path"] == ["model", "temperature"]:
-                        fd.update(temperature_field(fd["value"] if fd["source"] == "file" else None,
-                                                    getattr(getattr(self.a, "agent", None), "think_info", None)))
-                    if fd["hash"]:
-                        fd["value"] = bool(fd["value"])
-                    if fd["type"] == "yaml" and fd["source"] == "file":
-                        import yaml
-                        fd["text"] = yaml.safe_dump(fd["value"], default_flow_style=False, sort_keys=False,
-                                                    allow_unicode=True).strip()
-                fields.append(fd)
-            sec = dict(sec, fields=fields, present=sec["key"] in raw)
-            out.append(sec)
+        raw = self.files["config"].data()
+        info = getattr(getattr(self.a, "agent", None), "think_info", None)
+        out = [dict(sec, fields=[fd if fd["type"] == "group" else self._field(fd, raw, info) for fd in sec["fields"]],
+                    present=sec["key"] in raw)
+               for sec in schema.sections(self.example())]
         return {"sections": out}
+
+    def _field(self, fd: dict, raw: dict, info: Optional[dict]) -> dict:
+        """One field of a form with its value; `raw`: config.yaml's data."""
+        path = tuple(fd["path"])
+        v, present = raw, True
+        for k in path:
+            present = isinstance(v, dict) and k in v
+            if not present:
+                break
+            v = v[k]
+        env = fd["env"] and schema.env(fd["env"])
+        source, value = ("env", env) if env else ("file", _shown(v, fd["example"])) if present else ("default", None)
+        fd = {**fd, "source": source, "value": value}
+        if source == "default" and path in schema.DEFAULTS:
+            fd["default"] = schema.DEFAULTS[path]
+        if path == ("observer", "host_ip") and source != "env" and not value:
+            fd["found"] = str(self.a.cfg.get("_host_ip_found") or "")
+        if path == ("model", "think"):
+            fd.update(think_field(value if source == "file" else None, info))
+        if path == ("model", "temperature"):
+            fd.update(temperature_field(value if source == "file" else None, info))
+        if fd["hash"]:
+            fd["value"] = bool(value)
+        if fd["type"] == "yaml" and source == "file":
+            fd["text"] = yaml.safe_dump(value, default_flow_style=False, sort_keys=False, allow_unicode=True).strip()
+        return fd

@@ -105,8 +105,12 @@ def _new(path: str, text: str, uid: int, gid: int) -> bool:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:                  # a full disk: half a file would pass for the owner's
+        os.unlink(path)
+        raise
     os.chmod(path, 0o600)            # whatever the umask said
     _give(path, uid, gid)
     return True
@@ -145,18 +149,25 @@ def prepare(cfg_path: str, inv_path: str, secrets_path: Optional[str] = None) ->
     uid, gid = _owner(folder)
     key = os.path.join(folder, KEY)
     secrets_path = os.path.abspath(secrets_path or os.path.join(folder, "secrets.yaml"))
-    texts = [(cfg_path, CONFIG), (os.path.abspath(inv_path), INVENTORY),
-             (secrets_path, SECRETS.format(key=key, pad=" " * max(1, 28 - len(key))))]
-    for path, text in texts:
+    secrets = SECRETS.format(key=key, pad=" " * max(1, 28 - len(key)))
+    for path, text in ((os.path.abspath(inv_path), INVENTORY), (secrets_path, secrets)):
         if os.path.isdir(os.path.dirname(path)) and _new(path, text, uid, gid):
             created.append(os.path.basename(path))
-    if os.path.basename(secrets_path) in created:
-        why = make_key(key, uid, gid)
-        if why:
-            created.append(f"no ssh key ({why})")
-        else:
-            created.append(KEY)
+    if not os.path.exists(key) and _reads(secrets_path) == secrets:      # its own secrets.yaml, now or
+        why = make_key(key, uid, gid)                                    # at a start that was cut short
+        created.append(f"no ssh key ({why})" if why else KEY)
+    # config.yaml last: it is what says that this is done, and a start cut half way does the rest
+    if _new(cfg_path, CONFIG, uid, gid):
+        created.insert(0, os.path.basename(cfg_path))
     return created
+
+
+def _reads(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, ValueError):
+        return ""
 
 
 # --- what a start finds for itself -------------------------------------------------------------

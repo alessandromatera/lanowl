@@ -99,7 +99,9 @@ explained by a `depends_on` parent do not count towards the majority.
 When the PoE switch is down, its cameras are still drawn down on the dashboard, but they
 are not alerts of their own: the switch's alert says "dark with it: Cam Front door, …". A
 device behind the internet (a VPS) takes `depends_on: wan`. Chains work: a remote site's
-camera depends on the site's router, which depends on the VPS that carries the tunnel.
+camera depends on the site's router, which depends on the VPS that carries the tunnel. A device
+never explains itself: two devices written as behind each other are both told, and Settings
+refuses to write such a loop.
 
 ### host
 

@@ -70,9 +70,9 @@ Then:
   blue dot until lanowl restarts.
 
 A save is refused when the file changed after the page read it (look at it again and save),
-when the environment sets the value, when the file is read-only for lanowl (see
+when the environment sets the value, when the file does not parse, when the file is read-only for lanowl (see
 [the compose file](#the-files-and-the-container)), or when the file was replaced on the host
-(restart the container first).
+(restart the container first). A save that writes two or three files writes all of them or none.
 
 ## Secrets
 
@@ -145,6 +145,9 @@ changes, the confirm, a line on Telegram, then Restart. A removal writes two fil
 `inventory.yaml` and `secrets.yaml`: Undo or Restore on either puts both back as they were, so
 the device comes back with its login (its ssh host key is learned again at the next
 connection).
+
+A file broken by hand (an indent, a bracket) does not close Settings: it says on which line the
+file stops making sense, and Undo or Restore puts back a version that works.
 
 ## Devices
 

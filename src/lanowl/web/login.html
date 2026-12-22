@@ -225,6 +225,7 @@ $("setup").addEventListener("submit", async e => {
   if (j.why === "locked") { render({state: "locked", until: j.until}); return; }
   if (j.why === "none") { location.reload(); return; }
   $("serr").textContent = j.why === "down" ? "lanowl did not answer. Is it running?"
+    : j.why === "config" ? j.error
     : j.why === "short" ? "The password needs 8 characters or more."
     : "That is not the setup code. " + (j.left === 1 ? "One more wrong one locks this page for 15 minutes." : (j.left || 0) + " tries left before this page locks for 15 minutes.");
   if (j.why === "wrong") { $("code").value = ""; $("code").focus(); }

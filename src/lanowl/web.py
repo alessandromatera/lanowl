@@ -46,9 +46,10 @@ from . import timeline, wanexplain
 from .conversations import Conversations
 from .discovery import held
 from .login import COOKIE, SESSION_S, verify
-from .model import Device, model_name, router_host, scan_state, wan_links
+from .model import Device, model_name, num, router_host, scan_state, wan_links
 from .report import label, match_diagnosis
 from .settingsweb import SettingsRoutes
+from .sinks import _as_list
 
 log = logging.getLogger("lanowl.web")
 
@@ -70,6 +71,19 @@ STATIC = {"/manifest.webmanifest": ("manifest.webmanifest", "application/manifes
 # What a browser that is not logged in may reach: the login itself, the home-screen icon, and
 # the first-run setup's claim (the setup code and the first password; only while there is none).
 OPEN = set(STATIC) | {"/api/login", "/api/setup/claim"}
+# every address, and the method that answers it (Settings has its own: settingsweb.py)
+GETS = {"/": "index", "/api/state": "api_state", "/api/device": "api_device", "/api/history": "api_history",
+        "/api/timeline": "api_timeline", "/api/wan_event": "api_wan_event", "/api/stream": "api_stream",
+        "/api/seen": "api_seen", "/api/chat": "api_chat", "/api/login": "api_login_state"}
+GETS.update(dict.fromkeys(STATIC, "static"))
+POSTS = {"/api/login": "api_login", "/api/logout": "api_logout", "/api/check": "api_check", "/api/ask": "api_ask",
+         "/api/ask/stop": "api_ask_stop", "/api/ask/retry": "api_ask_retry", "/api/chat/delete": "api_chat_delete",
+         "/api/pause": "api_pause", "/api/model": "api_model", "/api/action": "api_action", "/api/reboot": "api_reboot",
+         "/api/upgrade": "api_reboot", "/api/updates": "api_updates", "/api/backups": "api_backups",
+         "/api/sites": "api_sites", "/api/security": "api_security", "/api/hostkey": "api_hostkey",
+         "/api/memory": "api_memory", "/api/rename": "api_rename", "/api/ports": "api_ports",
+         "/api/routine": "api_routine", "/api/reviews": "api_reviews", "/api/fix": "api_fix",
+         "/api/scorecard": "api_scorecard"}
 
 
 def state_payload(a, now: float = 0.0) -> dict:
@@ -84,32 +98,8 @@ def state_payload(a, now: float = 0.0) -> dict:
     unchanged = getattr(a, "_audit_skipped_at", 0.0) or 0.0
     unchanged = unchanged if unchanged > llm_at else 0.0
     fresh = bool(llm) and (now - max(llm_at, unchanged)) <= LLM_FRESH_S
-    llm_issues = list((llm or {}).get("issues") or [])
-
-    issues, used = [], set()
-    for i in rep.get("issues") or []:
-        i = dict(i)
-        i["label"] = label(i.get("device"), i.get("ip"))
-        if fresh and i.get("severity") != "info":
-            d = match_diagnosis(i, llm_issues)
-            if d:
-                used.add(id(d))
-                i["diag"] = {"cause": d.get("root_cause"), "rec": d.get("recommendation")}
-        issues.append(i)
-    extra = ([{"label": label(d.get("device"), d.get("ip")), "severity": d.get("severity"),
-               "cause": d.get("root_cause"), "rec": d.get("recommendation")}
-              for d in llm_issues if id(d) not in used
-              and d.get("severity") in ("critical", "high", "warning")][:5] if fresh else [])
-
-    # What each config change is part of (timeline.story_index): built with the Timeline,
-    # and here at most every 5 minutes when nobody has the Timeline open
-    st = getattr(a, "stories", None)
-    if not isinstance(st, dict) or now - float(st.get("ts") or 0) > 300:
-        try:
-            timeline.build(a, now)
-        except Exception:
-            log.debug("stories unavailable", exc_info=True)
-        st = getattr(a, "stories", None)
+    issues, extra = _diagnosed(rep.get("issues") or [], list((llm or {}).get("issues") or []) if fresh else [])
+    st = _stories(a, now)            # before the WAN's moments: those say which are lanowl's own gaps
 
     # The WAN's own history (events start ts, value seconds). The page is told when the
     # record begins and draws the time before it as "no record", not as a clean line.
@@ -191,6 +181,35 @@ def state_payload(a, now: float = 0.0) -> dict:
                    "asleep": [d.ip for d in a.inv.devices if d.attrs.get("expect_offline")]},
         "owl_history": owl_history(a, now),
     }
+
+
+def _diagnosed(issues: list, llm_issues: list) -> tuple:
+    """(the issues, each with the owl's diagnosis of it; what the owl says beside them, 5 at most)."""
+    out, used = [], set()
+    for i in issues:
+        i = dict(i, label=label(i.get("device"), i.get("ip")))
+        d = match_diagnosis(i, llm_issues) if llm_issues and i.get("severity") != "info" else None
+        if d:
+            used.add(id(d))
+            i["diag"] = {"cause": d.get("root_cause"), "rec": d.get("recommendation")}
+        out.append(i)
+    return out, [{"label": label(d.get("device"), d.get("ip")), "severity": d.get("severity"),
+                  "cause": d.get("root_cause"), "rec": d.get("recommendation")}
+                 for d in llm_issues if id(d) not in used
+                 and d.get("severity") in ("critical", "high", "warning")][:5]
+
+
+def _stories(a, now: float):
+    """What each config change is part of (timeline.story_index): built with the Timeline, and
+    here at most every 5 minutes when nobody has the Timeline open."""
+    st = getattr(a, "stories", None)
+    if not isinstance(st, dict) or now - float(st.get("ts") or 0) > 300:
+        try:
+            timeline.build(a, now)
+        except Exception:
+            log.debug("stories unavailable", exc_info=True)
+        st = getattr(a, "stories", None)
+    return st
 
 
 def log_checks(a, now: float, hours: float) -> list:
@@ -347,8 +366,8 @@ class Dashboard:
         w = lanowl.cfg.get("web") or {}
         self.enabled = bool(w.get("enabled", False)) and web is not None
         self.host = str(w.get("host", "0.0.0.0"))
-        self.port = int(w.get("port", 8088))
-        self.allowed_hosts = {str(h).lower() for h in (w.get("allowed_hosts") or [])}
+        self.port = num(w.get("port"), 8088, int)
+        self.allowed_hosts = {str(h).lower() for h in _as_list(w.get("allowed_hosts"))}
         self.login = getattr(lanowl, "login", None)     # login.py; None only in tests
         self._login_lock = asyncio.Lock()
         self._runner = None
@@ -363,7 +382,7 @@ class Dashboard:
 
     # --- guards -------------------------------------------------------------
     def _host_ok(self, request) -> bool:
-        host = (request.host or "").rsplit(":", 1)[0].strip("[]").lower()
+        host = host_name(request)
         if host in ("localhost",) or host in self.allowed_hosts:
             return True
         try:
@@ -388,7 +407,16 @@ class Dashboard:
         if request.method == "POST" and not self._json_ok(request):
             return web.Response(status=415, text="JSON only")
         if self._let_in(request):
-            resp = await handler(request)
+            try:
+                resp = await handler(request)
+            except web.HTTPException:
+                raise
+            except Exception as e:
+                if not request.path.startswith("/api/") or request.path == "/api/stream":
+                    raise
+                log.exception("dashboard: %s", request.path)       # the page shows an answer, never a blank
+                resp = web.json_response({"ok": False, "error": f"lanowl could not do that ({type(e).__name__}): "
+                                          "its log says why"}, status=500)
         elif request.path.startswith("/api/"):
             # the page reloads on this, and the reload is the login page
             resp = web.json_response({"ok": False, "login": self._login_state()["state"]}, status=401)
@@ -435,7 +463,7 @@ class Dashboard:
                 page = f.read()
         except OSError:
             return web.Response(status=500, text="login page missing from the image")
-        boot = {**self._login_state(), "where": (request.host or "").rsplit(":", 1)[0]}
+        boot = {**self._login_state(), "where": _bare(request.host)}
         page = page.replace("{{BOOT}}", json.dumps(boot).replace("<", "\\u003c"))
         return web.Response(text=page, content_type="text/html", charset="utf-8")
 
@@ -473,10 +501,7 @@ class Dashboard:
 
     async def api_logout(self, request):
         """POST /api/logout {"everywhere": bool}: this browser, or every one."""
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
+        body = await self._body(request) or {}
         if self.login is not None:
             self.login.logout(request.cookies.get(COOKIE, ""), everywhere=bool(body.get("everywhere")))
         resp = web.json_response({"ok": True})
@@ -503,8 +528,8 @@ class Dashboard:
                     msg = await asyncio.wait_for(q.get(), timeout=15)
                 except asyncio.TimeoutError:
                     msg = b"event: ping\ndata: 1\n\n"
-                if msg is None:          # lanowl stopping (a restart): the page reconnects
-                    break
+                if msg is None or not self._let_in(request):     # lanowl stopping (a restart: the page
+                    break                                        # reconnects), or this browser logged out
                 await resp.write(msg)
         except (ConnectionError, RuntimeError):
             pass                     # the page went away
@@ -652,12 +677,9 @@ class Dashboard:
 
     async def api_pause(self, request):
         """{"ip": ..., "paused": true|false} — the switch in a device's sheet."""
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response({"ok": False, "error": "bad JSON"}, status=400)
-        ip = str((body or {}).get("ip", ""))
-        if not isinstance((body or {}).get("paused"), bool) or self.a.inv.get(ip) is None:
+        body = await self._body(request) or {}
+        ip = str(body.get("ip") or "")
+        if not isinstance(body.get("paused"), bool) or self.a.inv.get(ip) is None:
             return web.json_response({"ok": False, "error": "unknown device"}, status=400)
         r = self.a.set_paused(ip, body["paused"], "dashboard")
         return web.json_response(r, status=200 if r["ok"] else 409)
@@ -669,6 +691,11 @@ class Dashboard:
             return web.json_response({"ok": False, "error": "bad JSON"}, status=400)
         r = self.a.set_model(body["on"], "dashboard")
         return web.json_response(r, status=200 if r["ok"] else 409)
+
+    def _who(self, request) -> Optional[dict]:
+        """Which browser approves or accepts something (login.py)."""
+        return None if self.login is None else self.login.who(
+            request.cookies.get(COOKIE, ""), request.remote or "", request.headers.get("User-Agent", ""))
 
     async def api_action(self, request):
         """{"id", "approve": true|false} — a proposal's buttons on the page, from a logged-in
@@ -683,11 +710,7 @@ class Dashboard:
             return web.json_response(r, status=200 if r.get("ok") else 409)
         if body is None or not isinstance(body.get("approve"), bool):
             return web.json_response({"ok": False, "error": "bad request"}, status=400)
-        who = None
-        if self.login is not None:
-            who = self.login.who(request.cookies.get(COOKIE, ""), request.remote or "",
-                                 request.headers.get("User-Agent", ""))
-        r = self.a.actions.decide(body.get("id"), body["approve"], "dashboard", who=who)
+        r = self.a.actions.decide(body.get("id"), body["approve"], "dashboard", who=self._who(request))
         return web.json_response(r, status=200 if r.get("ok") else 409)
 
     async def api_reboot(self, request):
@@ -757,11 +780,7 @@ class Dashboard:
         hk = getattr(self.a, "hostkeys", None)
         if body is None or hk is None or not isinstance(body.get("fps"), list):
             return web.json_response({"ok": False, "error": "bad request"}, status=400)
-        who = None
-        if self.login is not None:
-            who = self.login.who(request.cookies.get(COOKIE, ""), request.remote or "",
-                                 request.headers.get("User-Agent", ""))
-        r = await hk.accept(str(body.get("ip") or ""), body["fps"], who=who)
+        r = await hk.accept(str(body.get("ip") or ""), body["fps"], who=self._who(request))
         return web.json_response(r, status=200 if r.get("ok") else 409)
 
     async def api_security(self, request):
@@ -960,7 +979,7 @@ class Dashboard:
         if body is not None and body.get("wan") is not None:
             try:
                 x = wanexplain.explain(self.a, float(body["wan"]))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 x = None
             if x is None:
                 return web.json_response({"ok": False, "error": "no such event"}, status=404)
@@ -990,42 +1009,10 @@ class Dashboard:
             return await self._guard(request, handler)
 
         app = web.Application(middlewares=[guard], client_max_size=128 * 1024)
-        app.router.add_get("/", self.index)
-        app.router.add_get("/api/state", self.api_state)
-        app.router.add_get("/api/device", self.api_device)
-        app.router.add_get("/api/history", self.api_history)
-        app.router.add_get("/api/timeline", self.api_timeline)
-        app.router.add_get("/api/wan_event", self.api_wan_event)
-        app.router.add_get("/api/stream", self.api_stream)
-        app.router.add_get("/api/seen", self.api_seen)
-        app.router.add_get("/api/chat", self.api_chat)
-        app.router.add_get("/api/login", self.api_login_state)
-        app.router.add_post("/api/login", self.api_login)
-        app.router.add_post("/api/logout", self.api_logout)
-        for path in STATIC:
-            app.router.add_get(path, self.static)
-        app.router.add_post("/api/check", self.api_check)
-        app.router.add_post("/api/ask", self.api_ask)
-        app.router.add_post("/api/ask/stop", self.api_ask_stop)
-        app.router.add_post("/api/ask/retry", self.api_ask_retry)
-        app.router.add_post("/api/chat/delete", self.api_chat_delete)
-        app.router.add_post("/api/pause", self.api_pause)
-        app.router.add_post("/api/model", self.api_model)
-        app.router.add_post("/api/action", self.api_action)
-        app.router.add_post("/api/reboot", self.api_reboot)
-        app.router.add_post("/api/upgrade", self.api_reboot)
-        app.router.add_post("/api/updates", self.api_updates)
-        app.router.add_post("/api/backups", self.api_backups)
-        app.router.add_post("/api/sites", self.api_sites)
-        app.router.add_post("/api/security", self.api_security)
-        app.router.add_post("/api/hostkey", self.api_hostkey)
-        app.router.add_post("/api/memory", self.api_memory)
-        app.router.add_post("/api/rename", self.api_rename)
-        app.router.add_post("/api/ports", self.api_ports)
-        app.router.add_post("/api/routine", self.api_routine)
-        app.router.add_post("/api/reviews", self.api_reviews)
-        app.router.add_post("/api/fix", self.api_fix)
-        app.router.add_post("/api/scorecard", self.api_scorecard)
+        for path, handler in GETS.items():
+            app.router.add_get(path, getattr(self, handler))
+        for path, handler in POSTS.items():
+            app.router.add_post(path, getattr(self, handler))
         self.settings_routes.routes(app)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
@@ -1060,8 +1047,18 @@ def _fingerprint(body: dict) -> str:
     """What the page would draw differently — the time and the package lists' ages, which
     change on every read, left out (nothing else does)."""
     import hashlib
-    import json
     return hashlib.sha1(json.dumps(_strip(body), sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _bare(host) -> str:
+    """A Host header without its port: "192.168.88.2", "[fd00::5]"."""
+    h = str(host or "")
+    return h if h.endswith("]") else h.rsplit(":", 1)[0]
+
+
+def host_name(request) -> str:
+    """The name or address the browser asked for, lower case, without port or brackets."""
+    return _bare(request.host).strip("[]").lower()
 
 
 def _https(request) -> bool:
@@ -1116,5 +1113,4 @@ def _histories(db_path: str, ips: list, now: float, want_u7: bool):
 
 
 def _dumps(obj) -> str:
-    import json
     return json.dumps(obj, ensure_ascii=False, default=str)

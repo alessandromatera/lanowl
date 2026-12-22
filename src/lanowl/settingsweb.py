@@ -40,20 +40,16 @@ login is the guard, and nothing asks the password again.
   GET  /api/setup                 does the first-run setup apply (no devices, or the example's)
   POST /api/setup/router          {dhcp_source, credentials, user?, password?} -> logged in?
                                   how many leases? (a typed login is tried, not written)
-  POST /api/setup/leases          the same router: its DHCP list and the fixed addresses in its
-                                  ARP table, for picking
   POST /api/setup/find            {with_router, the router as above}: Find my devices — the
                                   router's lists, one ping sweep, a few ports on each (identify.py)
   POST /api/setup/try             {ip, kind, user, password | token, how}: a device's login,
                                   tried the way lanowl will use it (trylogin.py); never written
-  POST /api/setup/sweep           {dhcp_source?} no MikroTik: who answers a ping on the main
-                                  network (the main site's, else the router's /24, else lanowl's)
   POST /api/setup/telegram        {token} -> the bot's name (getMe)
   POST /api/setup/telegram/chats  {token, offset} -> the chats that wrote to it (getUpdates)
   POST /api/setup/telegram/hello  {token, chat_id} -> one line to that chat
   POST /api/setup/write           {devices, router?, logins?, telegram?, timezone?,
-                                   preview | bases}: secrets.yaml, inventory.yaml,
-                                  config.yaml, in that order
+                                   preview | bases}: secrets.yaml, config.yaml,
+                                  inventory.yaml: all of them or none
   POST /api/setup/claim           {code, password}: the first password, from the setup code
 
 A secret the page sends is checked, written, and never sent back: no route answers with one,
@@ -64,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import html
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -71,10 +68,11 @@ import time
 from urllib.parse import urlsplit
 
 from . import access, schema
-from .login import COOKIE, MAX_LEN, MIN_LEN, SESSION_S, hash_password, verify
-from .model import scan_deny
-from .settings import NAMES, digest
-from .yamledit import load
+from .checks import _exec
+from .login import COOKIE, MAX_LEN, MIN_LEN, SESSION_S, hash_password
+from .model import in_loop, scan_deny
+from .settings import RESTART, digest, parsed
+from .yamledit import load, not_yaml
 
 log = logging.getLogger("lanowl.settingsweb")
 
@@ -86,7 +84,6 @@ except Exception:  # pragma: no cover
 CRITS = ("critical", "high", "warning", "low", "info")
 CHECKS = ("icmp", "tcp", "http", "snmp", "arp", "link", "lease")
 _IP = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
-_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")      # a login's name in secrets.yaml
 _TG_TOKEN = re.compile(r"^\d{3,15}:[A-Za-z0-9_-]{20,64}$")
 SECRET_MAX = 1024
@@ -100,6 +97,18 @@ GUESS = (("mikrotik", "mikrotik"), ("routerboard", "mikrotik"), ("shelly", "shel
 def guess_kind(vendor: str) -> str:
     v = (vendor or "").lower()
     return next((k for m, k in GUESS if m in v), "")
+
+
+def _row(ip: str, mac: str = "") -> dict:
+    """A device the setup found, before anything else is known of it."""
+    from .oui import vendor
+    v = vendor(mac) if mac else ""
+    return {"ip": ip, "mac": mac, "name": "", "comment": "", "vendor": v, "kind": guess_kind(v), "static": False,
+            "status": "", "last_seen": "", "here": False, "how": []}
+
+
+def _octets(ip: str) -> tuple:
+    return tuple(int(o) for o in ip.split("."))
 
 
 def _clean_backup(b: dict) -> tuple:
@@ -203,8 +212,14 @@ def clean_device(d: dict, kinds: dict) -> tuple:
                 out[k] = bk
             else:
                 out[k] = d[k]
+    out["checks"], err = _clean_checks(d.get("checks"))
+    return (None, err) if err else (_ordered(out, {}), "")
+
+
+def _clean_checks(raw) -> tuple:
+    """(a device's checks, error); a ping when there are none."""
     checks = []
-    for c in d.get("checks") or []:
+    for c in raw or []:
         if not isinstance(c, dict) or c.get("type") not in CHECKS:
             return None, f"a check is one of {', '.join(CHECKS)}"
         c = {k: v for k, v in c.items() if v not in (None, "")}
@@ -224,8 +239,38 @@ def clean_device(d: dict, kinds: dict) -> tuple:
         if c["type"] == "link" and not (c.get("iface") or c.get("interface")):
             return None, "a link check needs the router port the device hangs off, e.g. ether3"
         checks.append(c)
-    out["checks"] = checks or [{"type": "icmp"}]
-    return _ordered(out, {}), ""
+    return checks or [{"type": "icmp"}], ""
+
+
+class _Bad(Exception):
+    """What the page sent cannot be done, and why, in words for the page."""
+
+
+def _part(d: dict, key: str) -> dict:
+    """A section of a file, or of what the page sent; {} when it is not there or is no section."""
+    v = d.get(key)
+    return v if isinstance(v, dict) else {}
+
+
+def _devices(raw: dict) -> list:
+    """inventory.yaml's devices, from its data."""
+    devs = raw.get("devices")
+    return [d for d in devs if isinstance(d, dict)] if isinstance(devs, list) else []
+
+
+def _choose_features(devs: list, feats: dict, kinds: dict, ha: bool) -> set:
+    """What lanowl does with the devices it can log in to: each feature chosen that their kind can
+    do, into `devs` (their `manage`). The features some device has now."""
+    wanted = [f for k, fs in (("updates", ["updates"]), ("security", ["security"]), ("config", ["config"]),
+                              ("approve", ["reboot", "upgrade"])) if feats.get(k) for f in fs]
+    on = set()
+    for i, d in enumerate(devs):
+        reach = d.get("credentials") or d.get("kind") == "shelly" or (d.get("kind") == "homeassistant" and ha)
+        can = [f for f in wanted if f in kinds.get(d.get("kind") or "", [])]
+        if can and reach and not d.get("manage"):
+            devs[i] = _ordered({**d, "manage": can}, {})
+            on.update(can)
+    return on
 
 
 class SettingsRoutes:
@@ -263,8 +308,6 @@ class SettingsRoutes:
         r.add_post("/api/settings/lanowl/update", self.lanowl_update)
         r.add_get("/api/setup", self.setup)
         r.add_post("/api/setup/router", self.router)
-        r.add_post("/api/setup/leases", self.leases)
-        r.add_post("/api/setup/sweep", self.sweep)
         r.add_post("/api/setup/find", self.find)
         r.add_post("/api/setup/try", self.try_login)
         r.add_post("/api/setup/telegram", self.tg_check)
@@ -276,7 +319,8 @@ class SettingsRoutes:
     # --- helpers --------------------------------------------------------------------------
     @staticmethod
     def _j(body, status=200):
-        return web.json_response(body, status=status)
+        # default=str: a date in a file (`note: 2026-12-01`) is a date for YAML too
+        return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False, default=str))
 
     # --- Settings ---------------------------------------------------------------------------
     async def get(self, request):
@@ -288,26 +332,35 @@ class SettingsRoutes:
         # only --no-llm (no model for this run at all) skips it.
         if agent is not None and not self.a._no_llm_cli and model_set(self.a.cfg):
             await agent.think_levels()
-        out = {"ok": True, **s.view(), **s.values(),
-               "secrets": {**secrets_view(self.a.cfg, self.a.inv), "file": s.files["secrets"].status(),
-                           "base": digest(s.files["secrets"].read())},
+        view = s.view()
+        sec = view["files"]["secrets"]
+        out = {"ok": True, **view, **s.values(),
+               "secrets": {**secrets_view(self.a.cfg, self.a.inv), "file": sec, "base": sec["base"]},
                "restart": {"waiting": self.a.restart_blockers(), "since": self.a._started,
                            "answering": int(getattr(getattr(self.a, "chat", None), "answering", 0) or 0)},
                "login": {"on": bool(self.d.login and self.d.login.on),
                          "source": self.d.login.source if self.d.login else ""},
-               "sites": sites_view(load(s.files["config"].read()) or {},
-                                   load(s.files["inventory"].read()) or {})}
+               "sites": sites_view(s.files["config"].data(), s.files["inventory"].data())}
         wh = getattr(self.a, "webhook", None)
         if wh is not None:
             out["webhook"] = wh.status()           # what the Webhook section's line says
         return self._j(out)
 
-    async def plan(self, request):
-        body = await self.d._body(request)
-        name = str((body or {}).get("file") or "")
-        if name not in NAMES or not isinstance(body.get("ops"), list):
-            return self._j({"ok": False, "error": "bad request"}, 400)
+    @staticmethod
+    def _file_ops(body: dict) -> tuple:
+        """(file, operations, error) of a change to config.yaml or inventory.yaml. Never of
+        secrets.yaml: that one is written login by login, token by token (`secret`)."""
+        name = str(body.get("file") or "")
+        if name not in RESTART or not isinstance(body.get("ops"), list):
+            return "", [], "bad request"
         ops, err = _ops(body["ops"])
+        if not err and any(tuple(o["path"][:len(h)]) == h[:len(o["path"])] for o in ops for h in schema.HASHES
+                           if name == "config"):
+            err = "the password has a button of its own"
+        return name, ops, err
+
+    async def plan(self, request):
+        name, ops, err = self._file_ops(await self.d._body(request) or {})
         if err:
             return self._j({"ok": False, "error": err}, 400)
         p = self.s.plan_inventory(ops) if name == "inventory" else self.s.plan(name, ops)
@@ -315,15 +368,10 @@ class SettingsRoutes:
         return self._j(p, 200 if p["ok"] else 409)
 
     async def save(self, request):
-        body = await self.d._body(request)
-        name = str((body or {}).get("file") or "")
-        if name not in NAMES or not isinstance(body.get("ops"), list):
-            return self._j({"ok": False, "error": "bad request"}, 400)
-        ops, err = _ops(body["ops"])
+        body = await self.d._body(request) or {}
+        name, ops, err = self._file_ops(body)
         if err:
             return self._j({"ok": False, "error": err}, 400)
-        if any(tuple(o["path"][:2]) in schema.HASHES for o in ops):
-            return self._j({"ok": False, "error": "the password has a button of its own"}, 400)
         if name == "inventory":      # a device that leaves takes its login and host key (settings.py)
             r = self.s.save_inventory(ops, str(body.get("base") or ""), str(body.get("sbase") or ""),
                                       request.remote or "")
@@ -356,6 +404,10 @@ class SettingsRoutes:
         r = self._write_hash(hashed, request.remote or "", "save")
         if not r["ok"]:
             return self._j(r, 409)
+        if not r["in_config"] and lg.cfg_raw:        # config.yaml's wins: another one would open nothing
+            return self._j({"ok": False, "error": "the password is in config.yaml (web.password_hash), and lanowl "
+                            "cannot write it there: " + (self.s.file_view("config")["why_text"] or r.get("error") or
+                            "change it by hand, with lanowl --hash-password")}, 409)
         lg.set_from_page(hashed, r["in_config"])
         resp = self._j({"ok": True, "in_config": r["in_config"]})
         resp.del_cookie(COOKIE, path="/")
@@ -370,7 +422,7 @@ class SettingsRoutes:
         r = self.s.save("config", [{"op": "set", "path": ["web", "password_hash"], "value": hashed}],
                         base, ip, how=how)
         if r.get("why") == "check":       # a check that fails over a password is no reason to keep it out
-            return {"ok": True, "in_config": False}
+            return {"ok": True, "in_config": False, "error": r["error"]}
         return {**r, "in_config": bool(r.get("ok"))}
 
     async def restart(self, request):
@@ -405,16 +457,14 @@ class SettingsRoutes:
         body = await self.d._body(request) or {}
         if body.get("site") is not None and not isinstance(body.get("site"), dict):
             return self._j({"ok": False, "error": "bad request"}, 400)
-        text = self.s.files["config"].read()
-        raw = load(text) or {}
-        new, err = site_list(raw, load(self.s.files["inventory"].read()) or {},
+        new, err = site_list(self.s.files["config"].data(), self.s.files["inventory"].data(),
                              str(body.get("key") or "") or None, body.get("site"))
         if err:
             return self._j({"ok": False, "error": err}, 400)
         ops = [{"op": "set", "path": ["sites", "list"], "value": new}] if new else \
             [{"op": "del", "path": ["sites", "list"]}]
         if body.get("preview"):
-            p = self.s.plan("config", ops, text)
+            p = self.s.plan("config", ops)
             p.pop("text", None)
             return self._j(p, 200 if p["ok"] else 409)
         r = self.s.save("config", ops, str(body.get("base") or ""), request.remote or "")
@@ -468,23 +518,21 @@ class SettingsRoutes:
 
     async def devices(self, request):
         from .kinds import FEATURES, SWITCH
-        text = self.s.files["inventory"].read()
-        raw = load(text) or {}
+        raw, inv = self.s.files["inventory"].data(), self.s.file_view("inventory")
         logins = access.shared(self.a.cfg).data()["logins"]
         used = {}
-        for dev in raw.get("devices") or []:
-            if isinstance(dev, dict) and dev.get("credentials"):
+        for dev in _devices(raw):
+            if dev.get("credentials"):
                 used.setdefault(str(dev["credentials"]), []).append(str(dev.get("name") or dev.get("ip")))
         sites = getattr(self.a, "sites", None)
-        fcfg = load(self.s.files["config"].read()) or {}
-        fcfg = fcfg if isinstance(fcfg, dict) else {}
+        fcfg = self.s.files["config"].data()
         watched = []
         if sites is not None:
             for ip, w in (sites.rec.get("watch") or {}).items():
                 dev = self.a.inv.get(ip)
                 watched.append({"ip": ip, "name": dev.name if dev else w.get("name"), "mac": w.get("mac"),
                                 "site": w.get("site")})
-        return self._j({"ok": True, "base": digest(text), "devices": raw.get("devices") or [],
+        return self._j({"ok": True, "base": inv["base"], "devices": raw.get("devices") or [],
                         "groups": inv_groups(raw), "kinds": self._kinds(), "key_kinds": self._key_kinds(),
                         "features": FEATURES, "scan_deny": sorted(scan_deny(fcfg)),
                         # as the file says now (a save shows at once), and as lanowl runs
@@ -497,7 +545,7 @@ class SettingsRoutes:
                         "secrets": {"writable": self.s.files["secrets"].status()["writable"],
                                     "public_key": public_key(self.a.cfg),
                                     "ha_token": bool(access.token(self.a.cfg, "homeassistant"))},
-                        "watched": watched, "status": self.s.files["inventory"].status()})
+                        "watched": watched, "status": inv})
 
     def _device_ops(self, body: dict, raw: dict) -> tuple:
         devs = raw.get("devices") or []
@@ -514,6 +562,11 @@ class SettingsRoutes:
         others = {str(x.get("ip")) for i, x in enumerate(devs) if isinstance(x, dict) and i != idx}
         if dev["ip"] in others:
             return None, f"{dev['ip']} is in inventory.yaml already"
+        parents = {str(x.get("ip")): str(x.get("depends_on") or "") for i, x in enumerate(devs)
+                   if isinstance(x, dict) and i != idx}
+        if in_loop(dev["ip"], {**parents, dev["ip"]: dev.get("depends_on", "")}):
+            return None, (f"{dev['name']} would be reached through itself: {dev['depends_on']} is "
+                          + ("its own address" if dev["depends_on"] == dev["ip"] else "behind it already"))
         if idx is None:
             return [{"op": "insert", "path": ["devices"], "value": dev}], ""
         # the fields the form does not edit stay as the file has them
@@ -532,8 +585,7 @@ class SettingsRoutes:
         if not self.s.files["secrets"].status()["writable"]:
             return None, "secrets.yaml cannot be written by lanowl: " + \
                 self.s.files["secrets"].status()["why"]
-        raw = load(self.s.files["secrets"].read()) or {}
-        have = raw.get("logins") if isinstance(raw.get("logins"), dict) else {}
+        have = _part(self.s.files["secrets"].data(), "logins")
         ops, err = login_op(name, {"user": lg.get("user"), "how": lg.get("how"), "value": lg.get("password")},
                             have.get(name))
         if err.startswith("nothing to save"):
@@ -556,7 +608,7 @@ class SettingsRoutes:
                 return self._j({"ok": False, "error": "a token goes with a homeassistant device"}, 400)
             sops = list(sops or []) + [{"op": "set", "path": ["tokens", "homeassistant"], "value": ha_tok}]
         text = self.s.files["inventory"].read()
-        ops, err = self._device_ops(body, load(text) or {})
+        ops, err = self._device_ops(body, self.s.files["inventory"].data())
         if err:
             return self._j({"ok": False, "error": err}, 400)
         if body.get("device") is None:        # Remove: the device, and what goes with it (settings.py)
@@ -568,8 +620,8 @@ class SettingsRoutes:
                                       request.remote or "")
             return self._j(r, 200 if r["ok"] else 409)
         if body.get("preview"):
-            sp = self.s.plan("secrets", sops) if sops else None
-            p = self.s.plan("inventory", ops, text, secrets_text=sp["text"] if sp and sp.get("ok") else None)
+            plans = self.s.plan_all(([("secrets", sops)] if sops else []) + [("inventory", ops)])
+            p, sp = plans["inventory"], plans.get("secrets")
             p.pop("text", None)
             if sp:
                 sp.pop("text", None)
@@ -580,45 +632,45 @@ class SettingsRoutes:
             return self._j(p, 200 if p["ok"] else 409)
         how = "watch" if body.get("how") == "watch" else "save"
         was = "inventory" in self.s.pending()
-        if sops:
-            rs = self.s.save("secrets", sops, str(body.get("sbase") or ""), request.remote or "")
-            rs.pop("text", None)
-            if not rs["ok"]:
-                return self._j(rs, 409)
-        r = self.s.save("inventory", ops, str(body.get("base") or ""), request.remote or "", how=how)
+        saved = self.s.save_all(([("secrets", sops, str(body.get("sbase") or ""))] if sops else [])
+                                + [("inventory", ops, str(body.get("base") or ""))], request.remote or "", how=how)
+        r = next((x for x in saved.values() if not x["ok"]), None) or saved["inventory"]
+        r.pop("text", None)
         sites = getattr(self.a, "sites", None)
         if r["ok"] and not body.get("ip") and dev.get("ip") and sites is not None \
                 and (sites.rec.get("watch") or {}).pop(str(dev["ip"]), None) is not None:
             sites._save()     # watched from a site's list until now: inventory.yaml has it, as Move does
         url = f"http://{dev.get('ip')}:8123"
-        if r["ok"] and ha_tok and str((self.a.cfg.get("access") or {}).get("ha_url") or "") != url:
-            c = self.s.files["config"]
+        c = self.s.files["config"]
+        if r["ok"] and ha_tok and str(_part(c.data(), "access").get("ha_url") or "") != url:
             rc = self.s.save("config", [{"op": "set", "path": ["access", "ha_url"], "value": url}], digest(c.read()),
                              request.remote or "")
             if not rc["ok"]:
                 r["warning"] = f"Home Assistant's address was not written: {rc.get('error')}"
-        if r["ok"] and how == "watch" and body.get("device"):
-            await self._watch_now(body["device"])
+        if r["ok"] and how == "watch" and await self._watch_now(body["device"]):
             self.s.applied("inventory", was)          # watched from now on: nothing waits for a restart
         return self._j(r, 200 if r["ok"] else 409)
 
-    async def _watch_now(self, dev: dict):
+    async def _watch_now(self, dev: dict) -> bool:
         """Watch: written to inventory.yaml, and pinged from now on, as before — no restart.
-        Probed at once, so the page shows it now and not at the next sweep."""
+        Probed at once, so the page shows it now and not at the next sweep. False for one that
+        lanowl runs with already: what changed of it waits for the restart."""
         from .model import inventory_from
         d, _ = clean_device(dev, self._kinds())
-        if d and self.a.inv.get(d["ip"]) is None:
-            self.a.inv.add(inventory_from({"devices": [d]}, "").devices[0])
-            probe = getattr(self.a, "probe_now", None)
-            if callable(probe):
-                try:
-                    await probe(d["ip"])
-                    return
-                except Exception:
-                    log.warning("settings: the first probe of %s failed", d["ip"], exc_info=True)
-            refresh = getattr(self.a, "refresh_report", None)
-            if callable(refresh):
-                refresh()
+        if not d or self.a.inv.get(d["ip"]) is not None:
+            return False
+        self.a.inv.add(inventory_from({"devices": [d]}, "").devices[0])
+        probe = getattr(self.a, "probe_now", None)
+        if callable(probe):
+            try:
+                await probe(d["ip"])
+                return True
+            except Exception:
+                log.warning("settings: the first probe of %s failed", d["ip"], exc_info=True)
+        refresh = getattr(self.a, "refresh_report", None)
+        if callable(refresh):
+            refresh()
+        return True
 
     async def mac(self, request):
         """The MAC the network gives an address now (Sites.find_mac): the device form fills it
@@ -663,7 +715,7 @@ class SettingsRoutes:
         if not rows:
             return self._j({"ok": False, "error": "nothing to move"}, 409)
         text = self.s.files["inventory"].read()
-        have = {str(x.get("ip")) for x in (load(text) or {}).get("devices") or [] if isinstance(x, dict)}
+        have = {str(x.get("ip")) for x in _devices(self.s.files["inventory"].data())}
         ops = [{"op": "insert", "path": ["devices"], "value": d} for d in rows if d["ip"] not in have]
         if body.get("preview"):
             p = self.s.plan("inventory", ops, text) if ops else {"ok": True, "diff": [], "changes": [], "problems": [],
@@ -683,7 +735,7 @@ class SettingsRoutes:
         """(ops, error) of one Secrets save: a login set or replaced, a token set or replaced,
         a login taken out (not while something still names it)."""
         op, name = str(body.get("op") or ""), str(body.get("name") or "").strip()
-        logins = raw.get("logins") if isinstance(raw.get("logins"), dict) else {}
+        logins = _part(raw, "logins")
         value = body.get("value")
         value = "" if value is None else str(value)
         if len(value) > SECRET_MAX or "\x00" in value:
@@ -723,7 +775,7 @@ class SettingsRoutes:
         body = await self.d._body(request) or {}
         f = self.s.files["secrets"]
         text = f.read()
-        ops, err = self._secret_ops(body, load(text) or {})
+        ops, err = self._secret_ops(body, f.data())
         if err:
             return self._j({"ok": False, "error": err}, 400)
         if body.get("preview"):
@@ -761,14 +813,14 @@ class SettingsRoutes:
     # --- the first-run setup ------------------------------------------------------------
     def _needed(self) -> str:
         """"empty" (no devices), "example" (still the example's seven), or ""."""
-        raw = load(self.s.files["inventory"].read()) or {}
-        devs = [d for d in raw.get("devices") or [] if isinstance(d, dict)]
+        raw, broken = parsed(self.s.files["inventory"].read())
+        devs = _devices(raw)
         if not devs:
-            return "empty"
+            return "" if broken else "empty"         # broken by hand is not new
         ex = schema.example_path("inventory.example.yaml")
         try:
             with open(ex, encoding="utf-8") as f:
-                exd = [str(d.get("ip")) for d in (load(f.read()) or {}).get("devices") or []]
+                exd = [str(d.get("ip")) for d in _devices(load(f.read()) or {})]
         except OSError:
             exd = []
         return "example" if exd and sorted(str(d.get("ip")) for d in devs) == sorted(exd) else ""
@@ -786,7 +838,7 @@ class SettingsRoutes:
                         "secrets_path": access.secrets_path(self.a.cfg),
                         "logins": [{"name": n, "user": x.user, "how": "key" if x.key else "password"}
                                    for n, x in sorted(d["logins"].items())],
-                        "groups": inv_groups(load(self.s.files["inventory"].read()) or {}),
+                        "groups": inv_groups(self.s.files["inventory"].data()),
                         "telegram": {"token": bool(tok), "where": where,
                                      "chat_id": str((self.a.cfg.get("telegram") or {}).get("chat_id") or "")},
                         "timezone": str(self.a.cfg.get("timezone") or ""), "tz_env": env_tz(),
@@ -877,38 +929,22 @@ class SettingsRoutes:
         pol = {p.strip() for p in str(gr[0].get("policy") or "").split(",")}
         return bool(pol & {"write", "policy", "reboot", "password"})
 
-    async def leases(self, request):
-        """The router's lists, for picking: its DHCP leases, and the devices with a fixed
-        address its ARP table holds on the main network (no lease, so no DHCP list shows
-        them: switches, access points, cameras, servers). Each marked when inventory.yaml
-        already has it."""
-        from .discovery import static_from_arp
-        from .oui import vendor
-        body = await self.d._body(request) or {}
-        cfg, err = self._router_cfg(body)
-        if err:
-            return self._j({"ok": False, "error": err}, 400)
-        out = await self._router_rows(cfg, self._typed(body))
-        return self._j(out, 200 if out["ok"] else 409)
-
     async def _router_rows(self, cfg: dict, typed) -> dict:
-        """The router's DHCP list and the fixed addresses in its ARP table, as rows."""
+        """The router's lists, as rows: its DHCP leases, and the devices with a fixed address its
+        ARP table holds on the main network (no lease, so no DHCP list shows them: switches,
+        access points, cameras, servers)."""
         from .discovery import held, static_from_arp
-        from .oui import vendor
         r = await self._rest(cfg, "ip/dhcp-server/lease", typed)
         if not r.ok:
             return {"ok": False, "error": f"the router's DHCP list could not be read: {r.detail}"}
         leases = [x for x in r.data.get("json") or [] if isinstance(x, dict)]
-        watched = {d.ip for d in self.a.inv.devices}
         rows = []
         for x in leases:
             ip, mac = held(x)
-            mac = mac.upper()
             if not _IP.match(ip) or x.get("disabled") == "true":
                 continue
-            v = vendor(mac)
-            rows.append({"ip": ip, "mac": mac, "name": str(x.get("host-name") or x.get("comment") or ""),
-                         "comment": str(x.get("comment") or ""), "vendor": v, "kind": guess_kind(v),
+            rows.append({**_row(ip, mac.upper()), "name": str(x.get("host-name") or x.get("comment") or ""),
+                         "comment": str(x.get("comment") or ""),
                          "static": x.get("dynamic") == "false", "status": str(x.get("status") or ""),
                          "last_seen": str(x.get("last-seen") or ""),
                          "here": x.get("status") == "bound", "how": ["DHCP"]})
@@ -921,16 +957,12 @@ class SettingsRoutes:
                 for x in static_from_arp(a.data.get("json") or [], leases, nets):
                     if x["ip"] in have:
                         continue
-                    v = vendor(x["mac"])
-                    rows.append({"ip": x["ip"], "mac": x["mac"], "name": "", "comment": "", "vendor": v,
-                                 "kind": guess_kind(v), "static": True, "fixed": True, "status": "",
-                                 "last_seen": "", "here": "ago" in x, "how": ["ARP"]})
+                    rows.append({**_row(x["ip"], x["mac"]), "static": True, "fixed": True, "here": "ago" in x,
+                                 "how": ["ARP"]})
                     fixed += 1
             else:
                 arp_error = f"its ARP table could not be read: {a.detail}"
-        for x in rows:
-            x["watched"] = x["ip"] in watched
-        rows.sort(key=lambda r: tuple(int(o) for o in r["ip"].split(".")))
+        rows.sort(key=lambda x: _octets(x["ip"]))
         host = re.sub(r"^https?://", "", cfg["mikrotik"]["dhcp_source"]).split(":")[0].split("/")[0]
         return {"ok": True, "router": host, "rows": rows, "fixed": fixed, "arp_error": arp_error,
                 "nets": [str(n) for n in nets], "dhcp": len(rows) - fixed}
@@ -940,25 +972,13 @@ class SettingsRoutes:
         address of the main network, then a few ports asked on each (identify.py) — what each
         one is, where it was seen, and why lanowl thinks so. Only on the page's button."""
         from . import identify
-        from .oui import vendor
         body = await self.d._body(request) or {}
         cfg, err = self._router_cfg(body)
         if err:
             return self._j({"ok": False, "error": err}, 400)
+        if body.get("ips") is not None:
+            return await self._find_these(body["ips"])
         rows, lines, out = {}, [], {"router": "", "fixed": 0, "arp_error": ""}
-        ips = body.get("ips")
-        if ips is not None:                       # Add a device by address: that one, asked alone
-            if not isinstance(ips, list) or not 0 < len(ips) <= 16 or not all(isinstance(x, str) and _private(x) for x in ips):
-                return self._j({"ok": False, "error": "an address of your home network, like 192.168.88.70"}, 400)
-            found = [{"ip": ip, "mac": "", "name": "", "comment": "", "vendor": "", "kind": "", "guess": "",
-                      "static": True, "status": "", "last_seen": "", "here": False, "how": ["added"]} for ip in ips]
-            await identify.find(found)
-            watched = {d.ip for d in self.a.inv.devices}
-            for x in found:
-                x["watched"] = x["ip"] in watched
-                if x["group"] == "unknown":            # asked for by hand: watched, not "don't know yet"
-                    x["group"] = "misc"
-            return self._j({"ok": True, "rows": found})
         if body.get("with_router") and cfg["mikrotik"]["dhcp_source"]:
             rr = await self._router_rows(cfg, self._typed(body))
             if rr["ok"]:
@@ -976,31 +996,40 @@ class SettingsRoutes:
             alive, macs, serr = await self._fping(net)
             lines.append({"t": f"one ping to every address of {net}", "n": len(alive), **({"error": serr} if serr else {})})
             for ip in alive:
-                if ip in rows:
-                    rows[ip]["here"] = True
-                    rows[ip]["how"].append("ping")
-                else:
-                    v = vendor(macs.get(ip, "")) if macs.get(ip) else ""
-                    rows[ip] = {"ip": ip, "mac": macs.get(ip, ""), "name": "", "comment": "", "vendor": v,
-                                "kind": guess_kind(v), "static": False, "status": "", "last_seen": "",
-                                "here": True, "how": ["ping"]}
+                row = rows.setdefault(ip, _row(ip, macs.get(ip, "")))
+                row["here"] = True
+                row["how"].append("ping")
         else:
             lines.append({"t": "the ping sweep", "n": 0, "error": why})
         if not rows:
             return self._j({"ok": False, "error": "; ".join(x.get("error", "") for x in lines if x.get("error"))
                             or "nothing answered", "lines": lines}, 409)
-        found = list(rows.values())
+        found = sorted(rows.values(), key=lambda x: _octets(x["ip"]))
         for x in found:
-            x["guess"] = x.get("kind") or ""           # the maker's guess, if the ports say nothing
+            x["guess"] = x["kind"]                     # the maker's guess, if the ports say nothing
         await identify.find(found)
         for x in found:
-            x["kind"] = x["kind"] or x.get("guess") or ""
+            x["kind"] = x["kind"] or x["guess"]
         lines.append({"t": "asked each one on a few ports: what it is", "n": len(found)})
-        watched = {d.ip for d in self.a.inv.devices}
+        return self._j({"ok": True, "rows": self._mark_watched(found), "lines": lines, **out})
+
+    async def _find_these(self, ips):
+        """Add a device by address: those ones, asked alone."""
+        from . import identify
+        if not isinstance(ips, list) or not 0 < len(ips) <= 16 or not all(isinstance(x, str) and _private(x) for x in ips):
+            return self._j({"ok": False, "error": "an address of your home network, like 192.168.88.70"}, 400)
+        found = [{**_row(ip), "guess": "", "static": True, "how": ["added"]} for ip in ips]
+        await identify.find(found)
         for x in found:
+            if x["group"] == "unknown":            # asked for by hand: watched, not "don't know yet"
+                x["group"] = "misc"
+        return self._j({"ok": True, "rows": self._mark_watched(found)})
+
+    def _mark_watched(self, rows: list) -> list:
+        watched = {d.ip for d in self.a.inv.devices}
+        for x in rows:
             x["watched"] = x["ip"] in watched
-        found.sort(key=lambda r: tuple(int(o) for o in r["ip"].split(".")))
-        return self._j({"ok": True, "rows": found, "lines": lines, **out})
+        return rows
 
     async def try_login(self, request):
         """Try: one login the way lanowl will log in to that kind, the device's own answer quoted
@@ -1015,14 +1044,16 @@ class SettingsRoutes:
         if now - self._tried.get(ip, 0) < 3:
             return self._j({"ok": False, "said": "a moment: the last try was just now"}, 429)
         self._tried[ip] = now
-        how = str(body.get("how") or "password")
+        how, own = str(body.get("how") or "password"), ""
         if body.get("login"):                      # a login secrets.yaml has: tried as it is there
             lg = access.shared(self.a.cfg).data()["logins"].get(str(body["login"]))
             if lg is None:
                 return self._j({"ok": False, "said": f"there is no login {body['login']!r}"})
             body = {**body, "user": lg.user, "password": lg.password}
-            how = "key" if lg.key and not lg.password else "password"
-        key = (access.shared(self.a.cfg).data().get("ssh_key") or "") if how == "key" else None
+            # by its key where lanowl goes in by it (kinds.py), even when it has a password for sudo
+            how = "key" if lg.key and (kind in self._key_kinds() or not lg.password) else "password"
+            own = lg.key if lg.key != "default" else ""
+        key = (own or access.ssh_key(self.a.cfg)) if how == "key" else None
         if how == "key" and not key:
             return self._j({"ok": False, "said": "lanowl has no ssh key yet"})
         acc = getattr(self.a, "access", None) or access.Access(self.a.cfg, self.a.inv)
@@ -1033,14 +1064,10 @@ class SettingsRoutes:
 
     async def _fping(self, net: str) -> tuple:
         """(addresses that answered one ping, {ip: mac} from this machine's ARP table, error)."""
-        try:
-            proc = await asyncio.create_subprocess_exec("fping", "-a", "-q", "-r", "1", "-t", "300", "-g", net,
-                                                        stdout=asyncio.subprocess.PIPE,
-                                                        stderr=asyncio.subprocess.DEVNULL)
-            o, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
-        except (OSError, asyncio.TimeoutError) as e:
-            return [], {}, f"the ping sweep did not run: {e}"
-        alive = [x.strip() for x in o.decode(errors="ignore").split() if _IP.match(x.strip())]
+        rc, out, err = await _exec(["fping", "-a", "-q", "-r", "1", "-t", "300", "-g", net], 60)
+        if rc not in (0, 1, 2):            # 1 and 2: some did not answer; anything else: it did not ping
+            return [], {}, f"the ping sweep did not run: {(err or out).strip()[-160:] or f'fping ended with {rc}'}"
+        alive = [x for x in out.split() if _IP.match(x)]
         macs = {}
         try:
             with open("/proc/net/arp", encoding="ascii") as f:
@@ -1051,42 +1078,6 @@ class SettingsRoutes:
         except OSError:
             pass
         return alive, macs, ""
-
-    async def sweep(self, request):
-        """No MikroTik: ping every address of the main network once (fping), then read the
-        host's ARP table for the MACs. Addresses, MACs, makers — no names."""
-        from .oui import vendor
-        body = await self.d._body(request) or {}
-        net, why = sweep_net(self.a.cfg, router_url(str(body.get("dhcp_source") or "")) or "",
-                             lan_ip(request, self.a.cfg))
-        if not net:
-            return self._j({"ok": False, "error": why}, 409)
-        nets = [net]
-        try:
-            proc = await asyncio.create_subprocess_exec("fping", "-a", "-q", "-r", "1", "-t", "300", "-g", *nets[:1],
-                                                        stdout=asyncio.subprocess.PIPE,
-                                                        stderr=asyncio.subprocess.DEVNULL)
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
-        except (OSError, asyncio.TimeoutError) as e:
-            return self._j({"ok": False, "error": f"the sweep did not run: {e}"}, 409)
-        alive = [x.strip() for x in out.decode(errors="ignore").split() if _IP.match(x.strip())]
-        arp = {}
-        try:
-            with open("/proc/net/arp", encoding="ascii") as f:
-                for ln in f.read().splitlines()[1:]:
-                    p = ln.split()
-                    if len(p) >= 4 and p[3] != "00:00:00:00:00:00":
-                        arp[p[0]] = p[3].upper()
-        except OSError:
-            pass
-        rows = []
-        for ip in alive:
-            mac = arp.get(ip, "")
-            v = vendor(mac) if mac else ""
-            rows.append({"ip": ip, "mac": mac, "name": "", "vendor": v, "kind": guess_kind(v),
-                         "static": False, "here": True, "last_seen": ""})
-        rows.sort(key=lambda r: tuple(int(o) for o in r["ip"].split(".")))
-        return self._j({"ok": True, "router": "", "rows": rows, "swept": nets[0], "swept_why": why})
 
     # --- Telegram, from the setup: the token, then /start -----------------------------------
     async def _tg(self, token: str, method: str, params: dict = None, timeout: float = 15) -> dict:
@@ -1177,138 +1168,115 @@ class SettingsRoutes:
         return self._j({"ok": True})
 
     async def write(self, request):
-        """The setup's last step: the logins and the bot's token into secrets.yaml, the picked
-        devices into inventory.yaml (the example's devices out), the router, the chat and the
-        time zone into config.yaml. In that order: each file is checked with the ones before it
-        as they will be."""
-        from .firstrun import env_tz, valid_tz
+        """The setup's last step: the logins and the bot's token into secrets.yaml, the router,
+        the chat and the time zone into config.yaml, the picked devices into inventory.yaml (the
+        example's devices out). In that order — a device's features may need what config.yaml
+        gets here (Home Assistant's address) — and all of them or none (Settings.save_all)."""
         body = await self.d._body(request) or {}
-        kinds = self._kinds()
-        devs = []
-        for d in body.get("devices") or []:
+        try:
+            w = self._setup_ops(body)
+        except _Bad as e:
+            return self._j({"ok": False, "error": str(e)}, 400)
+        files = [(n, w[n]) for n in ("secrets", "config", "inventory") if w[n]]
+        if body.get("preview"):
+            plans = self.s.plan_all(files)
+            for p in plans.values():
+                p.pop("text", None)
+            out = {"ok": all(p["ok"] for p in plans.values()), **{n: plans.get(n) for n in ("secrets", "config", "inventory")}}
+            return self._j(out, 200 if out["ok"] else 409)
+        bases, ip = _part(body, "bases"), request.remote or ""
+        r = self.s.save_all([(n, ops, str(bases.get(n) or "")) for n, ops in files], ip, how="setup", tell=False)
+        bad = next((x for x in r.values() if not x["ok"]), None)
+        if bad:
+            return self._j({"ok": False, **bad, "done": [n for n, x in r.items() if x["ok"]]}, 409)
+        if r:
+            await self._tell_setup(setup_line(w["devices"], cfg_router=w["router"], chat=bool(w["chat"]), ip=ip),
+                                   w["token"], w["chat"])
+        return self._j({"ok": True, **r})
+
+    def _setup_ops(self, body: dict) -> dict:
+        """What the setup's last page asks for: {"secrets", "config", "inventory": each file's
+        operations, "devices", "router": its address changes, "token", "chat"}. _Bad: what is wrong."""
+        kinds, devs = self._kinds(), []
+        for d in body.get("devices") if isinstance(body.get("devices"), list) else []:
             dev, err = clean_device(d, kinds)
             if err:
-                return self._j({"ok": False, "error": f"{d.get('ip') or '?'}: {err}"}, 400)
+                raise _Bad(f"{(d.get('ip') if isinstance(d, dict) else '') or '?'}: {err}")
             devs.append(dev)
         if len({d["ip"] for d in devs}) != len(devs):
-            return self._j({"ok": False, "error": "the same address twice"}, 400)
-        # secrets.yaml: the router's login as typed, the new logins the devices use, the token
-        stext = self.s.files["secrets"].read()
-        sraw = load(stext) or {}
-        have = sraw.get("logins") if isinstance(sraw.get("logins"), dict) else {}
-        router = body.get("router") or {}
-        sops = []
-        rname = str(router.get("credentials") or "").strip() or "router-read"
-        if self._typed(router):
-            if not _LOGIN.match(rname):
-                return self._j({"ok": False, "error": "the router login's name is letters, digits, - . and _"}, 400)
-            o, err = login_op(rname, {"user": router.get("user"), "how": "password", "value": router.get("password")},
-                              have.get(rname))
-            if err:
-                return self._j({"ok": False, "error": f"the router's login: {err}"}, 400)
-            sops += o
-        used = {str(d.get("credentials")) for d in devs if d.get("credentials")}
-        for name, lg in (body.get("logins") or {}).items() if isinstance(body.get("logins"), dict) else ():
-            if name not in used or name == rname and self._typed(router):
-                continue
-            if not _LOGIN.match(str(name)):
-                return self._j({"ok": False, "error": f"{name}: a login's name is letters, digits, - . and _"}, 400)
-            lg = lg if isinstance(lg, dict) else {}
-            o, err = login_op(str(name), {"user": lg.get("user"), "how": lg.get("how"), "value": lg.get("password")},
-                              have.get(name))
-            if err:
-                return self._j({"ok": False, "error": f"login {name}: {err}"}, 400)
-            sops += o
-        tg = body.get("telegram") if isinstance(body.get("telegram"), dict) else {}
-        token = self._tg_token(tg)
+            raise _Bad("the same address twice")
+        router, tg, ha = _part(body, "router"), _part(body, "telegram"), _part(body, "ha")
+        token, chat = self._tg_token(tg), str(tg.get("chat_id") or "").strip()
         if tg.get("token") and not token:
-            return self._j({"ok": False, "error": "the bot's token does not look like one"}, 400)
-        if token and token != access.token(self.a.cfg, "telegram"):
-            sops.append({"op": "set", "path": ["tokens", "telegram"], "value": token})
-        # Home Assistant: its token, and its address filled in from the device (access.ha_url)
-        ha = body.get("ha") if isinstance(body.get("ha"), dict) else {}
+            raise _Bad("the bot's token does not look like one")
+        if chat and not re.fullmatch(r"-?\d{1,20}", chat):
+            raise _Bad("a chat id is a number")
         ha_ip, ha_tok = str(ha.get("ip") or "").strip(), str(ha.get("token") or "").strip()
-        if ha_tok:
-            if not _IP.match(ha_ip) or len(ha_tok) > SECRET_MAX:
-                return self._j({"ok": False, "error": "Home Assistant: its address and its token"}, 400)
-            if ha_tok != access.token(self.a.cfg, "homeassistant"):
-                sops.append({"op": "set", "path": ["tokens", "homeassistant"], "value": ha_tok})
-        # what lanowl does with the devices it can log in to: each feature their kind can do, if chosen
-        feats = body.get("features") if isinstance(body.get("features"), dict) else {}
-        wanted = [f for k, fs in (("updates", ["updates"]), ("security", ["security"]), ("config", ["config"]),
-                                  ("approve", ["reboot", "upgrade"])) if feats.get(k) for f in fs]
-        on = set()
-        for i, d in enumerate(devs):
-            reach = d.get("credentials") or d.get("kind") == "shelly" or (d.get("kind") == "homeassistant" and ha_tok)
-            if wanted and d.get("kind") and reach and not d.get("manage"):
-                can = [f for f in wanted if f in kinds.get(d["kind"], [])]
-                if can:
-                    devs[i] = _ordered({**d, "manage": can}, {})
-                    on.update(can)
-        itext = self.s.files["inventory"].read()
-        raw = load(itext) or {}
-        have = [x for x in raw.get("devices") or [] if isinstance(x, dict)]
-        replace = self._needed() == "example"
-        iops = [{"op": "remove", "path": ["devices", i]} for i in range(len(have) - 1, -1, -1)] if replace else []
-        keep = set() if replace else {str(x.get("ip")) for x in have}
+        if ha_tok and (not _IP.match(ha_ip) or len(ha_tok) > SECRET_MAX):
+            raise _Bad("Home Assistant: its address and its token")
+        on = _choose_features(devs, _part(body, "features"), kinds, bool(ha_tok))
+        sops = self._setup_logins(router, _part(body, "logins"), {str(d["credentials"]) for d in devs if d.get("credentials")})
+        for name, tok in (("telegram", token), ("homeassistant", ha_tok)):
+            if tok and tok != access.token(self.a.cfg, name):
+                sops.append({"op": "set", "path": ["tokens", name], "value": tok})
+        cops = self._setup_config(router, chat, str(body.get("timezone") or "").strip(),
+                                  f"http://{ha_ip}:8123" if ha_tok else "", on)
+        # the example's devices leave, the owner's stay
+        have = _devices(self.s.files["inventory"].data())
+        example = self._needed() == "example"
+        iops = [{"op": "remove", "path": ["devices", i]} for i in range(len(have) - 1, -1, -1)] if example else []
+        keep = set() if example else {str(x.get("ip")) for x in have}
         iops += [{"op": "insert", "path": ["devices"], "value": d} for d in devs if d["ip"] not in keep]
-        cops = []
-        mk = self.a.cfg.get("mikrotik") or {}
+        return {"secrets": sops, "config": cops, "inventory": iops, "devices": devs, "token": token, "chat": chat,
+                "router": any(o["path"] == ["mikrotik", "dhcp_source"] and o["value"] for o in cops)}
+
+    def _setup_logins(self, router: dict, logins: dict, used: set) -> list:
+        """secrets.yaml's operations: the router's login as typed, and the new logins the devices use."""
+        have = _part(self.s.files["secrets"].data(), "logins")
+        rname, typed = str(router.get("credentials") or "").strip() or "router-read", self._typed(router)
+        todo = [(rname, {**router, "how": "password"}, "the router's login")] if typed else []
+        todo += [(str(n), lg if isinstance(lg, dict) else {}, f"login {n}") for n, lg in logins.items()
+                 if n in used and not (typed and n == rname)]
+        out = []
+        for name, lg, what in todo:
+            if not _LOGIN.match(name):
+                raise _Bad(f"{what}: its name is letters, digits, - . and _")
+            ops, err = login_op(name, {"user": lg.get("user"), "how": lg.get("how"), "value": lg.get("password")},
+                                have.get(name))
+            if err:
+                raise _Bad(f"{what}: {err}")
+            out += ops
+        return out
+
+    def _setup_config(self, router: dict, chat: str, tz: str, ha_url: str, on: set) -> list:
+        """config.yaml's operations; `on`: the features some device uses now, whose sections are
+        switched on with them."""
+        from .firstrun import env_tz, valid_tz
+        cur = self.s.files["config"].data()
+        want = []
         for k in ("dhcp_source", "credentials"):
-            v = str(router.get(k) or "").strip().rstrip("/") if k in router else None
-            if k == "dhcp_source" and v:
-                v = router_url(v)
-                if v is None:
-                    return self._j({"ok": False, "error": "the router's address is its IP address or name, "
-                                                          "e.g. 192.168.88.1"}, 400)
-            if v is not None and v != str(mk.get(k) or ""):
-                cops.append({"op": "set", "path": ["mikrotik", k], "value": v})
-        chat = str(tg.get("chat_id") or "").strip()
+            if k in router:
+                v = str(router.get(k) or "").strip().rstrip("/")
+                if k == "dhcp_source" and v:
+                    v = router_url(v)
+                    if v is None:
+                        raise _Bad("the router's address is its IP address or name, e.g. 192.168.88.1")
+                want.append((("mikrotik", k), v))
         if chat:
-            if not re.fullmatch(r"-?\d{1,20}", chat):
-                return self._j({"ok": False, "error": "a chat id is a number"}, 400)
-            if chat != str((self.a.cfg.get("telegram") or {}).get("chat_id") or ""):
-                cops.append({"op": "set", "path": ["telegram", "chat_id"], "value": chat})
-        tz = str(body.get("timezone") or "").strip()
-        if tz and valid_tz(tz) and not env_tz() and not str(self.a.cfg.get("timezone") or "").strip():
-            cops.append({"op": "set", "path": ["timezone"], "value": tz})
-        if ha_tok and str((self.a.cfg.get("access") or {}).get("ha_url") or "") != f"http://{ha_ip}:8123":
-            cops.append({"op": "set", "path": ["access", "ha_url"], "value": f"http://{ha_ip}:8123"})
+            want.append((("telegram", "chat_id"), chat))
+        if ha_url:
+            want.append((("access", "ha_url"), ha_url))
+        out = [{"op": "set", "path": [sec, k], "value": v} for (sec, k), v in want
+               if v != str(_part(cur, sec).get(k) or "")]
+        if tz and valid_tz(tz) and not env_tz() and not str(cur.get("timezone") or "").strip():
+            out.append({"op": "set", "path": ["timezone"], "value": tz})
         for sec, fs in (("updates", {"updates"}), ("exposure", {"security"}), ("configwatch", {"config"}),
                         ("actions", {"reboot", "upgrade"})):
-            if on & fs and not (self.a.cfg.get(sec) or {}).get("enabled"):
-                cops.append({"op": "set", "path": [sec, "enabled"], "value": True})
+            if on & fs and not _part(cur, sec).get("enabled"):
+                out.append({"op": "set", "path": [sec, "enabled"], "value": True})
                 if sec == "actions":
-                    cops.append({"op": "set", "path": ["actions", "mode"], "value": "live"})
-        if body.get("preview"):
-            sp = self.s.plan("secrets", sops, stext) if sops else None
-            after = sp["text"] if sp and sp.get("ok") else None
-            cp = self.s.plan("config", cops, secrets_text=after) if cops else None
-            out = {"ok": True, "secrets": sp, "config": cp,
-                   "inventory": self.s.plan("inventory", iops, itext, secrets_text=after,
-                                            config_text=cp["text"] if cp and cp.get("ok") else None) if iops else None}
-            for k in ("secrets", "inventory", "config"):
-                if out[k]:
-                    out[k].pop("text", None)
-                    out["ok"] = out["ok"] and out[k]["ok"]
-            return self._j(out, 200 if out["ok"] else 409)
-        bases = body.get("bases") or {}
-        ip = request.remote or ""
-        r = {"ok": True}
-        # config.yaml before inventory.yaml: a device's features may need what config.yaml gets
-        # here (Home Assistant's address); each is checked with the others as they will be
-        for name, ops in (("secrets", sops), ("config", cops), ("inventory", iops)):
-            if not ops:
-                continue
-            r[name] = self.s.save(name, ops, str(bases.get(name) or ""), ip, how="setup", tell=False)
-            r[name].pop("text", None)
-            if not r[name]["ok"]:
-                return self._j({"ok": False, **r[name], "done": [k for k in r if k not in ("ok", name)]}, 409)
-        if any(k in r for k in ("secrets", "inventory", "config")):
-            await self._tell_setup(setup_line(devs, cfg_router=bool(router.get("dhcp_source")) and
-                                              any(o["path"] == ["mikrotik", "dhcp_source"] for o in cops),
-                                              chat=bool(chat), ip=ip), token, chat)
-        return self._j(r)
+                    out.append({"op": "set", "path": ["actions", "mode"], "value": "live"})
+        return out
 
     async def _tell_setup(self, line: str, token: str, chat: str):
         """The setup's one Telegram line. Telegram is often set up by this very write, before
@@ -1369,6 +1337,9 @@ class SettingsRoutes:
                 return self._j({"ok": False, "why": "short"}, 400)
             hashed = await asyncio.get_running_loop().run_in_executor(None, hash_password, pw)
             w = self._write_hash(hashed, request.remote or "", "setup")
+            if not w.get("in_config") and lg.cfg_raw:      # the file's broken hash wins: this one would open nothing
+                return self._j({"ok": False, "why": "config", "error": "config.yaml has a web.password_hash that is not "
+                                "one, and lanowl cannot write the file: empty it there, then restart lanowl"}, 409)
             token = lg.set_from_page(hashed, bool(w.get("in_config")), keep_in=True)
             self._welcome_tz(str(body.get("timezone") or "").strip(), request.remote or "")
         resp = self._j({"ok": True, "in_config": bool(w.get("in_config"))})
@@ -1432,7 +1403,12 @@ def router_url(text: str):
         return ""
     if not re.match(r"^https?://", t, re.I):
         t = "http://" + t
-    return t if re.match(r"^https?://[A-Za-z0-9.\-\[\]:]+$", t, re.I) else None
+    try:
+        u = urlsplit(t)
+        good = bool(u.hostname) and (u.port is None or u.port > 0)
+    except ValueError:                    # half a bracket, a port that is none
+        good = False
+    return t if good and re.match(r"^https?://[A-Za-z0-9.\-\[\]:]+$", t, re.I) else None
 
 
 def _private(ip: str) -> bool:
@@ -1445,11 +1421,8 @@ def lan_ip(request, cfg: dict) -> str:
     """lanowl's address on the home network, as the devices see it: the address this page was
     opened at (behind Docker's NAT the container's own address is not the one the router
     sees), else the one lanowl found for itself. "" when neither is a LAN address."""
-    host = ""
-    try:
-        host = (request.host or "").rsplit(":", 1)[0].strip("[]") if request is not None else ""
-    except Exception:
-        host = ""
+    from .web import host_name
+    host = host_name(request) if request is not None else ""
     if _private(host):
         return host
     me = str(((cfg or {}).get("observer") or {}).get("host_ip") or "")
@@ -1526,8 +1499,8 @@ def _ops(raw) -> tuple:
             # a field edited as YAML (a list of maps, a catalog): parsed here, never by the page
             try:
                 v = yaml.safe_load(o["yaml"]) if o["yaml"].strip() else None
-            except yaml.YAMLError as e:
-                return None, f"{'.'.join(o['path'])} is not valid YAML: {str(e).splitlines()[0]}"
+            except Exception as e:
+                return None, f"{'.'.join(o['path'])}: {not_yaml(e)}"
             out.append({"op": "set", "path": o["path"], "value": v})
             continue
         out.append({"op": o["op"], "path": o["path"], **({"value": o.get("value")} if o["op"] == "set" else {})})
@@ -1549,7 +1522,10 @@ def router_nets(ip: str, text: str) -> list:
     except ValueError:
         return []
     nets = []
-    for m in re.finditer(r"(?:address=|inet )(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})", text or ""):
+    for ln in (text or "").splitlines():
+        m = re.search(r"(?:address=|inet )(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})", ln)
+        if not m or re.match(r"\s*\d+\s+[A-Z]*X[A-Z]*\s", ln):      # RouterOS: X, a disabled address
+            continue
         try:
             n = ipaddress.ip_interface(m.group(1)).network
         except ValueError:
@@ -1630,6 +1606,46 @@ def _site_key(name: str, taken: set) -> str:
     return k
 
 
+def _typed_nets(raw) -> tuple:
+    """(a site's networks as the page sent them — a list, or typed with commas — error)."""
+    nets = []
+    for n in re.split(r"[,\s]+", raw) if isinstance(raw, str) else raw:
+        n = str(n).strip()
+        if not n:
+            continue
+        try:
+            net = ipaddress.ip_network(n if "/" in n else n + "/32", strict=False)
+        except ValueError:
+            return [], f"{n} is not a network: write it like 192.168.0.0/24"
+        if net.version != 4:
+            return [], f"{n}: IPv4 networks only"
+        if str(net) not in nets:
+            nets.append(str(net))
+    return nets, ""
+
+
+def _site_router(router: str, home: bool, was: dict, others: list, raw_inv: dict, main: str) -> tuple:
+    """(what kind of router a site's is, error). `was`: the site as the file has it."""
+    if not _ipv4(router):
+        return "", f"{router} is not an address: the router's, like 192.168.0.1"
+    if home:
+        return "", "the main site's router is the one lanowl reads the DHCP list from (mikrotik.dhcp_source)"
+    if router == str(was.get("router") or "") and was.get("kind"):
+        return str(was["kind"]), ""       # as the file has it: written by hand, perhaps
+    dev = next((d for d in _devices(raw_inv or {}) if str(d.get("ip")) == router), None)
+    if dev is None:
+        return "", (f"{router} is not in inventory.yaml: add it in Settings → Devices first, "
+                    "as a mikrotik or an openwrt, with its login")
+    kind = SITE_ROUTERS.get(str(dev.get("kind") or ""), "")
+    if not kind:
+        return "", (f"{dev.get('name') or router} is {'a ' + str(dev['kind']) if dev.get('kind') else 'a device with no kind'}: "
+                    "lanowl reads a site's DHCP list from a mikrotik or an openwrt")
+    if router == main:
+        return "", f"{router} is the main router: its networks are the main site's"
+    s = next((s for s in others if str(s.get("router") or "") == router), None)
+    return (kind, "") if s is None else ("", f"{router} is {s.get('name') or s.get('key')}'s router already")
+
+
 def site_list(raw_cfg: dict, raw_inv: dict, key, site) -> tuple:
     """(the new `sites.list`, error): the site `key` (None: a new one) set to `site`
     {name, nets, router, criticality}, or removed (`site` None). The main site ("home") is
@@ -1644,60 +1660,29 @@ def site_list(raw_cfg: dict, raw_inv: dict, key, site) -> tuple:
     main = router_host(raw_cfg)
     if key and idx is None and not home:
         return None, f"there is no site {key} in config.yaml"
+    others = [s for i, s in enumerate(cur) if i != idx]
+    if site is None and not key:
+        return None, "which site?"
     if site is None:
         if home:
             return None, "the main site stays: change its name or its networks instead"
-        return cur[:idx] + cur[idx + 1:], ""
+        return others, ""
     was = cur[idx] if idx is not None else {}
-    others = [s for i, s in enumerate(cur) if i != idx]
     name = re.sub(r"\s+", " ", str(site.get("name") or "")).strip()
     if not name or len(name) > 40:
         return None, "Give the site a name, up to 40 characters"
-    nets = []
-    raw_nets = site.get("nets") or []
-    if isinstance(raw_nets, str):
-        raw_nets = re.split(r"[,\s]+", raw_nets)
-    for n in raw_nets:
-        n = str(n).strip()
-        if not n:
-            continue
-        try:
-            net = ipaddress.ip_network(n if "/" in n else n + "/32", strict=False)
-        except ValueError:
-            return None, f"{n} is not a network: write it like 192.168.0.0/24"
-        if net.version != 4:
-            return None, f"{n}: IPv4 networks only"
-        if str(net) not in nets:
-            nets.append(str(net))
+    nets, err = _typed_nets(site.get("nets") or [])
+    if err:
+        return None, err
     if not nets and not home:
         return None, "A site needs its network: the addresses on its side, like 192.168.0.0/24"
-    for s in others:
-        for n in _site_nets(s):
-            if str(n) in nets:
-                return None, f"{n} is {s.get('name') or s.get('key')}'s already"
+    taken = next(((n, s) for s in others for n in _site_nets(s) if str(n) in nets), None)
+    if taken:
+        return None, f"{taken[0]} is {taken[1].get('name') or taken[1].get('key')}'s already"
     router = str(site.get("router") or "").strip()
-    kind = ""
-    if router and not _ipv4(router):
-        return None, f"{router} is not an address: the router's, like 192.168.0.1"
-    if router and home:
-        return None, "the main site's router is the one lanowl reads the DHCP list from (mikrotik.dhcp_source)"
-    if router and router == str(was.get("router") or "") and was.get("kind"):
-        kind = str(was["kind"])            # as the file has it: written by hand, perhaps
-    elif router:
-        dev = next((d for d in (raw_inv or {}).get("devices") or []
-                    if isinstance(d, dict) and str(d.get("ip")) == router), None)
-        if dev is None:
-            return None, (f"{router} is not in inventory.yaml: add it in Settings → Devices first, "
-                          "as a mikrotik or an openwrt, with its login")
-        kind = SITE_ROUTERS.get(str(dev.get("kind") or ""), "")
-        if not kind:
-            return None, (f"{dev.get('name') or router} is {'a ' + str(dev['kind']) if dev.get('kind') else 'a device with no kind'}: "
-                          "lanowl reads a site's DHCP list from a mikrotik or an openwrt")
-        if router == main:
-            return None, f"{router} is the main router: its networks are the main site's"
-        s = next((s for s in others if str(s.get("router") or "") == router), None)
-        if s is not None:
-            return None, f"{router} is {s.get('name') or s.get('key')}'s router already"
+    kind, err = _site_router(router, home, was, others, raw_inv, main) if router else ("", "")
+    if err:
+        return None, err
     if main and not home and _ipv4(main):
         n = next((n for n in nets if ipaddress.ip_address(main) in ipaddress.ip_network(n)), None)
         if n:
@@ -1785,20 +1770,7 @@ def secrets_view(cfg: dict, inv) -> dict:
     """secrets.yaml by name: what is set, what is missing, what uses it. Never a value."""
     f = access.shared(cfg)
     d = f.data()
-    used: dict = {}
-    for dev in (inv.devices if inv is not None else []):
-        n = str(dev.attrs.get("credentials") or "")
-        if n:
-            used.setdefault(n, []).append(dev.name)
-    for ip, n in d["devices"].items():
-        used.setdefault(n, []).append(ip)
-    for sec in ("mikrotik", "mqtt"):
-        if sec == "mqtt" and not (cfg.get("mqtt") or {}).get("host"):
-            continue
-        if sec == "mikrotik" and not (cfg.get("mikrotik") or {}).get("dhcp_source"):
-            continue
-        used.setdefault(access.service_login_name(cfg, sec), []).append(
-            "the router's login, for reading it" if sec == "mikrotik" else "the MQTT broker")
+    used = login_users(cfg, inv, d)
     logins = [{"name": n, "set": True, "type": "key + password" if lg.key and lg.password else
                "key" if lg.key else "password", "how": "key" if lg.key else "password", "user": lg.user,
                "used_by": used.get(n, [])} for n, lg in sorted(d["logins"].items())]

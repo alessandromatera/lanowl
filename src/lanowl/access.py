@@ -57,6 +57,7 @@ import binascii
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -84,10 +85,19 @@ class Login(NamedTuple):
         return f"Login(user={self.user!r}, password=***, key={self.key!r})"
 
 
+def is_address(s) -> bool:
+    try:
+        ipaddress.ip_address(str(s))
+    except ValueError:
+        return False
+    return True
+
+
 def parse(text: str) -> dict:
     """{"logins": {name: Login}, "devices": {address: login name}, "tokens": {service: token},
     "ssh_key": path} from secrets.yaml's text. A login with neither a password nor a key is
-    dropped: it could log in to nothing. So is a blank token."""
+    dropped: it could log in to nothing. So is a blank token, and what is no address under
+    `devices:` ("odd": how many): a token put there by mistake must not pass for a login's name."""
     import yaml
     raw = yaml.safe_load(text) or {}
     if not isinstance(raw, dict):
@@ -97,14 +107,23 @@ def parse(text: str) -> dict:
         if not isinstance(v, dict):
             continue
         key = v.get("key")
-        key = "default" if key is True else str(key or "") if key is not False else ""
+        key = "default" if key is True else _path(key)
         if v.get("password") or key:
-            logins[str(name)] = Login(str(v.get("user") or ""), str(v.get("password") or ""), key)
-    devices = {str(ip): str(n) for ip, n in (raw.get("devices") or {}).items() if n}
+            user = v.get("user")
+            logins[str(name)] = Login("" if isinstance(user, (dict, list)) else str(user or ""),
+                                      str(v.get("password") or ""), key)
+    named = {str(ip): str(n) for ip, n in (raw.get("devices") or {}).items() if n}
+    devices = {ip: n for ip, n in named.items() if is_address(ip)}
     tokens = {str(k): str(v).strip() for k, v in (raw.get("tokens") or {}).items()
               if v is not None and str(v).strip()}
-    return {"logins": logins, "devices": devices, "tokens": tokens,
-            "ssh_key": str(raw.get("ssh_key") or "")}
+    return {"logins": logins, "devices": devices, "odd": len(named) - len(devices), "tokens": tokens,
+            "ssh_key": _path(raw.get("ssh_key"))}
+
+
+def _path(v) -> str:
+    """A key file's path, which the page and `--check` say; "" for the key itself pasted there."""
+    s = str(v or "").strip()
+    return "" if "\n" in s or "PRIVATE KEY" in s else s
 
 
 def sudo_sh(cmd: str, password: bool = True) -> str:
@@ -114,7 +133,7 @@ def sudo_sh(cmd: str, password: bool = True) -> str:
 
 
 def _empty() -> dict:
-    return {"logins": {}, "devices": {}, "tokens": {}, "ssh_key": ""}
+    return {"logins": {}, "devices": {}, "odd": 0, "tokens": {}, "ssh_key": ""}
 
 
 class SecretsFile:
@@ -145,11 +164,12 @@ class SecretsFile:
             log.info("access: %d login(s), %d token(s)%s read from %s",
                      len(self._data["logins"]), len(self._data["tokens"]),
                      f", {nd} device(s) by address" if nd else "", self.path)
-        except (OSError, ValueError) as e:
+        except OSError as e:
             self.error = f"unreadable: {e}"
             log.warning("access: %s %s", self.path, self.error)
             self._data = _empty()
-        except Exception as e:              # a YAML error must not take the monitor down
+        except Exception as e:              # a YAML error must not take the monitor down; its own
+            # words are never said: they quote the line, and the password on it
             self.error = f"not valid YAML: {type(e).__name__}"
             log.warning("access: %s is %s", self.path, self.error)
             self._data = _empty()
@@ -767,4 +787,7 @@ def report(cfg: dict, inv=None) -> tuple:
     for ip, n in d["devices"].items():
         if n not in have:
             row("✗", "login", f"devices: {ip} names {n!r}, which secrets.yaml does not have")
+    if d["odd"]:
+        row("✗", "login", f"devices: {d['odd']} line(s) with no address: each is `address: a login's name`, "
+                          "and a password or a token there is not read")
     return "\n".join(lines), bad
