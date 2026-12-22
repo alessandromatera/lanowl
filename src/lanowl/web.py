@@ -450,8 +450,9 @@ class Dashboard:
             return {"state": "off"}
         out = {"tg": lg._telegram(), "chat": lg._chat(), "cfg": bool(lg.cfg_raw),
                "cfg_bad": bool(lg.cfg_raw and not lg.cfg_hash)}
-        if not lg.hash:
-            return {**out, "state": "none", "code": bool(lg.setup_code)}
+        if not lg.hash:                  # five wrong setup codes lock it too: said here, or the form came back
+            until = lg.locked()
+            return {**out, "state": "locked" if until else "none", "code": bool(lg.setup_code), **({"until": until} if until else {})}
         if request is not None and lg.check(request.cookies.get(COOKIE, "")):
             return {**out, "state": "in"}
         until = lg.locked()

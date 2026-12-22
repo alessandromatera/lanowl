@@ -143,7 +143,7 @@ function render(st) {
     : none ? "The dashboard stays closed until it has one." : (S.where || "");
   if (locked) {
     $("lk-h").textContent = "Login locked until " + hm(S.until);
-    $("lk-p").textContent = "Five wrong passwords in a row." + (S.tg ? " Telegram has been told." : "") +
+    $("lk-p").textContent = (S.code ? "Five wrong setup codes in a row." : "Five wrong passwords in a row.") + (S.tg ? " Telegram has been told." : "") +
       " Try again after " + hm(S.until) + (S.chat && !S.cfg ? ", or set a new password with /password on Telegram, which also lifts the lock." : ".");
   }
   if (none) {
@@ -176,6 +176,7 @@ $("f").addEventListener("submit", async e => {
   if (j.why === "locked") { render({state: "locked", until: j.until}); return; }
   if (j.why === "none") { render({state: "none"}); return; }
   if (j.why === "empty") { $("err").textContent = "Type the password."; return; }
+  if (j.why !== "wrong") { $("err").textContent = "lanowl could not check it" + (j.error ? ": " + j.error : "") + ". Try again in a moment."; return; }
   const left = j.left || 0;
   $("err").textContent = "Wrong password. " + (left === 1 ? "One more wrong one locks the login for 15 minutes."
     : left + " tries left before the login locks for 15 minutes.");
@@ -227,6 +228,7 @@ $("setup").addEventListener("submit", async e => {
   $("serr").textContent = j.why === "down" ? "lanowl did not answer. Is it running?"
     : j.why === "config" ? j.error
     : j.why === "short" ? "The password needs 8 characters or more."
+    : j.why !== "wrong" ? "lanowl could not check it" + (j.error ? ": " + j.error : "") + ". Try again in a moment."
     : "That is not the setup code. " + (j.left === 1 ? "One more wrong one locks this page for 15 minutes." : (j.left || 0) + " tries left before this page locks for 15 minutes.");
   if (j.why === "wrong") { $("code").value = ""; $("code").focus(); }
 });
