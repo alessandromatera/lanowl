@@ -873,7 +873,8 @@ class Lanowl:
             self._last_wan_path_check = now
             from .discovery import fetch_wan_path
             wp = await fetch_wan_path(self.cfg)
-            if wp is not None:
+            # one failed read is no answer: the last known link stands (WanWatcher.set_path)
+            if wp is not None and (wp.get("link") != "unknown" or self._wan_path is None):
                 self._wan_path = wp
                 # The watcher logs and alerts on it — see WATCHER_OWNED_KINDS.
                 self.wanwatch.set_path(wp)
@@ -1883,7 +1884,7 @@ class Lanowl:
         if now - self._last_discovery < interval:
             return
         self._last_discovery = now
-        from .discovery import fetch_leases, compute, build_mac_index, reconcile, fetch_arp, static_from_arp
+        from .discovery import build_mac_index, compute, fetch_arp, fetch_leases, held, reconcile, static_from_arp
         leases = await fetch_leases(self.cfg)
         if leases is None:
             return
@@ -1913,10 +1914,9 @@ class Lanowl:
         lan = self.sites._lan(house)
         static = [x for x in static_from_arp(self.executor.arp, leases, lan)
                   if x["ip"] != self._self_ip]     # lanowl's own host is not a stranger
-        leased = {str(l.get("mac-address") or "").upper() for l in leases if l.get("status") == "bound"}
         sc = self.sites.rec["scan"].get(HOUSE) or {}
         static += [{"ip": r["ip"], "mac": r["mac"].upper(), "how": "scan", "found": sc.get("ts")}
-                   for r in sc.get("rows") or [] if r["mac"].upper() not in leased and r["ip"] != self._self_ip]
+                   for r in sc.get("rows") or [] if r["mac"].upper() not in self._mac_index and r["ip"] != self._self_ip]
         disc = compute(leases, self.inv, self.cfg, known_macs=self.sites.known_macs(HOUSE), static=static)
         disc["ts"] = now
         disc["moved"] = moves
@@ -1928,11 +1928,10 @@ class Lanowl:
         # when the router last heard from each: a live ARP entry is now, a lease says (last-seen)
         heard = heard_map(now, [{"mac": x.get("mac-address"), "ago": 0.0} for x in self.executor.arp or []
                                 if x.get("status") in ROS_LIVE],
-                          [{"mac": l.get("mac-address"), "ago": ros_secs(l.get("last-seen"))} for l in leases])
+                          [{"mac": held(l)[1], "ago": ros_secs(l.get("last-seen"))} for l in leases])
         hd = lambda mac: {"heard": heard[str(mac).lower()]} if str(mac).lower() in heard else {}   # noqa: E731
-        all_bound = [{"ip": l.get("address", ""), "mac": l.get("mac-address", ""),
-                      "host": l.get("host-name", "") or l.get("comment", ""), **hd(l.get("mac-address", ""))}
-                     for l in leases if l.get("status") == "bound"]
+        all_bound = [{"ip": ip, "mac": mac, "host": l.get("host-name", "") or l.get("comment", ""), **hd(mac)}
+                     for l in leases if l.get("status") == "bound" for ip, mac in [held(l)]]
         self.sites.listening(HOUSE, now)
         new_devs = self.sites.remember(HOUSE, all_bound, "dhcp", now)
         if self.executor.arp and lan:              # not read, or no network to keep: no baseline from nothing

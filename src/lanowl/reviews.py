@@ -21,6 +21,7 @@ are re-derived on every run, with dismissals.
 from __future__ import annotations
 
 import asyncio
+import calendar
 import logging
 import re
 import time
@@ -50,6 +51,12 @@ def today_at(at: str, now: float) -> float:
     h, _, m = str(at or "0:0").partition(":")
     lt = time.localtime(now)
     return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(h or 0), int(m or 0), 0, 0, 0, -1))
+
+
+def month_day(day: int, now: float) -> bool:
+    """Is it day `day` of the month? In a month that has no such day, its last one."""
+    lt = time.localtime(now)
+    return lt.tm_mday == min(max(1, day), calendar.monthrange(lt.tm_year, lt.tm_mon)[1])
 
 
 def words(text, n: int) -> str:

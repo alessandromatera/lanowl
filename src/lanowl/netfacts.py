@@ -29,8 +29,21 @@ from typing import Callable, Optional
 ROUTE = re.compile(r"^route: ([^ \n]+) ([^ \n]+) -> ([^ \n]+)( \(cloudflared checks Access itself\))?$", re.M)
 
 # --- RouterOS `print terse` --------------------------------------------------------------------
-_HEAD = re.compile(r"^\s*(\d+)\s+(?:([A-Za-z*]+)\s+)?(.*)$")
+_HEAD = re.compile(r"^\s*(\d+)\s+((?:[A-Za-z*]+\s+)*)(.*)$")      # the flags have gaps: "SAC  d"
 _KEYAT = re.compile(r"(?:^|\s)([a-z][a-z0-9-]{0,40})=")
+
+
+def split_head(line: str) -> Optional[tuple]:
+    """(number, flags, the rest) of one `print terse` line; None: it is not one."""
+    m = _HEAD.match(line)
+    return (int(m.group(1)), "".join(m.group(2).split()), m.group(3)) if m else None
+
+
+def pairs(rest: str) -> list:
+    """[(key, value)] of "key=value key=value", a value with spaces whole."""
+    keys = list(_KEYAT.finditer(rest))
+    return [(k.group(1), rest[k.end():keys[i + 1].start() if i + 1 < len(keys) else len(rest)].strip())
+            for i, k in enumerate(keys)]
 
 
 def terse(text: str, first: str = "") -> list:
@@ -39,21 +52,18 @@ def terse(text: str, first: str = "") -> list:
     `first` real key (" chain=" for a filter rule), so a comment cannot make up a field."""
     out = []
     for ln in (text or "").splitlines():
-        m = _HEAD.match(ln)
-        if not m or "=" not in m.group(3):
+        n, flags, rest = split_head(ln) or (0, "", "")
+        if "=" not in rest:
             continue
-        rest, row = m.group(3), {"_n": int(m.group(1)), "_flags": m.group(2) or ""}
+        row = {"_n": n, "_flags": flags}
         if rest.startswith("comment="):
             at = rest.find(f" {first}=") if first else -1
             if at < 0:
                 continue                    # a comment with no end lanowl can find: not guessed at
             row["comment"], rest = rest[8:at], rest[at + 1:]
-        keys = list(_KEYAT.finditer(rest))
-        for i, k in enumerate(keys):
-            end = keys[i + 1].start() if i + 1 < len(keys) else len(rest)
-            # the last of a key wins: the real fields come after the comment, so a comment that
-            # reads like a field cannot stand in for one
-            row[k.group(1)] = rest[k.end():end].strip()
+        # the last of a key wins: the real fields come after the comment, so a comment that
+        # reads like a field cannot stand in for one
+        row.update(pairs(rest))
         out.append(row)
     return out
 

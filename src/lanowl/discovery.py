@@ -108,16 +108,32 @@ async def fetch_wan_path(cfg: dict):
             "severity": wcfg.get("severity", "critical")}
 
 
+def held(lease: dict) -> tuple:
+    """(address, MAC) a DHCP lease holds now. `address` may be a pool's name, on a lease made static
+    without one: the router then says the real address in `active-address`."""
+    return (str(lease.get("active-address") or lease.get("address") or ""),
+            str(lease.get("active-mac-address") or lease.get("mac-address") or ""))
+
+
+def ignored_in_config(cfg: dict) -> tuple:
+    """({MAC, upper}, {IP}) of `discovery.ignore_macs` / `ignore_ips`; one alone needs no brackets."""
+    d = (cfg or {}).get("discovery") or {}
+
+    def values(k):
+        v = d.get(k)
+        return {str(x).strip().upper() for x in (v if isinstance(v, (list, tuple)) else [v]) if x} - {""}
+    return values("ignore_macs"), values("ignore_ips")
+
+
 def build_mac_index(leases) -> dict:
     """MAC (upper) -> current bound IP, from the DHCP lease table."""
     idx = {}
     for l in leases or []:
         if l.get("status") != "bound":
             continue
-        mac = (l.get("mac-address") or "").upper()
-        ip = l.get("address") or ""
+        ip, mac = held(l)
         if mac and ip:
-            idx[mac] = ip
+            idx[mac.upper()] = ip
     return idx
 
 
@@ -181,8 +197,7 @@ _ARP_LIVE = ("reachable", "delay", "probe")     # the router just heard from it
 def static_from_arp(arp, leases, nets) -> list:
     """The devices with a FIXED address, which no DHCP list shows: in the router's ARP table
     with a MAC, on one of `nets`, and holding no DHCP lease. [{ip, mac, how: "arp"}] — the inventory is left to the caller."""
-    leased = {str(l.get("mac-address") or "").upper() for l in leases or []
-              if l.get("status") == "bound"}
+    leased = set(build_mac_index(leases))
     out, seen = [], set()
     for x in arp or []:
         mac = str(x.get("mac-address") or "").upper()
@@ -205,12 +220,10 @@ def compute(leases, inv: Inventory, cfg: dict = None, known_macs=None, static=No
     devices sat in this count permanently: a number that never changes is not a signal, and
     a panel that always says 15 is one nobody reads. Anything acknowledged here is still
     visible under `ignored`, just not counted as something to look into."""
-    d = (cfg or {}).get("discovery") or {}
-    ign_macs = {m.strip().upper() for m in (d.get("ignore_macs") or []) if m.strip()}
+    ign_macs, ign_ips = ignored_in_config(cfg)
     # ...and those the owner marked Known on the dashboard (sites.py) —
     # the same thing as ignore_macs, without editing config.yaml by hand
     ign_macs |= {str(m).strip().upper() for m in (known_macs or []) if str(m).strip()}
-    ign_ips = {i.strip() for i in (d.get("ignore_ips") or []) if i.strip()}
 
     known = set(inv.by_ip)
     guest = guest_nets(cfg)
@@ -219,15 +232,15 @@ def compute(leases, inv: Inventory, cfg: dict = None, known_macs=None, static=No
         if l.get("status") != "bound":
             continue
         bound += 1
-        ip = l.get("address", "")
+        ip, mac = held(l)
         if ip in known:
             continue
         rec = {
             "ip": ip,
-            "mac": l.get("mac-address", ""),
+            "mac": mac,
             "host": l.get("host-name", "") or l.get("comment", ""),
             "dynamic": l.get("dynamic", "true"),
-            "vendor": vendor(l.get("mac-address", "")),      # oui.py, offline
+            "vendor": vendor(mac),      # oui.py, offline
             "guest": in_nets(ip, guest),
         }
         if rec["mac"].upper() in ign_macs or ip in ign_ips:

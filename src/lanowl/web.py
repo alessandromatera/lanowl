@@ -44,6 +44,7 @@ from typing import Optional
 
 from . import timeline, wanexplain
 from .conversations import Conversations
+from .discovery import held
 from .login import COOKIE, SESSION_S, verify
 from .model import Device, model_name, router_host, scan_state, wan_links
 from .report import label, match_diagnosis
@@ -305,7 +306,7 @@ def device_info(a, ip: str) -> dict:
                        "detail": c.detail, "latency_ms": c.latency_ms} for c in ds.checks]
         out["swept"] = snap.ts
     lease = next((l for l in (getattr(a.executor, "leases", None) or [])
-                  if l.get("address") == ip), None)
+                  if held(l)[0] == ip), None)
     if lease:
         out["lease"] = {k: lease.get(k) for k in ("mac-address", "host-name", "status", "dynamic",
                                                    "comment", "expires-after", "last-seen")

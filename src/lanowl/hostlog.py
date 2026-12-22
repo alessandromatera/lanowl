@@ -51,6 +51,7 @@ from typing import Awaitable, Callable, Optional
 
 from . import access
 from .checks import _exec
+from .logqueue import KEEP_S, LogQueue
 from .mask import mask_log
 from .prompts import CALL_SUMMARY
 from .records import kept_lines
@@ -66,8 +67,6 @@ _LINE = re.compile(r"^(?P<ts>\S+)\s+(?P<host>\S+)\s+(?P<src>[^:]+):\s*(?P<msg>.*
 _CURSOR = re.compile(r"^-- cursor:\s*(?P<c>\S+)\s*$")
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _TOKENS = re.compile(r"[\s=<>\[\]()'\",;@]+")
-PENDING_MAX = 400        # lines waiting for the owl, a host: it was busy, off, or in its pause
-PENDING_S = 86400        # ...and for how long: older, they are no news
 
 # The journal query. An OR of three match groups: the auth and authpriv facilities (every
 # sshd/sudo/pam/samba line) plus kernel messages at error and critical, which is where a
@@ -273,9 +272,10 @@ class _Host:
     peers: int = 0                    # ...from this many distinct remote addresses
     conns_over: int = 0               # consecutive polls above the ceiling
     conns_told: float = 0.0
-    _shapes: dict = field(default_factory=dict)      # message shapes already triaged, oldest first
     blind: bool = False               # its login may not read the journal (devwatch.py reads it by sudo)
-    pending: list = field(default_factory=list)      # [(when read, line)]: waiting for the owl
+    # the lines waiting for the owl, and what it has judged
+    waiting: LogQueue = field(default_factory=lambda: LogQueue(
+        lambda ln: HostLogWatcher._shape(HostLogWatcher._msg(ln)), HostLogWatcher._rank))
     # --- per-host settings ---
     public: bool = False              # on the internet: scanner hum is filtered on the host
     about: str = ""                   # how the model is told what this host is
@@ -553,9 +553,8 @@ class HostLogWatcher:
         self._prune(h)
         # The journal's cursor has moved: a line the owl cannot take now waits here, or it would
         # never be read by anyone.
-        self._wait(h, self._interesting(h, lines))
-        if h.pending:
-            self._consider_triage(h)
+        h.waiting.add(self._interesting(h, lines), time.time())
+        self._consider_triage(h)
 
     def _parse(self, h: _Host, body: str, prime: bool) -> tuple:
         """([journal lines], cursor, whether the journal cannot be read) of one answer."""
@@ -588,7 +587,7 @@ class HostLogWatcher:
     def _prune(h: _Host):
         """What the rules remember, kept no longer than it is used."""
         now = time.time()
-        h.covered = {k: v for k, v in list(h.covered.items())[-2000:] if now - v[0] < PENDING_S}
+        h.covered = {k: v for k, v in list(h.covered.items())[-2000:] if now - v[0] < KEEP_S}
         h.logins_told = {k: v for k, v in h.logins_told.items() if now - v < 86400}
         h.burst_told = {k: v for k, v in h.burst_told.items() if now - v < 86400}
 
@@ -769,12 +768,11 @@ class HostLogWatcher:
         return any(u and f" {u} " in f" {msg} " for u in users)
 
     def _interesting(self, h: _Host, lines: list) -> list:
-        """Drop the hum and anything whose shape has already had its say."""
+        """Drop the hum and lanowl's own logins."""
         out = []
         for ln in lines:
             msg = self._msg(ln)
-            if msg and not any(p in msg for p in _ROUTINE) and not self._is_ours(ln, h) \
-                    and self._shape(msg) not in h._shapes:
+            if msg and not any(p in msg for p in _ROUTINE) and not self._is_ours(ln, h):
                 out.append(ln)
         return out
 
@@ -902,38 +900,14 @@ class HostLogWatcher:
             f"hostlog-conns:{h.ip}")
 
     # --- LLM triage --------------------------------------------------------
-    def _wait(self, h: _Host, fresh: list):
-        """Add these lines to the ones waiting for the owl. A shape it judged meanwhile, and what is
-        a day old, no longer waits; over PENDING_MAX, one line a shape is kept, by _rank:
-        whoever knocks chooses how many lines that writes."""
-        now = time.time()
-        rows = [r for r in h.pending if now - r[0] < PENDING_S
-                and self._shape(self._msg(r[1])) not in h._shapes] + [(now, ln) for ln in fresh]
-        if len(rows) > PENDING_MAX:
-            rows = list({self._shape(self._msg(r[1])): r for r in rows}.values())
-            rows = sorted(sorted(rows, key=lambda r: -self._rank(r[1]))[-PENDING_MAX:], key=lambda r: r[0])
-        h.pending = rows
-
-    def _batch(self, h: _Host, n: int) -> list:
-        """At most `n` of the waiting lines, in their order: one of each shape first, so a line
-        written a hundred times does not take the place of the one written once, by _rank."""
-        first, more, seen = [], [], set()
-        for i, (_, ln) in enumerate(h.pending):
-            shape = self._shape(self._msg(ln))
-            (more if shape in seen else first).append(i)
-            seen.add(shape)
-        first = sorted(first, key=lambda i: self._rank(h.pending[i][1]))[:n]
-        room = n - len(first)
-        return [h.pending[i] for i in sorted(first + (more[-room:] if room else []))]
-
     def _consider_triage(self, h: _Host):
         """Rate-limited hand-off of the waiting lines to the model. Busy, or in the pause after its
         last read: they stay waiting for a later poll."""
         if self.agent is None or (self.model_on is not None and not self.model_on()):
-            h.pending = []                            # none, or switched off (Lanowl.set_model): as on
+            h.waiting.clear()                         # none, or switched off (Lanowl.set_model): as on
             return                                    # the router's log, the hours off are not replayed
         t = self._tcfg()
-        if not t.get("enabled", True):
+        if not h.waiting or not t.get("enabled", True):
             return
         if self._triage_task is not None and not self._triage_task.done():
             return                                    # one in flight is enough
@@ -944,13 +918,8 @@ class HostLogWatcher:
             log.debug("host-log triage deferred: an LLM audit is running")
             return
 
-        rows = self._batch(h, int(t.get("max_lines", 40)))
-        for _, ln in rows:
-            h._shapes[self._shape(self._msg(ln))] = None
-        if len(h._shapes) > 500:                      # keep the memo bounded: the oldest go
-            h._shapes = dict.fromkeys(list(h._shapes)[-250:])
-        self._wait(h, [])                             # what is asked now no longer waits
         h.last_triage = time.time()
+        rows = h.waiting.take(int(t.get("max_lines", 40)), h.last_triage)
         log.info("host-log triage: %d new line(s) from %s -> LLM", len(rows), h.ip)
         self._triage_task = asyncio.ensure_future(self._run_triage(h, rows))
 
@@ -998,13 +967,11 @@ class HostLogWatcher:
             h.own_runs = [r for r in h.own_runs if time.time() - r[1] < 7200][-4:] + [(start, end, what)]
 
     async def _run_triage(self, h: _Host, rows: list):
-        verdict = await self._ask(h, [mask_log(ln) for _, ln in rows])
+        verdict = await self._ask(h, [mask_log(ln) + often for ln, often in h.waiting.words(rows)])
         if not verdict:
-            # not judged: they wait again, and are asked after the pause
-            for _, ln in rows:
-                h._shapes.pop(self._shape(self._msg(ln)), None)
-            h.pending = rows + h.pending
+            h.waiting.back(rows, time.time())         # not judged: asked again after the pause
             return
+        h.waiting.judged(rows, verdict_problem(verdict), time.time())
         self._judged(h, [ln for _, ln in rows], verdict)
 
     async def _ask(self, h: _Host, batch: list) -> Optional[dict]:

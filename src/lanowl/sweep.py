@@ -6,12 +6,15 @@ to a device. Overall device 'up' = ICMP reachable OR any service check answered
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
 from . import probes, suncalc
 from .model import Device, Inventory
+
+log = logging.getLogger("lanowl.sweep")
 
 
 @dataclass
@@ -108,59 +111,76 @@ class Snapshot:
         return out
 
 
+def _link_check(check: dict, iface_index: Optional[dict]) -> CheckResult:
+    """'link' = the router port the device hangs off is up. For a host we cannot probe
+    directly this is the fastest honest signal: the port drops within seconds of the
+    device losing power or its cable, whereas a DHCP lease stays 'bound' for the whole
+    lease time (hours) after the device is gone."""
+    iname = check.get("iface") or check.get("interface")
+
+    def said(ok: bool, detail: str, data: Optional[dict] = None) -> CheckResult:
+        return CheckResult("link", ok, None, detail, data=data or {}, name=check.get("name"))
+    if iface_index is None:
+        return said(True, "link: pending")      # not fetched yet (first cycle) -> don't claim a failure
+    if not iname:
+        return said(False, "link: no iface configured")
+    i = iface_index.get(iname)
+    if i is None:
+        return said(False, f"link: interface '{iname}' not found")
+    disabled, running = i.get("disabled") == "true", i.get("running") == "true"
+    since = i.get("last-link-down-time")
+    if disabled:
+        detail = f"link administratively disabled ({iname})"
+    elif running:
+        detail = f"link up ({iname})"
+    else:
+        detail = f"link down ({iname})" + (f" since {since}" if since else "")
+    return said(running and not disabled, detail,
+                {"iface": iname, "running": running, "disabled": disabled, "last_link_down": since})
+
+
+def _lease_check(dev: Device, check: dict, lease_index: Optional[dict]) -> CheckResult:
+    """'lease' = indirect liveness for hosts we cannot reach directly (other subnets):
+    the device counts as up while it holds a bound DHCP lease on the router.
+    NOTE: a lease stays bound until it expires, so this LAGS a real outage by up to the
+    full lease time. Prefer a `link` check when the device sits on its own router port."""
+    mac = (dev.attrs.get("mac") or "").upper()
+    if lease_index is None:                     # not fetched yet (first cycle) -> don't claim a failure
+        return CheckResult("lease", True, None, "lease: pending", name=check.get("name"))
+    if not mac:
+        return CheckResult("lease", False, None, "lease: no mac configured", name=check.get("name"))
+    ip = lease_index.get(mac)
+    return CheckResult("lease", ip is not None, None, f"lease active ({ip})" if ip is not None else "no active DHCP lease",
+                       data={"leased_ip": ip}, name=check.get("name"))
+
+
+async def _arp_check(dev: Device, check: dict, cfg: dict, timeout_ms: int) -> CheckResult:
+    """'arp' = the router ARP-pings the device on the LAN bridge: it is on the wire. For gear
+    that ignores ICMP and listens on no port (some thermostats answer nothing but ARP).
+    The router asks, not lanowl: a container behind NAT has no layer 2. Needs the
+    `test` policy on the router user. A router that cannot answer says nothing about the
+    device, so, like `link` and `lease`, that is not claimed as a failure."""
+    from . import routeros
+    from .checks import _ros_ms
+    rows = await routeros.shared(cfg).request(
+        "POST", "ping", {"address": dev.ip, "arp-ping": "yes",
+                         "interface": check.get("iface") or "bridge-lan",
+                         "count": str(int(check.get("count", 3))), "interval": "0.3"},
+        timeout_ms / 1000)
+    if isinstance(rows, dict) or not rows:
+        why = rows.get("error") if isinstance(rows, dict) else "no answer"
+        return CheckResult("arp", True, None, f"arp: not checked — router: {why}", name=check.get("name"))
+    last = rows[-1]
+    ok = int(last.get("received") or 0) > 0
+    return CheckResult("arp", ok, None, f"ARP reply from {last.get('host')}" if ok else "no ARP reply",
+                       latency_ms=_ros_ms(last.get("avg-rtt")) if ok else None, name=check.get("name"))
+
+
 async def _run_check(dev: Device, check: dict, cfg: dict, sem: asyncio.Semaphore,
                      lease_index: Optional[dict] = None,
                      iface_index: Optional[dict] = None) -> CheckResult:
     p = cfg.get("probes", {})
-    ctype = check.get("type")
-    port = check.get("port")
-
-    # 'link' = the router port the device hangs off is up. For a host we cannot probe
-    # directly this is the fastest honest signal: the port drops within seconds of the
-    # device losing power or its cable, whereas a DHCP lease stays 'bound' for the whole
-    # lease time (hours) after the device is gone.
-    if ctype == "link":
-        iname = check.get("iface") or check.get("interface")
-        if iface_index is None:
-            # interfaces not fetched yet (first cycle) -> don't claim a failure
-            return CheckResult("link", True, None, "link: pending", name=check.get("name"))
-        if not iname:
-            return CheckResult("link", False, None, "link: no iface configured", name=check.get("name"))
-        i = iface_index.get(iname)
-        if i is None:
-            return CheckResult("link", False, None, f"link: interface '{iname}' not found",
-                               name=check.get("name"))
-        disabled = i.get("disabled") == "true"
-        running = i.get("running") == "true"
-        ok = running and not disabled
-        if ok:
-            detail = f"link up ({iname})"
-        elif disabled:
-            detail = f"link administratively disabled ({iname})"
-        else:
-            since = i.get("last-link-down-time")
-            detail = f"link down ({iname})" + (f" since {since}" if since else "")
-        return CheckResult("link", ok, None, detail,
-                           data={"iface": iname, "running": running, "disabled": disabled,
-                                 "last_link_down": i.get("last-link-down-time")},
-                           name=check.get("name"))
-
-    # 'lease' = indirect liveness for hosts we cannot reach directly (other subnets):
-    # the device counts as up while it holds a bound DHCP lease on the router.
-    # NOTE: a lease stays bound until it expires, so this LAGS a real outage by up to the
-    # full lease time. Prefer a `link` check when the device sits on its own router port.
-    if ctype == "lease":
-        mac = (dev.attrs.get("mac") or "").upper()
-        if lease_index is None:
-            # leases not fetched yet (first cycle) -> don't claim a failure
-            return CheckResult("lease", True, None, "lease: pending", name=check.get("name"))
-        if not mac:
-            return CheckResult("lease", False, None, "lease: no mac configured", name=check.get("name"))
-        ip = lease_index.get(mac)
-        ok = ip is not None
-        detail = f"lease active ({ip})" if ok else "no active DHCP lease"
-        return CheckResult("lease", ok, None, detail, data={"leased_ip": ip},
-                           name=check.get("name"))
+    ctype, port = check.get("type"), check.get("port")
 
     # A check may carry its own `timeout_ms` (and, for icmp, `count`), overriding the global
     # `probes` values. One timeout for every device is a compromise between two failure
@@ -171,29 +191,12 @@ async def _run_check(dev: Device, check: dict, cfg: dict, sem: asyncio.Semaphore
     def _t(default_key: str, fallback: int) -> int:
         return int(check.get("timeout_ms", p.get(default_key, fallback)))
 
-    # 'arp' = the router ARP-pings the device on the LAN bridge: it is on the wire. For gear
-    # that ignores ICMP and listens on no port (some thermostats answer nothing but ARP).
-    # The router asks, not lanowl: a container behind NAT has no layer 2. Needs the
-    # `test` policy on the router user. A router that cannot answer says nothing about the
-    # device, so, like `link` and `lease`, that is not claimed as a failure.
+    if ctype == "link":
+        return _link_check(check, iface_index)
+    if ctype == "lease":
+        return _lease_check(dev, check, lease_index)
     if ctype == "arp":
-        from . import routeros
-        from .checks import _ros_ms
-        rows = await routeros.shared(cfg).request(
-            "POST", "ping", {"address": dev.ip, "arp-ping": "yes",
-                             "interface": check.get("iface") or "bridge-lan",
-                             "count": str(int(check.get("count", 3))), "interval": "0.3"},
-            _t("arp_timeout_ms", 8000) / 1000)
-        if isinstance(rows, dict) or not rows:
-            why = rows.get("error") if isinstance(rows, dict) else "no answer"
-            return CheckResult("arp", True, None, f"arp: not checked — router: {why}",
-                               name=check.get("name"))
-        last = rows[-1]
-        ok = int(last.get("received") or 0) > 0
-        return CheckResult("arp", ok, None,
-                           f"ARP reply from {last.get('host')}" if ok else "no ARP reply",
-                           latency_ms=_ros_ms(last.get("avg-rtt")) if ok else None,
-                           name=check.get("name"))
+        return await _arp_check(dev, check, cfg, _t("arp_timeout_ms", 8000))
 
     async with sem:
         if ctype == "icmp":
@@ -201,6 +204,8 @@ async def _run_check(dev: Device, check: dict, cfg: dict, sem: asyncio.Semaphore
             # same way a higher timeout buys tolerance for latency.
             r = await probes.ping(dev.ip, _t("icmp_timeout_ms", 1000),
                                   int(check.get("count", 2)))
+        elif ctype == "tcp" and not port:
+            r = probes.ProbeResult(False, None, "tcp: no port configured")
         elif ctype == "tcp":
             r = await probes.tcp_check(dev.ip, int(port), _t("tcp_timeout_ms", 1500))
         elif ctype == "http":
@@ -214,12 +219,23 @@ async def _run_check(dev: Device, check: dict, cfg: dict, sem: asyncio.Semaphore
                        latency_ms=r.latency_ms, data=r.data, name=check.get("name"))
 
 
+async def _checked(dev: Device, check: dict, *how) -> CheckResult:
+    """_run_check, whatever is written in the inventory: a check that cannot run fails alone and
+    says why, it does not end the sweep of every device."""
+    try:
+        return await _run_check(dev, check, *how)
+    except Exception as e:
+        log.warning("%s (%s): check %s could not run", dev.name, dev.ip, check, exc_info=True)
+        return CheckResult(str(check.get("type")), False, None,
+                           f"{check.get('type')}: could not run — {type(e).__name__}: {e}", name=check.get("name"))
+
+
 async def _sweep_device(dev: Device, cfg: dict, sem: asyncio.Semaphore,
                         lease_index: Optional[dict] = None,
                         asleep_modes: frozenset = frozenset(),
                         iface_index: Optional[dict] = None) -> DeviceStatus:
     results = await asyncio.gather(
-        *[_run_check(dev, c, cfg, sem, lease_index, iface_index) for c in dev.checks])
+        *[_checked(dev, c, cfg, sem, lease_index, iface_index) for c in dev.checks])
     icmp = next((c for c in results if c.type == "icmp"), None)
     reachable = bool(icmp and icmp.ok)
     any_ok = any(c.ok for c in results)

@@ -45,8 +45,11 @@ import shlex
 import time
 from typing import Optional
 
+from .discovery import guest_nets, held, ignored_in_config, in_nets
 from .model import Device, best_site, on_main_side, router_lan
+from .netfacts import pairs, split_head
 from .oui import vendor
+from .reviews import hhmm, month_day, today_at
 
 log = logging.getLogger("lanowl.sites")
 
@@ -61,9 +64,21 @@ HERE_S = 600            # heard from in the last this many seconds: "here now"
 ROS_LIVE = ("reachable", "delay", "probe")     # a RouterOS ARP entry the router just heard from
 
 
-def _field(line: str, key: str) -> str:
-    m = re.search(rf"(?:^|\s){re.escape(key)}=(\"[^\"]*\"|\S+)", line)
-    return m.group(1).strip('"') if m else ""
+def _fields(line: str) -> dict:
+    """A line of a RouterOS lease or ARP list (`print terse`) as {key: value}. Two of its texts can
+    hold anything, "address=…" included: the comment, which comes first and ends at the real
+    " address=", and the name the device gave itself, which comes last. So neither is read as a
+    field, and of a key written twice the first one counts."""
+    head = split_head(line)
+    rest = head[2] if head else line
+    out = {}
+    if rest.startswith("comment="):
+        said, _, rest = rest[8:].partition(" address=")
+        out["comment"], rest = said.strip(), "address=" + rest
+    rest, _, name = (" " + rest).partition(" host-name=")
+    for k, v in pairs(rest) + pairs("host-name=" + name)[:1]:
+        out.setdefault(k, v.strip('"'))
+    return out
 
 
 def ros_secs(text) -> Optional[float]:
@@ -126,10 +141,10 @@ def parse_routeros_arp(text: str) -> list:
     7 keeps the MAC of a device that stopped answering); `status=stale`: not heard from lately."""
     out = []
     for ln in (text or "").splitlines():
-        mac, ip = _field(ln, "mac-address").lower(), _field(ln, "address")
-        st = _field(ln, "status")
+        f = _fields(ln)
+        mac, ip, st = f.get("mac-address", "").lower(), f.get("address", ""), f.get("status", "")
         if mac and ip and _MAC.match(mac) and mac != _NOMAC and st not in ("failed", "incomplete"):
-            out.append({"ip": ip, "mac": mac, "iface": _field(ln, "interface"),
+            out.append({"ip": ip, "mac": mac, "iface": f.get("interface", ""),
                         **({"ago": 0.0} if st in ROS_LIVE else {}), **({"stale": True} if st == "stale" else {})})
     return out
 
@@ -181,13 +196,14 @@ def parse_routeros_leases(text: str) -> list:
     long ago the DHCP server last heard from it (its `ago`)."""
     out = []
     for ln in (text or "").splitlines():
-        mac = (_field(ln, "active-mac-address") or _field(ln, "mac-address")).lower()
-        ip = _field(ln, "active-address") or _field(ln, "address")
+        f = _fields(ln)
+        ip, mac = held(f)
+        mac = mac.lower()
         if not (mac and ip and _MAC.match(mac)):
             continue
-        ago = ros_secs(_field(ln, "last-seen"))
-        out.append({"mac": mac, "ip": ip, "name": _field(ln, "host-name") or _field(ln, "comment"),
-                    "status": _field(ln, "status"), **({"ago": ago} if ago is not None else {})})
+        ago = ros_secs(f.get("last-seen"))
+        out.append({"mac": mac, "ip": ip, "name": f.get("host-name") or f.get("comment", ""),
+                    "status": f.get("status", ""), **({"ago": ago} if ago is not None else {})})
     return out
 
 
@@ -202,8 +218,13 @@ class Sites:
         self.every_s = float(c.get("dhcp_every_min", 30)) * 60
         self.sites = []
         for s in c.get("list") or []:
+            if not isinstance(s, dict) or not s.get("key"):
+                log.warning("sites: an entry without a key — left out")
+                continue
+            nets = s.get("nets") or []
             try:
-                nets = [ipaddress.ip_network(str(n), strict=False) for n in s.get("nets") or []]
+                nets = [ipaddress.ip_network(str(n), strict=False)
+                        for n in (nets if isinstance(nets, (list, tuple)) else [nets])]
             except ValueError:
                 log.warning("sites: bad network in %s — left out", s.get("key"))
                 continue
@@ -225,7 +246,7 @@ class Sites:
         sc = c.get("scan") or {}
         self.scan_on = bool(sc.get("enabled", True))
         self.scan_day = int(sc.get("day") or ((lanowl.cfg.get("updates") or {}).get("scan") or {}).get("day") or 1)
-        self.scan_at = str(sc.get("at") or "05:00")
+        self.scan_at = hhmm(sc.get("at"), "05:00")
         self.scan_secs = int(sc.get("seconds") or 30)
         self._scan_task: Optional[asyncio.Task] = None
         self.new_window_s = float((lanowl.cfg.get("discovery") or {}).get("new_window_h", 24)) * 3600
@@ -266,6 +287,12 @@ class Sites:
 
     def get(self, key: str) -> Optional[dict]:
         return next((s for s in self.sites if s["key"] == key), None)
+
+    def _device_at(self, site: str, ip: str) -> Optional[Device]:
+        """The device of the inventory a row of this site's stands for. An address on a network that is
+        not routed here may be another device's at home."""
+        s = self.get(site)
+        return None if s is not None and s["nets"] and not self.routed(s, ip) and site != HOUSE else self.a.inv.get(ip)
 
     @staticmethod
     def routed(s: dict, ip: str) -> bool:
@@ -308,8 +335,8 @@ class Sites:
                             and str(x.get("status") or "") not in ("failed", "incomplete")):
                         return {"mac": mac.upper(), "from": "the router's ARP table"}
                 for x in await discovery.fetch_leases(self.a.cfg) or []:
-                    if ip in (str(x.get("active-address") or ""), str(x.get("address") or "")):
-                        mac = str(x.get("active-mac-address") or x.get("mac-address") or "").lower()
+                    if ip in (held(x)[0], str(x.get("address") or "")):
+                        mac = held(x)[1].lower()
                         if _MAC.match(mac):
                             return {"mac": mac.upper(), "from": "the router's DHCP list"}
                 said.append("the router's lists do not have it")
@@ -466,18 +493,10 @@ class Sites:
     def scanning(self) -> bool:
         return self._scan_task is not None and not self._scan_task.done()
 
-    def _today_at(self, hhmm: str, now: float) -> float:
-        lt = time.localtime(now)
-        try:
-            h, m = (int(x) for x in hhmm.split(":"))
-        except ValueError:
-            h, m = 5, 0
-        return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
-
     def scan_due(self, now: float) -> bool:
-        if not self.scan_on or self.scanning or time.localtime(now).tm_mday != self.scan_day:
+        if not self.scan_on or self.scanning or not month_day(self.scan_day, now):
             return False
-        at = self._today_at(self.scan_at, now)
+        at = today_at(self.scan_at, now)
         return now >= at and float(self.rec["scan"].get("last") or 0) < at
 
     def start_scan(self, why: str) -> dict:
@@ -550,7 +569,7 @@ class Sites:
                         and str(x.get("status") or "") not in ("failed", "incomplete")):
                     have.add(mac)
                     found.append({"ip": ip, "mac": mac})
-        return found, errs
+        return (found if found or not errs else None), errs      # None: nobody answered lanowl, not "nobody there"
 
     async def _scan_remote(self, s: dict) -> tuple:
         """From the site's own router: OpenWrt pings every address (16 at a time, one second
@@ -637,14 +656,13 @@ class Sites:
                  "here": here_now((seen.get(r["mac"]) or {}).get("heard"), now),
                  "before": bool((seen.get(r["mac"]) or {}).get("before")),
                  "new": bool((seen.get(r["mac"]) or {}).get("new"))}
-                for r in lease_rows + static if self.a.inv.get(r["ip"]) is None]
+                for r in lease_rows + static if self._device_at(key, r["ip"]) is None]
         return rows, L.get("ts"), L.get("error") or ""
 
     def seen(self) -> list:
         """Every device ever seen on every site — DHCP, fixed addresses, the scan — newest
         first, kept for good: the Logbook's New devices, and Ask. What each one is today:
         watched, known, or nobody's; and whether it is here now."""
-        from .discovery import guest_nets, in_nets
         d = getattr(self.a, "_discovery", None) or {}
         here = {HOUSE: dict(getattr(self.a, "_mac_index", None) or {})}
         here[HOUSE].update({str(x.get("mac") or "").upper(): x.get("ip")
@@ -658,7 +676,7 @@ class Sites:
         answering = {x.get("ip") for x in (getattr(self.a, "_last_report", None) or {}).get("devices") or []
                      if x.get("up")}
         now = time.time()
-        cfg_ign = {m.strip().upper() for m in ((self.a.cfg.get("discovery") or {}).get("ignore_macs") or [])}
+        cfg_ign, _ = ignored_in_config(self.a.cfg)
         guest = guest_nets(self.a.cfg)
         names = {s["key"]: s["name"] for s in self.sites}
         out = []
@@ -666,7 +684,7 @@ class Sites:
             site, mac = r.get("site") or HOUSE, str(r.get("mac") or "").upper()
             ip_now = here.get(site, {}).get(mac)
             ip = ip_now or r.get("ip") or ""
-            dev = self.a.inv.get(ip_now) if ip_now else None
+            dev = self._device_at(site, ip_now) if ip_now else None
             if dev is None and (site, mac) in watched:
                 dev = self.a.inv.get(watched[(site, mac)])
             k = self.rec["known"].get(mac.lower())
@@ -720,9 +738,8 @@ class Sites:
         return {"ok": True}
 
     def _config_ignored(self, x: dict) -> bool:
-        d = (self.a.cfg.get("discovery") or {})
-        return str(x.get("mac") or "").upper() in {m.strip().upper() for m in d.get("ignore_macs") or []} \
-            or x.get("ip") in (d.get("ignore_ips") or [])
+        macs, ips = ignored_in_config(self.a.cfg)
+        return str(x.get("mac") or "").upper() in macs or x.get("ip") in ips
 
     # --- the devices the owner watches --------------------------------------------------------
     def restore(self):
@@ -778,8 +795,10 @@ class Sites:
         return {"ok": True}
 
     def _follow(self, s: dict, leases: list):
-        """A watched device DHCP moved: its MAC says where it went."""
-        by_mac = {r["mac"]: r["ip"] for r in leases}
+        """A watched device DHCP moved: its MAC says where it went — a lease it holds, on a network
+        routed here (as `watch`: elsewhere, the ping would reach another device)."""
+        by_mac = {r["mac"]: r["ip"] for r in leases if r.get("status") in (None, "", "bound")
+                  and (not s["nets"] or self.routed(s, r["ip"]))}
         for ip, w in list(self.rec["watch"].items()):
             new = by_mac.get(w["mac"])
             if w["site"] == s["key"] and new and new != ip and self.a.inv.get(new) is None:
@@ -815,7 +834,8 @@ class Sites:
             leases, err = await self.leases(s)
             if leases is None:
                 return {"ok": False, "summary": f"UNKNOWN — could not read it: {err}", "output": ""}
-            self.rec["leases"][s["key"]] = {"ts": time.time(), "error": "", "rows": leases}
+            self.rec["leases"][s["key"]] = {**(self.rec["leases"].get(s["key"]) or {}),
+                                            "ts": time.time(), "error": "", "rows": leases}
             return {"ok": True, "summary": f"{len(leases)} device(s) on {s['name']}'s DHCP",
                     "output": "\n".join(f"{r['ip']:15} {r['mac']}  {r.get('name') or '(no name)'}"
                                         for r in leases)}
@@ -831,19 +851,19 @@ class Sites:
                 m = re.search(r"sent=(\d+) received=(\d+) packet-loss=(\d+)%(?:.*?avg-rtt=(\S+))?", text)
                 sent, got, loss, avg = (m.group(1), m.group(2), m.group(3), m.group(4)) if m else (None,) * 4
             else:
-                m = re.search(r"(\d+) packets transmitted, (\d+) packets received, (\d+)% packet loss", text)
+                m = re.search(r"(\d+) packets transmitted, (\d+) (?:packets )?received,.*?([\d.]+)% packet loss", text)
                 a = re.search(r"= [\d.]+/([\d.]+)/", text)
-                sent, got, loss = (m.group(1), m.group(2), m.group(3)) if m else (None,) * 3
+                sent, got, loss = (m.group(1), m.group(2), f"{float(m.group(3)):.0f}") if m else (None,) * 3
                 avg = f"{float(a.group(1)):.0f}ms" if a else None
             if sent is None:
-                return {"ok": False, "summary": f"UNKNOWN — the router printed nothing usable", "output": text}
+                return {"ok": False, "summary": "UNKNOWN — the router printed nothing usable", "output": text}
             return {"ok": got != "0", "output": text,
                     "summary": f"{t} {where}: {got}/{sent} answered, {loss}% loss"
                                + (f", avg {avg}" if avg else "")}
         if name == "site_speed_test":
             if ros:
                 rc, out, err = await sh(f'/tool fetch url="{SPEED_URL}" keep-result=no')
-                d = re.findall(r"duration:\s*(\d+)s", out or "")
+                d = [x for x in map(ros_secs, re.findall(r"duration:\s*(\S+)", out or "")) if x is not None]
                 done = "status: finished" in (out or "")
                 if rc is None or not done or not d:
                     return {"ok": False, "output": (out or "") + (err or ""),

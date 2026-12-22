@@ -18,6 +18,7 @@ import json
 import re
 import time
 from typing import Optional
+from urllib.parse import urljoin, urlsplit
 
 from .model import is_lan
 from .oui import PRIVATE
@@ -66,7 +67,7 @@ async def _port(ip: str, port: int, sem: asyncio.Semaphore) -> Optional[str]:
         try:
             if port == 22:
                 said = (await asyncio.wait_for(r.readline(), CONNECT_S)).decode("ascii", "replace").strip()[:80]
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.TimeoutError, ValueError):      # ValueError: a line with no end
             pass
         finally:
             w.close()
@@ -78,13 +79,20 @@ async def _port(ip: str, port: int, sem: asyncio.Semaphore) -> Optional[str]:
 
 
 async def _get(url: str, limit: int = 65536) -> tuple:
-    """(status, headers' Server, body text), or (0, "", "") — one GET, no login, no cookies."""
+    """(status, headers' Server, body text), or (0, "", "") — one GET, no login, no cookies. A redirect
+    is followed twice at most, and only to the device that was asked: a page must not send lanowl to
+    another one's address (a relay's switch is a GET)."""
     import aiohttp
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as s:
-            async with s.get(url, ssl=False, allow_redirects=True, max_redirects=2) as r:
-                body = (await r.content.read(limit)).decode("utf-8", "replace")
-                return r.status, r.headers.get("Server", ""), body
+            for left in (2, 1, 0):
+                async with s.get(url, ssl=False, allow_redirects=False) as r:
+                    to = urljoin(url, r.headers.get("Location") or "")
+                    if left and 300 <= r.status < 400 and to != url and urlsplit(to).hostname == urlsplit(url).hostname:
+                        url = to
+                        continue
+                    body = (await r.content.read(limit)).decode("utf-8", "replace")
+                    return r.status, r.headers.get("Server", ""), body
     except Exception:
         return 0, "", ""
 
@@ -117,7 +125,7 @@ async def probe(ip: str, sem: Optional[asyncio.Semaphore] = None, now: Optional[
                     j = json.loads(body)
                     if isinstance(j, dict) and (j.get("type") or j.get("model") or j.get("gen")):
                         out["shelly"] = {k: str(j.get(k) or "") for k in ("name", "model", "type", "app", "gen")}
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
     _cache[ip] = (now, out)
     return out

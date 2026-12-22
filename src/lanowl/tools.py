@@ -32,6 +32,7 @@ from typing import Any
 
 from . import probes
 from .checks import standby_note
+from .discovery import held
 from .mask import mask_data
 from .model import Inventory, wan_links
 from .state import StateStore
@@ -367,11 +368,12 @@ class ToolExecutor:
         lease = None
         if self.leases is not None:
             for l in self.leases:
-                if l.get("address") == ip or (mac and (l.get("mac-address") or "").upper() == mac):
+                at, whose = held(l)
+                if at == ip or (mac and whose.upper() == mac):
                     lease = l
                     break
             out["dhcp"] = ({"lease": lease.get("status"), "last_seen": lease.get("last-seen"),
-                            "address": lease.get("address"), "host_name": lease.get("host-name")}
+                            "address": held(lease)[0], "host_name": lease.get("host-name")}
                            if lease else {"lease": "none (static or never leased)"})
         else:
             out["dhcp"] = {"unavailable": "lease table not readable"}

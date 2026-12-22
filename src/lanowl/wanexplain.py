@@ -290,6 +290,12 @@ def _dm(ts: Optional[float]) -> str:
     return time.strftime("%d/%m %H:%M", time.localtime(ts)) if ts else "?"
 
 
+def _every(netwatch: Optional[dict], hosts=None) -> str:
+    """How often the router runs its own pings, as it says itself ("20s", "1m"); "" when unknown."""
+    return " or ".join(dict.fromkeys(str(x["interval"]) for h, x in (netwatch or {}).items()
+                                     if x.get("interval") and _internet(h) and (hosts is None or h in hosts)))
+
+
 def _hosts(hs: list) -> str:
     return ", ".join(hs[:4]) + ("…" if len(hs) > 4 else "")
 
@@ -348,7 +354,9 @@ def verdict(event: dict, ev: Optional[dict], netwatch: Optional[dict] = None,
     if ev is None:
         clean = nw_since_clean(netwatch, event["ts"])
         if clean:
-            lines += [f"The router's own pings to {_hosts(clean['hosts'])} — every 20 s — have not failed "
+            every = _every(netwatch, clean["hosts"])
+            lines += [f"The router's own pings to {_hosts(clean['hosts'])}"
+                      + (f" — every {every} —" if every else "") + " have not failed "
                       f"once since {_dm(clean['since'])}, which covers this moment: the network had internet.",
                       "No evidence was kept for this one, so whether lanowl's own link or its "
                       "traffic through the router dropped can no longer be told."]
@@ -432,8 +440,9 @@ def verdict(event: dict, ev: Optional[dict], netwatch: Optional[dict] = None,
         lines.append("The evidence kept does not say where it broke.")
 
     if nw is not None and nw["tests"] == 0:
-        lines.append("The router's own pings did not run while it lasted (they run every 20 s), "
-                     "so they cannot say whether the network had internet.")
+        every = _every(ev.get("nw_before"))
+        lines.append("The router's own pings did not run while it lasted"
+                     + (f" (they run every {every})" if every else "") + ", so they cannot say whether the network had internet.")
     if router_fail and nw is not None and nw["tests"] > 0:
         lines.append(f"Meanwhile the router's own pings ran {plural(nw['tests'], 'test')} and "
                      + ("none failed: the network had internet all along."

@@ -58,9 +58,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from . import probes, routeros, wanexplain
+from . import netfacts, probes, routeros, wanexplain
 from .alerts import NEW, RECOVERED, STILL, AlertGate
 from .discovery import fetch_wan_path, resolve_mikrotik
+from .logqueue import LogQueue
+from .mask import mask_log
 from .model import router_host, wan_links
 from .prompts import CALL_SUMMARY
 from .report import _html, human_duration, plural
@@ -88,20 +90,24 @@ STATE_DOWN = "down"      # red    — nothing answers at all
 # Router-log lines that are pure background hum. Everything NOT matched here is offered to
 # the model — the point of asking a model at all is to catch the thing nobody wrote a rule
 # for, so this is an exclusion list, never an allow-list.
-#   - lanowl's own REST reads and the netwatch scripts' fetch callbacks
-#   - the failover chatter, which the flap detector above already reports: the configured
-#     `log_down_match` / `log_up_match` and anything listed in `wan.watch.routine`
-#     (added at runtime, see `_routine_patterns`)
+#   - the netwatch scripts' fetch callbacks, netwatch itself, DHCP leases
+#   - at runtime (`_interesting`): the failover chatter, which the flap detector already reports,
+#     and anything listed in `wan.watch.routine`; lanowl's own logins
+# Read from the line's START: a user name or a host name somebody typed can hold any of these words.
 # NOTE on logins: RouterOS writes `user lanowl logged in from <us> via rest-api` for every
 # REST read this process makes — a fifth of the buffer on a busy day. It is tempting to drop
 # anything containing "logged in", but a login by someone who is NOT us is exactly the kind
-# of thing worth waking up for. So lanowl's own username is excluded at runtime and every
-# other login still reaches the model.
-_ROUTINE = (
-    "Download from",
-    "changed by netwatch", "event up [", "event down [",
-    "assigned ", "deassigned ",
-)
+# of thing worth waking up for. So only lanowl's own user, from lanowl's own address, is left out.
+_LEASE = r"[^:<]{1,60}? (?:de)?assigned [\da-fA-F.:/]+ (?:for|to|from) "
+_ROUTINE = re.compile(r"Download from |[^<>(]{1,120}? changed by netwatch|(?:[^:<]{0,40}: )?event (?:up|down) \["
+                      r"|" + _LEASE)
+# a login that failed — the router's own, a hotspot's, a VPN's: whatever was typed, never routine
+_FAILED_LOGIN = re.compile(r"login failure for user |.*\b(?:login|authentication) failed\b", re.S)
+# lines that hold a name somebody chose (a login, a hotspot's or a VPN's user, a DHCP client): never an
+# edge of the main link
+_TYPED = re.compile(r"user |->|<|" + _LEASE)
+_LOGGED_IN = re.compile(r".*\blogged in\b.* from (\S+)", re.S)      # the router's own logins and the VPN's
+_MAC = re.compile(r"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b")
 _DIGITS = re.compile(r"\d+")
 _GROUP_SET = re.compile(r"^user group (\S+) changed by ")
 _POLICY = re.compile(r"\bpolicy=([^\s)]+)")
@@ -188,7 +194,9 @@ def verdict_severity(verdict: dict) -> str:
 
 # RouterOS renders log timestamps a few different ways depending on version and on whether
 # the entry is from today. Try them all rather than guess.
-_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%b/%d/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%H:%M:%S")
+_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%b/%d/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f")
+_NO_YEAR = re.compile(r"[a-zA-Z]{3}/\d\d \d\d:\d\d:\d\d")
+CLOCK_BACK_S = 7200      # how far back the router's clock may be set and its new lines still be new
 
 
 def _clock(ts: float) -> str:
@@ -200,37 +208,50 @@ def _clock(ts: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ts)) if ts else "?"
 
 
-def _parse_log_time(s: str, ref: Optional[datetime.datetime] = None) -> Optional[datetime.datetime]:
+def _parse_log_time(s: str) -> Optional[datetime.datetime]:
     """Parse a RouterOS log timestamp into a naive datetime in the ROUTER's local time.
 
-    Bare `HH:MM:SS` entries carry no date — RouterOS uses that form for 'today'. They are
-    dated from `ref` (the newest fully-qualified stamp in the same batch) rather than from
-    this machine's clock, so a few seconds of drift between the Mac and the router cannot
-    shift an event onto the wrong day.
-    """
+    RouterOS 6 writes today's lines as a bare `HH:MM:SS` and older ones as `aug/17 21:04:36`,
+    without the year: each is the last such moment, by this machine's clock and a few minutes of
+    drift between the two."""
     s = (s or "").strip()
     for fmt in _TIME_FORMATS:
         try:
-            t = datetime.datetime.strptime(s, fmt)
+            return datetime.datetime.strptime(s, fmt)
         except ValueError:
             continue
-        if fmt == "%H:%M:%S":
-            base = (ref or datetime.datetime.now()).date()
-            t = t.replace(year=base.year, month=base.month, day=base.day)
-        return t
+    soon = datetime.datetime.now() + datetime.timedelta(minutes=5)
+    if _NO_YEAR.fullmatch(s):
+        days = [f"{s[:6]}/{y}" for y in (soon.year, soon.year - 1)]
+    else:
+        days = [(soon - datetime.timedelta(days=d)).strftime("%b/%d/%Y") for d in (0, 1)]
+    for day in days:
+        try:
+            t = datetime.datetime.strptime(f"{day} {s[-8:]}" if _NO_YEAR.fullmatch(s) else f"{day} {s}",
+                                           "%b/%d/%Y %H:%M:%S")
+        except ValueError:
+            continue
+        if t <= soon:
+            return t
     return None
 
 
-_FLAGS = re.compile(r"^\s*\d+\s+([A-Z ]*?)\s*name=")
+def _stamp(row: dict) -> Optional[datetime.datetime]:
+    """When a log row was written. Read once and kept on the row: a bare time means another day tomorrow."""
+    if "_t" not in row:
+        row["_t"] = _parse_log_time(row.get("time", ""))
+    return row["_t"]
+
+
+def _shown(row: dict) -> str:
+    """A log row's message as it leaves this module: masked, then cut."""
+    return mask_log((row.get("message") or "")[:2000])[:200]
 
 
 def interface_on(out: str, iface: str) -> Optional[bool]:
     """`/interface print terse where name=X` -> is it switched on (no X flag)? None: not listed."""
-    for ln in (out or "").splitlines():
-        m = _FLAGS.match(ln)
-        if m and re.search(rf'\bname="?{re.escape(iface)}"?(\s|$)', ln):
-            return "X" not in m.group(1)
-    return None
+    return next(("X" not in x["_flags"] for x in netfacts.terse(out, "name")
+                 if x.get("name", "").strip('"') == iface), None)
 
 
 def registration(out: str, iface: str):
@@ -251,7 +272,8 @@ class Flap:
 
     @property
     def seconds(self) -> float:
-        return (self.end - self.start).total_seconds()
+        s = (self.end - self.start).total_seconds()
+        return s if s >= 0 else max(0.0, s + 3600)      # the clock went back an hour in the middle
 
 
 @dataclass
@@ -288,6 +310,7 @@ class WanWatcher:
     _nw_at: float = 0.0
     _isp_gw: str = ""                             # the main link's first hop (its DHCP gateway)
     _isp_at: float = 0.0
+    _nw_task: Optional[asyncio.Task] = None
 
     # --- the standby link (`wan.standby`, optional): a backup whose own device switches its
     # uplink on only when the main router stops answering it — e.g. a MikroTik on an LTE or
@@ -304,7 +327,9 @@ class WanWatcher:
     _sb_at: float = 0.0
 
     # --- router-log state ---
-    _watermark: Optional[datetime.datetime] = None   # newest log line already processed
+    _watermark: Optional[datetime.datetime] = None   # when the last line already processed was written
+    _known: set = field(default_factory=set)         # (time, message) of the lines processed lately
+    _my_addrs: set = field(default_factory=set)      # the addresses lanowl logs in to the router from
     _pending_down: Optional[datetime.datetime] = None
     flaps: list = field(default_factory=list)        # recent completed outages, ALL lengths
     _last_flap: Optional[Flap] = None                # newest SHORT flap (the one we narrate)
@@ -338,6 +363,7 @@ class WanWatcher:
     state: str = STATE_OK
     state_since: float = 0.0
     _down_since: float = 0.0     # when the CURRENT total blackout began (0 = not in one)
+    _down_seen: float = 0.0      # ...and the last minute it was still there
     _last_down_at: float = 0.0   # ...and when the last one began, kept after it ended
     _back_at: float = 0.0        # when the last total blackout ended, as observed
     _backup_since: float = 0.0   # when this incident moved onto the backup link
@@ -360,9 +386,10 @@ class WanWatcher:
 
     # --- router-log LLM triage state ---
     _triage_task: Optional[asyncio.Task] = None
-    _triage_mark: Optional[datetime.datetime] = None   # separate from _watermark, see below
     _last_triage: float = 0.0
-    _seen_shapes: set = field(default_factory=set)   # message shapes already triaged
+    # the lines waiting for the owl, and what it has judged
+    waiting: LogQueue = field(default_factory=lambda: LogQueue(
+        lambda x: WanWatcher._shape(x.get("message") or ""), WanWatcher._rank))
 
     _gate: Optional[AlertGate] = None
     _stop: bool = False
@@ -424,7 +451,10 @@ class WanWatcher:
                           self._on_log_row, self._on_follow)
         # Prime the log watermark WITHOUT replaying history: on a restart the buffer still
         # holds yesterday's flaps and re-announcing them would be a burst of stale pages.
-        await self._scan_log(prime=True)
+        try:
+            await self._scan_log(prime=True)
+        except Exception as e:                         # the next scan primes
+            log.exception("WAN watcher: first read of the router's log failed: %s", e)
         while not self._stop:
             t0 = time.time()
             try:
@@ -489,15 +519,14 @@ class WanWatcher:
         log. So a failover colours the box yellow within a round, not at the sweep's
         five-minute poll. With the API down the sweep polls it over REST, as before.
 
-        A failed read ("unknown") is not an answer: the last known path stands, rather than
-        a hiccup reading as "back on the main link"."""
+        A failed read ("unknown") is not an answer: see `set_path`."""
         if not self._rt().up or not ((self.cfg.get("wan") or {}).get("path") or {}):
             return
         wp = await fetch_wan_path(self.cfg)
         if wp is None or wp.get("link") == "unknown":
             return
         self.set_path(wp)
-        self._own_path_at = time.time()
+        self._own_path_at = self._path_at
 
     def path_is_fresh(self, now: float, max_age_s: float = 60.0) -> bool:
         """Did this watcher read the route itself within `max_age_s`? Then the sweep need not."""
@@ -508,9 +537,9 @@ class WanWatcher:
         """One line from `/log/print follow-only`, as the router writes it."""
         if len(self._arrived) < 20000:          # a stalled loop must not grow this forever
             self._arrived.append(row)
+        _stamp(row)
         msg = row.get("message") or ""
-        down_pat, up_pat = self._edge_patterns()
-        if self._wake is not None and down_pat and (down_pat in msg or up_pat in msg):
+        if self._wake is not None and self._edge(msg):
             self._wake.set()
         if self._rights_changed(msg):
             # An API session keeps the rights it logged in with (REST's ~10-minute lag was
@@ -607,58 +636,66 @@ class WanWatcher:
         # the main link's first hop are asked too — lanowl's own link, the main link, or further
         hops = {} if up else await self._ping_hops(timeout)
 
-        was = self.blackout
-        now = time.time()
+        was, now = self.blackout, time.time()
         if up:
-            self._oks += 1
-            self._fails = 0
-            if self.blackout and self._oks >= int(w.get("ok_checks", 1)):
-                self.blackout = False
-                # The instant the network had internet again, as observed here: the true
-                # moment is somewhere in the `interval_s` since the previous round, so this
-                # is accurate to ~15s. `_update_state` prefers the router's own link-up line
-                # timestamp over it when the log scan has read one for the same event.
-                self._back_at = now
-                # Short and never announced: under the `min_outage_s` floor, not worth a
-                # page. Not silence — it is counted and reported in the digest (see
-                # `blips_24h`), the same way a low-criticality device that switched off is
-                # reported once rather than paged. Recorded as a blip only: the state's own
-                # 'blackout' event is for the ones that paged (`_last_run_paged`).
-                self._last_run_paged = self._blackout_paged
-                if not self._blackout_paged and self._fail_since:
-                    self._event("blip", now - self._fail_since, "", self._fail_since)
-                    self.blips.append((self._fail_since, now))
-                    self.blips = [b for b in self.blips if b[1] > now - 86400][-50:]
-                    log.info("WAN watcher: %.0fs blip, under the %ss paging floor — counted, "
-                             "not paged (%d in 24h)", now - self._fail_since,
-                             w.get("min_outage_s", 90), len(self.blips))
-                self._close_run(now, "blackout" if self._blackout_paged else "blip")
-                self._blackout_paged = False
-            elif not self.blackout:
-                self._run = None          # one failed round that never became a blackout
-            if self._oks:
-                self._fail_since = 0.0
+            self._round_up(now)
         else:
-            if not self._fails:
-                self._fail_since = now   # the outage began HERE, not at the confirmation
-                self._open_run(now)
-            self._note_round(now, took, hops)
-            self._fails += 1
-            self._oks = 0
-            if not self.blackout and self._fails >= int(w.get("fail_checks", 2)):
-                self.blackout = True
-                self._blackout_since = now
+            self._round_down(now, took, hops)
         if was != self.blackout:
             log.warning("WAN watcher: %s (%s)",
                         "TOTAL BLACKOUT — no WAN on any target" if self.blackout
                         else "WAN reachable again", self.targets)
         return was != self.blackout
 
+    def _round_up(self, now: float):
+        self._oks += 1
+        self._fails = 0
+        if not self.blackout:
+            self._run, self._fail_since = None, 0.0     # one failed round that never became a blackout
+            return
+        w = self._wcfg()
+        if self._oks < int(w.get("ok_checks", 1)):
+            return
+        self.blackout = False
+        # The instant the network had internet again, as observed here: the true
+        # moment is somewhere in the `interval_s` since the previous round, so this
+        # is accurate to ~15s. `_update_state` prefers the router's own link-up line
+        # timestamp over it when the log scan has read one for the same event.
+        self._back_at = now
+        # Short and never announced: under the `min_outage_s` floor, not worth a
+        # page. Not silence — it is counted and reported in the digest (see
+        # `blips_24h`), the same way a low-criticality device that switched off is
+        # reported once rather than paged. Recorded as a blip only: the state's own
+        # 'blackout' event is for the ones that paged (`_last_run_paged`).
+        self._last_run_paged = self._blackout_paged
+        if not self._blackout_paged and self._fail_since:
+            self._event("blip", now - self._fail_since, "", self._fail_since)
+            self.blips.append((self._fail_since, now))
+            self.blips = [b for b in self.blips if b[1] > now - 86400][-50:]
+            log.info("WAN watcher: %.0fs blip, under the %ss paging floor — counted, "
+                     "not paged (%d in 24h)", now - self._fail_since,
+                     w.get("min_outage_s", 90), len(self.blips))
+        self._close_run(now, "blackout" if self._blackout_paged else "blip")
+        self._blackout_paged = False
+        self._fail_since = 0.0
+
+    def _round_down(self, now: float, took: float, hops: dict):
+        if not self._fails and not self.blackout:
+            self._fail_since = now       # the outage began HERE, not at the confirmation
+        if self._run is None or not self._fails and not self.blackout:
+            self._open_run(now)
+        self._note_round(now, took, hops)
+        self._fails += 1
+        self._oks = 0
+        if not self.blackout and self._fails >= int(self._wcfg().get("fail_checks", 2)):
+            self.blackout = True
+            self._blackout_since = now
+
     # --- evidence: where it broke (wanexplain.py reads it) ----------------------
     # Three questions, each answered by something that lasts only minutes:
     #   lanowl's own link?  the router did not answer it either (a hop, pinged here)
     #   the main link?               its first hop, the ISP's DHCP gateway, did not answer
-    #   the network at all?        the router's OWN pings (netwatch, every 20 s) failed too —
+    #   the network at all?        the router's OWN pings (netwatch) failed too —
     #                            its counters, read as the run starts and ~75 s after it ends
     # plus the router's log around it, which it keeps for days, not weeks.
     EV_HEAD, EV_TAIL = 8, 4          # failed rounds kept per run: the first and the last
@@ -694,7 +731,7 @@ class WanWatcher:
             # its own task: a router lanowl cannot reach must not hold up the ping clock
             run["nw_before"] = await self._read_netwatch()
             run["nw_before_ts"] = time.time()
-        asyncio.ensure_future(before())
+        self._nw_task = asyncio.ensure_future(before())
 
     def _note_round(self, now: float, took: float, hops: dict):
         r = self._run
@@ -755,7 +792,7 @@ class WanWatcher:
         rows = [(t, x) for t, x in self.log_rows if a <= t.timestamp() <= b]
         first = self.log_rows[0][0].timestamp() if self.log_rows else None
         return ([{"ts": t.timestamp(), "topics": x.get("topics", ""),
-                  "message": (x.get("message") or "")[:200]} for t, x in rows], first)
+                  "message": _shown(x)} for t, x in rows], first)
 
     async def _read_netwatch(self) -> Optional[dict]:
         """The router's own ping checks (/tool/netwatch): host -> done and failed test counts.
@@ -828,10 +865,9 @@ class WanWatcher:
         or the default route on the backup — 0 while it has the main link."""
         if self._pending_down is not None:
             t = self._pending_down.timestamp()
-            # a link-up line the scan never saw must not keep the backup link read for ever: ten
-            # minutes on, a fresh route on the main link says the router has it back
-            if not (time.time() - t > 600 and self.path_is_fresh(time.time(), 120)
-                    and not (self.path or {}).get("on_backup")):
+            # a link-up line the scan never saw must not keep the backup link read for ever: a route
+            # read ten minutes later, on the main link, says the router has it back
+            if self._path_at - t <= 600 or (self.path or {}).get("on_backup"):
                 return t
         if (self.path or {}).get("on_backup"):
             return self._sb_down_at or time.time()
@@ -922,6 +958,13 @@ class WanWatcher:
         d, u = str(w.get("log_down_match") or ""), str(w.get("log_up_match") or "")
         return (d, u) if d and u else ("", "")
 
+    def _edge(self, msg: str) -> str:
+        """"down" | "up" when this line is the main link's own, else ""."""
+        down, up = self._edge_patterns()
+        if not down or _FAILED_LOGIN.match(msg) or _TYPED.match(msg):
+            return ""
+        return "down" if down in msg else "up" if up in msg else ""
+
     async def _scan_log(self, prime: bool = False):
         """Read the router's log and turn link down/up lines into completed Flaps.
 
@@ -936,62 +979,47 @@ class WanWatcher:
         if not rows:
             return
 
-        down_pat, up_pat = self._edge_patterns()
-
-        # newest fully-qualified stamp anchors any bare HH:MM:SS entries
-        ref = None
-        for x in reversed(rows):
-            ref = _parse_log_time(x.get("time", ""))
-            if ref:
-                break
-
-        # timestamp every row once, then work off that
-        stamped = []
-        for x in rows:
-            t = _parse_log_time(x.get("time", ""), ref)
-            if t:
-                stamped.append((t, x))
-        stamped.sort(key=lambda p: p[0])
-        own = self._own_logins()                             # our own REST logins only
-        self.log_rows = [(t, x) for t, x in stamped
-                         if not any(p in (x.get("message") or "") for p in own)]
-
-        edges = []
-        for t, x in (stamped if down_pat else []):
-            msg = x.get("message", "") or ""
-            kind = "down" if down_pat in msg else ("up" if up_pat in msg else None)
-            if kind:
-                edges.append((t, kind))
+        stamped = [(t, x) for t, x in ((_stamp(x), x) for x in rows) if t]
+        if not stamped:
+            return
+        last = stamped[-1][0]             # as the router wrote them: its clock may have been set back
+        own = self._own_logins()
+        self.log_rows = sorted(((t, x) for t, x in stamped if not (x.get("message") or "").startswith(own)),
+                               key=lambda p: p[0])
+        fresh = self._new_rows(stamped, last)
 
         if prime or self._watermark is None:
             # Adopt the router's own newest timestamp as the starting line. Using this
             # machine's clock instead would replay or skip events whenever the two drift.
-            self._watermark = ref or (edges[-1][0] if edges else None)
-            self._triage_mark = self._watermark
+            self._watermark = last
+            edges = [(t, k) for t, k in ((t, self._edge(x.get("message") or "")) for t, x in stamped) if k]
             if edges and edges[-1][1] == "down":
                 self._pending_down = edges[-1][0]   # we started up while it was already down
             log.info("WAN watcher: log watermark set to %s (%d historic edge(s) skipped)",
                      self._watermark, len(edges))
             return
+        self._watermark = last
 
-        fresh = [e for e in edges if e[0] > self._watermark]
-        for t, kind in fresh:
+        for t, x in fresh:
+            kind = self._edge(x.get("message") or "")
             if kind == "down":
                 self._pending_down = t
-            elif self._pending_down is not None:
+            elif kind == "up" and self._pending_down is not None:
                 self._record_flap(Flap(self._pending_down, t))
                 self._pending_down = None
+        self._consider_triage([x for _, x in fresh])
 
-        # Everything else new in the buffer: hand the odd-looking lines to the model.
-        # Deliberately its own watermark — triage can decline to run (model busy, cooldown)
-        # and those lines must still be waiting at the next scan, whereas the flap watermark
-        # below has to advance or the same outage is recorded twice.
-        self._consider_triage(stamped)
-
-        if ref and (self._watermark is None or ref > self._watermark):
-            self._watermark = ref
-        elif fresh:
-            self._watermark = fresh[-1][0]
+    def _new_rows(self, stamped: list, last: datetime.datetime) -> list:
+        """The rows no scan has processed. Known by time AND words, not by "later than the last one":
+        another line may be written in the second of the last read, and the router's clock may be set
+        back (the end of summer time). A row from well before the last read is an old one, back in
+        view because this read reached further into the buffer."""
+        key = lambda p: (p[0], p[1].get("message") or "")              # noqa: E731
+        back = datetime.timedelta(seconds=CLOCK_BACK_S)
+        fresh = [p for p in stamped if key(p) not in self._known
+                 and (self._watermark is None or p[0] >= self._watermark - back)]
+        self._known = {k for k in self._known.union(map(key, stamped)) if k[0] >= last - back * 1.5}
+        return fresh
 
     # --- router-log triage (LLM) -------------------------------------------
     @staticmethod
@@ -1001,100 +1029,79 @@ class WanWatcher:
         'login failure for user admin from 10.8.0.5' and the same line from another IP are
         one recurring condition, not two findings — otherwise a brute-force attempt would
         page once per attempt, which is precisely the per-edge spam the alert gate exists
-        to prevent."""
-        return _DIGITS.sub("#", msg)[:120]
+        to prevent. Nor one per MAC address: a radio can send as many as it likes. A login that
+        was ACCEPTED keeps its address: the same user from somewhere else is another event."""
+        m = None if _FAILED_LOGIN.match(msg) else _LOGGED_IN.match(msg)
+        return (m.group(1) + " " if m else "") + _DIGITS.sub("#", _MAC.sub("#", msg))[:120]
 
-    def _consider_triage(self, stamped: list):
-        """Filter the routine hum, then ask the model about what is left (rate-limited).
+    @staticmethod
+    def _rank(row: dict) -> int:
+        """Which lines the owl reads first when there are more than it takes: not the ones whoever
+        knocks can write as many of as they like."""
+        return 1 if _FAILED_LOGIN.match(row.get("message") or "") else 0
 
-        `stamped` is every (timestamp, row) in the buffer; the triage watermark decides what
-        counts as new. It only moves when a triage actually starts, so lines skipped because
-        the model was busy are picked up on a later scan instead of being dropped."""
-        if self.agent is None or not stamped:
-            return
-        if self.model_on is not None and not self.model_on():
-            # switched off (Lanowl.set_model): back on, it adopts the buffer as it is then
-            # rather than replaying the hours it was off
-            self._triage_mark = None
+    def _consider_triage(self, fresh: list):
+        """Queue the new lines that are not routine, then ask the model about what waits
+        (rate-limited). Busy, or in the pause after its last read: they wait for a later scan."""
+        if self.agent is None or (self.model_on is not None and not self.model_on()):
+            self.waiting.clear()     # none, or switched off (Lanowl.set_model): the hours off are not replayed
             return
         t = self._tcfg()
         if not t.get("enabled", True):
             return
-        if self._triage_mark is None:            # first scan: adopt, don't replay the buffer
-            self._triage_mark = stamped[-1][0]
-            return
-        fresh_rows = [x for ts, x in stamped if ts > self._triage_mark]
-        if not fresh_rows:
-            return
-        if self._triage_task is not None and not self._triage_task.done():
+        now = time.time()
+        self.waiting.add(self._interesting(fresh), now)
+        if not self.waiting or (self._triage_task is not None and not self._triage_task.done()):
             return                                   # one in flight is enough
-        if (time.time() - self._last_triage) < float(t.get("cooldown_s", 900)):
+        if (now - self._last_triage) < float(t.get("cooldown_s", 900)):
             return
         if self.llm_busy is not None and self.llm_busy():
-            # The hourly audit has the model. Don't queue behind it — the lines stay in the
-            # router's buffer and `_watermark` has not moved, so the next scan re-offers them.
             log.debug("router-log triage deferred: an LLM audit is running")
             return
 
-        # Past every reason to defer: from here the batch is consumed either way, so the
-        # watermark moves even if every line turns out to be boring.
-        self._triage_mark = stamped[-1][0]
-
-        routine = self._routine_patterns()
-        mk = self.cfg.get("mikrotik") or {}
-        grp = str(mk.get("lanowl_group") or "lanowl-ro")
-        pol = mk.get("lanowl_policy") or ["read", "test", "sniff", "api", "rest-api"]
-        interesting = []
-        for x in fresh_rows:
-            msg = (x.get("message") or "").strip()
-            if not msg or any(p in msg for p in routine) or owner_granted(msg, grp, pol):
-                continue
-            shape = self._shape(msg)
-            if shape in self._seen_shapes:
-                continue                             # this condition already had its say
-            interesting.append((shape, x))
-        if not interesting:
-            return
-
-        cap = int(t.get("max_lines", 40))
-        batch = interesting[-cap:]
-        for shape, _ in batch:
-            self._seen_shapes.add(shape)
-        if len(self._seen_shapes) > 500:             # keep the memo bounded
-            self._seen_shapes = set(list(self._seen_shapes)[-250:])
-
-        now = time.time()
         self._last_triage = now
-        lines = "\n".join(f"{x.get('time','')}  [{x.get('topics','')}]  {x.get('message','')}"
-                          for _, x in batch)
+        rows = self.waiting.take(int(t.get("max_lines", 40)), now)
         wan = self._wan_context(now)
-        log.info("router-log triage: %d new line(s) -> LLM%s", len(batch),
+        log.info("router-log triage: %d new line(s) -> LLM%s", len(rows),
                  " (with WAN context)" if wan else "")
         # Fire and forget: the model must never hold up the ping clock.
-        self._triage_task = asyncio.ensure_future(self._run_triage(lines, len(batch), wan))
+        self._triage_task = asyncio.ensure_future(self._run_triage(rows, wan))
+
+    def _interesting(self, rows: list) -> list:
+        """Drop the hum, lanowl's own logins, and the owner's own grants to lanowl's group."""
+        w, mk = self._wcfg(), self.cfg.get("mikrotik") or {}
+        words = tuple(str(x) for x in [w.get("log_down_match"), w.get("log_up_match"), *(w.get("routine") or [])] if x)
+        own = self._own_logins()
+        grp = str(mk.get("lanowl_group") or "lanowl-ro")
+        pol = mk.get("lanowl_policy") or ["read", "test", "sniff", "api", "rest-api"]
+
+        def boring(msg: str) -> bool:
+            if _FAILED_LOGIN.match(msg):
+                return False
+            return (not msg or _ROUTINE.match(msg) is not None or any(p in msg for p in words)
+                    or msg.startswith(own) or owner_granted(msg, grp, pol))
+        return [x for x in rows if not boring((x.get("message") or "").strip())]
 
     def _tcfg(self) -> dict:
         return (self._wcfg().get("log_triage") or {})
 
-    def _routine_patterns(self) -> tuple:
-        """_ROUTINE, the configured failover lines, and lanowl's own logins."""
-        w = (self.cfg.get("wan") or {}).get("watch") or {}
-        lines = tuple(str(x) for x in ([w.get("log_down_match"), w.get("log_up_match")]
-                                        + list(w.get("routine") or [])) if x)
-        return _ROUTINE + lines + self._own_logins()
-
     def _own_logins(self) -> tuple:
-        """lanowl's own REST logins (and the update check's ssh ones).
+        """How the lines of lanowl's own logins begin (and of the update check's ssh ones).
 
         Our own reads are the single loudest thing in the buffer and carry no information —
-        but they must be excluded by *username*, not by the word 'login', so that somebody
-        else logging in is still surfaced."""
+        but they must be excluded by *username* and by address, not by the word 'login', so that
+        somebody else logging in, or lanowl's own login used from elsewhere, is still surfaced."""
         user, _ = resolve_mikrotik(self.cfg)
-        extra = (f"user {user} logged in", f"user {user} logged out") if user else ()
+        me = str((self.cfg.get("observer") or {}).get("host_ip") or "")
+        conn = getattr(self._rt(), "conn", None)
+        if me:
+            # a machine on several networks reaches the router from another of its addresses
+            self._my_addrs |= {me, getattr(conn, "local_ip", "")} - {""}
+        out = [f"user {user} logged {way} from {a}" + (" " if a else "")
+               for way in ("in", "out") for a in (sorted(self._my_addrs) or [""])] if user else []
         # The update check's daily look at the router (updates.py) logs in with the
         # owner's own login over ssh — excluded for exactly that user, from exactly this
         # machine, over ssh: the same login from anywhere else still reaches the model.
-        me = str((self.cfg.get("observer") or {}).get("host_ip") or "")
         if me:
             if self._access is None:
                 from .access import Access
@@ -1102,9 +1109,8 @@ class WanWatcher:
             for h in (self.cfg.get("updates") or {}).get("hosts") or []:
                 lg = self._access.login(str(h.get("ip"))) if h.get("via") == "routeros" else None
                 if lg is not None:
-                    extra += (f"user {lg.user} logged in from {me} via ssh",
-                              f"user {lg.user} logged out from {me} via ssh")
-        return extra
+                    out += [f"user {lg.user} logged {way} from {me} via ssh" for way in ("in", "out")]
+        return tuple(out)
 
     def _wan_context(self, now: float) -> str:
         """What the WAN was doing, for the triage prompt. "" when nothing was wrong.
@@ -1137,8 +1143,11 @@ class WanWatcher:
                         f"last 24h, briefly each time.")
         return " ".join(bits)
 
-    async def _run_triage(self, lines: str, n: int, wan: str = ""):
+    async def _run_triage(self, rows: list, wan: str = ""):
         t = self._tcfg()
+        lines = "\n".join(f"{x.get('time', '')}  [{x.get('topics', '')}]  "
+                          + mask_log((x.get("message") or "")[:2000])[:400] + often
+                          for x, often in self.waiting.words(rows))
         # The note goes FIRST: it is the lens the lines have to be read through, and a
         # model that meets the evidence before the context tends to have made up its mind.
         prefix = f"WHAT WAS HAPPENING ON THE INTERNET CONNECTION: {wan}\n\n" if wan else ""
@@ -1146,23 +1155,30 @@ class WanWatcher:
             verdict = await self.agent.ask_json(
                 TRIAGE_SYSTEM,
                 f"{prefix}Router log lines that are not part of normal background chatter "
-                f"({n} line(s)):\n\n{lines}",
+                f"({len(rows)} line(s)):\n\n{lines}",
                 timeout_s=float(t.get("timeout_s", 90)), call=CALL_SUMMARY)
         except Exception as e:
             log.warning("router-log triage failed: %s", e)
-            return
+            verdict = None
         if not verdict:
             log.info("router-log triage: no usable verdict")
+            self.waiting.back(rows, time.time())      # asked again after the pause
             return
+        self.waiting.judged(rows, verdict_problem(verdict), time.time())
+        self._judged(verdict, len(rows), lines)
+
+    def _judged(self, verdict: dict, n: int, lines: str):
+        """What the model said of `n` log lines: kept, and told when it is a problem."""
+        t = self._tcfg()
         self._note_finding(verdict, n, lines)
+        said = str(verdict.get("summary") or "").strip()
         if not verdict_problem(verdict):
-            log.info("router-log triage: nothing worth reporting (%s)",
-                     str(verdict.get("summary", ""))[:80])
+            log.info("router-log triage: nothing worth reporting (%s)", said[:80])
             return
 
         sev = verdict_severity(verdict)
-        summary = str(verdict.get("summary", "")).strip() or "unusual router log activity"
-        detail = str(verdict.get("detail", "")).strip()
+        summary = said or "unusual router log activity"
+        detail = str(verdict.get("detail") or "").strip()
         log.warning("router-log triage: %s — %s", sev.upper(), summary)
         notify = sev in (t.get("notify_severities") or ["critical", "warning"])
         if (self.seclog is not None and verdict_kind(verdict, "health") == "security"
@@ -1175,7 +1191,6 @@ class WanWatcher:
         when = time.strftime("%H:%M:%S")
         # The owl's one text: its summary, under its mark. The evidence (`detail`) stays on
         # the dashboard: on the phone it repeated the line above it (owner, 2026-10-10).
-        said = str(verdict.get("summary", "")).strip()
         self.on_alert(f"{emoji} <b>ROUTER LOG</b> {when}\n\n" + (f"🦉 {_html(summary)}" if said else _html(summary))
                       + f"\n<i>from {plural(n, 'new log line')}</i>")
 
@@ -1185,16 +1200,15 @@ class WanWatcher:
              "problem": verdict_problem(verdict),
              "kind": verdict_kind(verdict, "health"),
              "severity": verdict_severity(verdict),
-             "summary": str(verdict.get("summary", ""))[:200],
+             "summary": str(verdict.get("summary") or "")[:200],
              # whole: cut at 300 it loses its last sentence on the dashboard
-             "detail": str(verdict.get("detail", ""))[:1500],
+             "detail": str(verdict.get("detail") or "")[:1500],
              # what it read, word for word: a verdict of "fine" can be checked against it
              "log": kept_lines(lines)}
         self.findings = (self.findings + [f])[-30:]
         self._event("finding", None, json.dumps(f, ensure_ascii=False))
 
     def _router_ip(self) -> str:
-        from urllib.parse import urlparse
         return router_host(self.cfg)
 
     def _event(self, kind: str, value: Optional[float] = None, detail: str = "",
@@ -1216,9 +1230,11 @@ class WanWatcher:
         for t, x in reversed(self.log_rows):
             if since_ts and t.timestamp() < since_ts:
                 break
-            msg = x.get("message") or ""
-            if terms and not any(s in msg.lower() for s in terms):
+            if terms and not any(s in (x.get("message") or "").lower() for s in terms):
                 continue
+            msg = mask_log((x.get("message") or "")[:2000])
+            if terms and not any(s in msg.lower() for s in terms):
+                continue                          # it was in what is masked: a search must not confirm a guess
             out.append({"time": t.strftime("%Y-%m-%d %H:%M:%S"),
                         "topics": x.get("topics", ""), "message": msg[:200]})
             if len(out) >= limit:
@@ -1231,15 +1247,14 @@ class WanWatcher:
         A 10,000-line buffer holds about a week and a half, a far longer memory than `flaps`
         (24h, and only since this process started). Read, not stored: the weekly review and
         the owner's questions get it for free. [] without the failover's log lines configured."""
-        down_pat, up_pat = self._edge_patterns()
-        if not down_pat:
+        if not self._edge_patterns()[0]:
             return []
         out, pending = [], None
         for t, x in self.log_rows:
-            msg = x.get("message", "") or ""
-            if down_pat in msg:
+            kind = self._edge(x.get("message") or "")
+            if kind == "down":
                 pending = pending or t
-            elif up_pat in msg and pending is not None:
+            elif kind == "up" and pending is not None:
                 out.append((pending, t))
                 pending = None
         return out
@@ -1311,15 +1326,19 @@ class WanWatcher:
 
         Its reporting lives here, so that the level it observes and the edges this module
         reads out of the router log end up in one gate under one key. That is the whole fix for the
-        double-paged failover: two detectors, two clocks, but one incident."""
-        if wp is not None:
-            was = (self.path or {}).get("on_backup")
-            if wp.get("on_backup") and not was:
-                log.warning("WAN path: on BACKUP link '%s' (%s)", wp.get("link"), wp.get("detail"))
-            elif was and not wp.get("on_backup"):
-                log.info("WAN path: back on main link '%s'", wp.get("link"))
-            self.path = wp
-            self._path_at = time.time()
+        double-paged failover: two detectors, two clocks, but one incident.
+
+        A failed read ("unknown") is not an answer: the last known path stands, rather than
+        a hiccup reading as "back on the main link"."""
+        if wp is None or wp.get("link") == "unknown":
+            return
+        was = (self.path or {}).get("on_backup")
+        if wp.get("on_backup") and not was:
+            log.warning("WAN path: on BACKUP link '%s' (%s)", wp.get("link"), wp.get("detail"))
+        elif was and not wp.get("on_backup"):
+            log.info("WAN path: back on main link '%s'", wp.get("link"))
+        self.path = wp
+        self._path_at = time.time()
 
     def _blackout_is_pageable(self, now: float) -> bool:
         """Has this blackout lasted long enough to be worth a human's attention?
@@ -1356,17 +1375,17 @@ class WanWatcher:
             return STATE_BACKUP
         return STATE_OK
 
-    def _router_back_time(self, now: float) -> float:
+    def _router_back_time(self, now: float, began: float) -> float:
         """The router's own timestamp for the end of the outage that just finished.
 
         Better than our own observation when we have it: the log line is written by the
         box doing the failover, to the second, while the ping loop only knows the outage
         ended somewhere inside the last 15s. Ignored when the newest flap is too old to be
-        the event we are closing."""
+        the event we are closing: 15 minutes, or over before that event `began`."""
         if not self.flaps:
             return 0.0
         ts = self.flaps[-1].end.timestamp()
-        return ts if 0 <= (now - ts) <= 900 else 0.0
+        return ts if 0 <= (now - ts) <= 900 and ts >= began else 0.0
 
     def _update_state(self, now: float):
         """Recompute the state and remember WHEN each transition happened.
@@ -1377,8 +1396,12 @@ class WanWatcher:
         the messages cannot lean on "now": each one carries the wall-clock instant the
         thing it describes actually happened."""
         st = self._current_state()
+        if st == STATE_DOWN:
+            self._down_seen = now - now % 60        # a minute: the record is saved when it changes
         if st == self.state:
             return
+        # what ended: a blackout, or a time on the backup link, seen up to a minute after it began
+        began = self._down_since or self.state_since - 60
         prev, self.state, self.state_since = self.state, st, now
 
         if st == STATE_DOWN:
@@ -1387,7 +1410,7 @@ class WanWatcher:
             self._down_since = self._fail_since or now
             self._ep_blackouts += 1
         elif prev == STATE_DOWN:
-            back = self._router_back_time(now) or self._back_at or now
+            back = self._router_back_time(now, began) or self._back_at or now
             self._back_at = back
             if self._down_since:
                 self._ep_blackout_s += max(0.0, back - self._down_since)
@@ -1401,7 +1424,7 @@ class WanWatcher:
         if st == STATE_BACKUP and not self._backup_since:
             self._backup_since = now
         if st == STATE_OK:
-            self._restored_at = self._router_back_time(now) or now
+            self._restored_at = self._router_back_time(now, began) or now
 
         log.warning("WAN state: %s -> %s (%s)", prev.upper(), st.upper(),
                     _clock(self.state_since))
@@ -1432,100 +1455,93 @@ class WanWatcher:
         in total, the incident alert and its recovery."""
         if not self._wcfg().get("state_messages", True):
             return
-        if self.state == STATE_DOWN:
-            if self._ep_blackout_told or not self._blackout_is_pageable(now):
-                return
-            if not alerted and self._gate.silenced(WAN_KEY, now):
-                # The gate is inside the quiet window it opened for this same incident.
-                # Speaking here would be a cooldown that is not a cooldown; the blackout is
-                # still counted, and reported when the incident finally closes. If it is
-                # still down when the window ends, the gate's own STILL CRITICAL says so.
-                return
-            # The incident alert that left on this very tick already opens with "no
-            # internet at all" — saying it twice in two seconds is not clearer.
-            self._ep_blackout_told = True
-            if alerted:
-                return
-            since = self._down_since or self._fail_since or now
-            why = self._standby_trouble()
-            L = wan_links(self.cfg)
-            self.on_alert(
-                f"🔴 <b>NO INTERNET AT ALL</b> {_clock(since)}\n\n"
-                + (f"Nothing answers — not the {L['main']}, not the {L['backup']}.\n"
-                   if L["failover"] else "Nothing answers.\n")
-                + (f"{_html(why)}\n" if why else "") +
-                f"\n<i>no reply from {', '.join(self._targets())} since {_clock(since)}"
-                f" ({human_duration(now - since)} ago)</i>", WAN_KEY)
-            return
-
-        # 2) the internet works again — sent on the edge, over whatever link carries it.
-        #
-        # Deliberately NOT held back until the link settles. The first version of this
-        # could wait for the route to name the final link in one message, which reads tidier
-        # and is the wrong trade: after 45 minutes of nothing, "it works again" is worth
-        # having the second it is true. Naming the backup here is not a lie that needs
-        # correcting later — it is what is true now, and the return to the main link is
-        # separate news below.
-        if self._ep_blackout_told and not self._ep_back_told:
-            self._ep_back_told = True
-            back = self._back_at or now
-            down_for = human_duration(self._ep_blackout_s or max(0.0, back - self._last_down_at))
-            # This message says only what the PING loop knows — that the network has working
-            # internet again, as of this second. It deliberately does not name the link.
-            #
-            # The route poll runs on the sweep's clock, so at this instant its answer is
-            # normally from before the recovery: the router logs the main link up, the pings
-            # recover seven seconds later, and the route poll catches up half a minute after
-            # that. Sent off the older answer, this message would say "the main link is still
-            # down" about a line that has been carrying traffic for seconds. The link is the
-            # next message's job, and that message always comes — the incident cannot close
-            # while the network is on the backup, so "when the main link is back" is a
-            # promise the code keeps.
-            L = wan_links(self.cfg)
-            p = self.path or {}
-            if p.get("link") and not p.get("on_backup") and self._path_at >= back:
-                # ...unless the route already answered AFTER the recovery and said main.
-                # Then there is no second edge coming and this is also that message.
-                self._ep_main_told = True
-                where = f"\n\n<i>back on the main link '{p['link']}'</i>"
-            elif L["failover"]:
-                where = f"\n\n<i>you will be told when the {L['main']} is carrying it again</i>"
-            else:
-                where = ""
-            # what the standby link did meanwhile, while the main one was down
-            st = self.standby_now(now)
-            self.on_alert(
-                f"🟢 <b>INTERNET IS BACK</b> {_clock(back)}\n\n"
-                f"Back at {_clock(back)}, after {down_for} with no internet at all"
-                + (f" (since {_clock(self._last_down_at)})." if self._last_down_at else ".")
-                + (f"\n{_html(st['line'])}" if st else "")
-                + where, WAN_KEY)
-            return
-
-        # 3) ...and the main link is carrying the network again (failover only).
-        #
-        # Only for an incident that went dark: after a clean failover the user never lost
-        # internet, so the return to the main link is not urgent and the incident's own
-        # recovery (with the totals on it) says so a quarter of an hour later. But when they
-        # have been told the network had NOTHING, they have been waiting, and the promise
-        # made in the message above has to be kept at the moment it comes true — not fifteen
-        # minutes after.
-        # `self.path` must actually say so. With no route answer at all the state is `ok`
-        # merely because nothing contradicts it — that is enough to colour the box green,
-        # and nowhere near enough to tell someone their main link is carrying traffic again.
         p = self.path or {}
-        if (self.state == STATE_OK and p.get("link") and not p.get("on_backup")
-                and self._ep_blackout_told and self._ep_back_told
-                and not self._ep_main_told):
+        if self.state == STATE_DOWN:
+            self._tell_down(now, alerted)
+        elif not self._ep_blackout_told:
+            return
+        elif not self._ep_back_told:
+            self._tell_back(now)
+        elif self.state == STATE_OK and not self._ep_main_told and p.get("link") and not p.get("on_backup"):
+            # the route must actually say so. With no route answer at all the state is `ok`
+            # merely because nothing contradicts it — that is enough to colour the box green,
+            # and nowhere near enough to tell someone their main link is carrying traffic again.
+            self._tell_main(now, p["link"])
+
+    def _tell_down(self, now: float, alerted: bool):
+        """1) There is no internet at all."""
+        if self._ep_blackout_told or not self._blackout_is_pageable(now):
+            return
+        if not alerted and self._gate.silenced(WAN_KEY, now):
+            # The gate is inside the quiet window it opened for this same incident.
+            # Speaking here would be a cooldown that is not a cooldown; the blackout is
+            # still counted, and reported when the incident finally closes. If it is
+            # still down when the window ends, the gate's own STILL CRITICAL says so.
+            return
+        # The incident alert that left on this very tick already opens with "no
+        # internet at all" — saying it twice in two seconds is not clearer.
+        self._ep_blackout_told = True
+        if alerted:
+            return
+        since = self._down_since or self._fail_since or now
+        why = self._standby_trouble()
+        L = wan_links(self.cfg)
+        self.on_alert(
+            f"🔴 <b>NO INTERNET AT ALL</b> {_clock(since)}\n\n"
+            + (f"Nothing answers — not the {L['main']}, not the {L['backup']}.\n"
+               if L["failover"] else "Nothing answers.\n")
+            + (f"{_html(why)}\n" if why else "") +
+            f"\n<i>no reply from {', '.join(self._targets())} since {_clock(since)}"
+            f" ({human_duration(now - since)} ago)</i>", WAN_KEY)
+
+    def _tell_back(self, now: float):
+        """2) The internet works again — sent on the edge, over whatever link carries it.
+
+        Deliberately NOT held back until the link settles: after 45 minutes of nothing, "it works
+        again" is worth having the second it is true. It says only what the PING loop knows. The
+        route poll runs on the sweep's clock, so at this instant its answer is normally from before
+        the recovery, and this message would say "the main link is still down" about a line that has
+        been carrying traffic for seconds. The link is the next message's job, and that one always
+        comes: the incident cannot close while the network is on the backup."""
+        self._ep_back_told = True
+        back = self._back_at or now
+        down_for = human_duration(self._ep_blackout_s or max(0.0, back - self._last_down_at))
+        L = wan_links(self.cfg)
+        p = self.path or {}
+        if p.get("link") and not p.get("on_backup") and self._path_at >= back:
+            # ...unless the route already answered AFTER the recovery and said main.
+            # Then there is no second edge coming and this is also that message.
             self._ep_main_told = True
-            at = self._restored_at or self.state_since or now
-            link = p["link"]
-            on_backup_for = (f", after {human_duration(at - self._backup_since)} on the backup"
-                             if self._backup_since and at > self._backup_since else "")
-            self.on_alert(
-                f"🟢 <b>BACK ON THE MAIN LINK</b> {_clock(at)}\n\n"
-                f"'{link}' is carrying the network again as of {_clock(at)}{on_backup_for}.",
-                WAN_KEY)
+            where = f"\n\n<i>back on the main link '{p['link']}'</i>"
+        elif L["failover"]:
+            where = f"\n\n<i>you will be told when the {L['main']} is carrying it again</i>"
+        else:
+            where = ""
+        # what the standby link did meanwhile, while the main one was down
+        st = self.standby_now(now)
+        self.on_alert(
+            f"🟢 <b>INTERNET IS BACK</b> {_clock(back)}\n\n"
+            f"Back at {_clock(back)}, after {down_for} with no internet at all"
+            + (f" (since {_clock(self._last_down_at)})." if self._last_down_at else ".")
+            + (f"\n{_html(st['line'])}" if st else "")
+            + where, WAN_KEY)
+
+    def _tell_main(self, now: float, link: str):
+        """3) ...and the main link is carrying the network again (failover only).
+
+        Only for an incident that went dark: after a clean failover the user never lost internet, so
+        the return to the main link is not urgent and the incident's own recovery (with the totals on
+        it) says so a quarter of an hour later. But when they have been told the network had NOTHING,
+        they have been waiting, and the promise made in the message above has to be kept at the
+        moment it comes true — not fifteen minutes after."""
+        self._ep_main_told = True
+        at = self._restored_at or self.state_since or now
+        on_backup_for = (f", after {human_duration(at - self._backup_since)} on the backup"
+                         if self._backup_since and at > self._backup_since else "")
+        self.on_alert(
+            f"🟢 <b>BACK ON THE MAIN LINK</b> {_clock(at)}\n\n"
+            f"'{link}' is carrying the network again as of {_clock(at)}{on_backup_for}.",
+            WAN_KEY)
 
     def _pcfg(self) -> dict:
         return ((self.cfg.get("wan", {}) or {}).get("path") or {})
@@ -1605,6 +1621,62 @@ class WanWatcher:
             issue["outages"] = self._ep_outages
         return issue
 
+    def _closing(self, e, now: float) -> bool:
+        """The incident is over: put its closing numbers on the recovery message. True when that
+        message has nothing left to say.
+
+        The gate keeps the freshest issue dict it was HANDED, a snapshot from the last tick on which
+        the incident was still present. Anything the log scan recovers after that — and the link-up
+        line for the final outage necessarily arrives after it — is not in that snapshot. So the
+        numbers are taken from the live accumulator, which has been counting for the whole episode.
+
+        How long it was broken, from the best evidence this episode produced:
+          router log   the main link's own DOWN/UP pairs — always the best number;
+          blackout     nothing in the log, and the incident never involved the link: then the
+                       incident WAS the blackout and its length is the downtime. The episode's
+                       elapsed time is not — the gate only starts counting at `min_outage_s`,
+                       which reported a 200s outage as "down 1m";
+          neither      leave it to the episode's elapsed time, which for a level-based incident
+                       (an hour on the backup link) IS the downtime."""
+        blackout_only = bool(self._ep_blackouts and not self._ep_link_trouble)
+        if self._ep_outages:
+            e.issue["outage_s"], e.issue["outages"] = self._ep_outage_s, self._ep_outages
+        elif blackout_only:
+            e.issue["outage_s"], e.issue["outages"] = self._ep_blackout_s, self._ep_blackouts
+        # Being on the backup link and having nothing at all are different experiences, so
+        # a mixed incident says both. Skipped when the span above already IS the
+        # blackout, which would only say the same thing twice.
+        if self._ep_blackouts and not blackout_only:
+            e.issue["blackouts"] = self._ep_blackouts
+            e.issue["blackout_s"] = self._ep_blackout_s
+
+        # WHEN it came back, not how long ago. The episode's own `clear_since` is not
+        # that instant — a completed flap is held 'present' for `flap_hold_s` past the
+        # end of the outage — and the message itself is a quarter of an hour late by
+        # construction, since that is how long the recovery has to hold to be believed.
+        #
+        # A measured instant is only accepted when it is close enough to the gate's own
+        # clearing to be describing the same event: `_restored_at` is whatever came back
+        # last, and after an hour on the backup link with no further log lines that would be
+        # the flap the episode STARTED with, not the moment it ended.
+        hold = float(self._wcfg().get("flap_hold_s", 60))
+        clear = e.episode.clear_since or now
+        measured = self._restored_at
+        e.issue["restored_at"] = (measured if measured and 0 <= clear - measured <= hold + 120
+                                  else clear)
+
+        # An incident that was ONLY a blackout, and only ONE blackout, has already been
+        # closed out loud at the instant it ended by the 'INTERNET IS BACK' message —
+        # same time, same duration, a quarter of an hour earlier. Repeating it here is
+        # a second buzz that says nothing new.
+        #
+        # The count is what makes that safe. The state messages fire once per incident,
+        # so if the line went dark AGAIN after that message, nobody was told about the
+        # second one and this is the only thing that will ever mention it. Anything the
+        # LINK was involved in also recovers normally: "back on the MAIN link" is news
+        # that message could not carry when the network was still on the backup link.
+        return blackout_only and self._ep_back_told and self._ep_blackouts == 1
+
     def _emit(self):
         """Feed the gate a level view and send whatever it lets through.
 
@@ -1627,69 +1699,17 @@ class WanWatcher:
             current[WAN_KEY] = issue
 
         events = self._gate.update(current, now=now)
-        redundant = []   # recoveries whose news has already been sent, in better words
-
-        # The gate keeps the freshest issue dict it was HANDED, which is a snapshot from the
-        # last tick on which the incident was still present. Anything the log scan recovers
-        # after that — and the link-up line for the final outage necessarily arrives after it —
-        # is not in that snapshot. So the closing numbers are taken from the live accumulator
-        # instead, which has been counting for the whole episode.
-        for e in events:
-            if e.kind != RECOVERED or e.episode.key != WAN_KEY:
-                continue
-            # How long it was broken, from the best evidence this episode produced:
-            #   router log   the main link's own DOWN/UP pairs — always the best number;
-            #   blackout     nothing in the log, and the incident never involved the link:
-            #                then the incident WAS the blackout and its length is the
-            #                downtime. The episode's elapsed time is not — the gate only
-            #                starts counting at `min_outage_s`, which reported a 200s
-            #                outage as "down 1m";
-            #   neither      leave it to the episode's elapsed time, which for a level-based
-            #                incident (an hour on the backup link) IS the downtime.
-            blackout_only = bool(self._ep_blackouts and not self._ep_link_trouble)
-            if self._ep_outages:
-                e.issue["outage_s"], e.issue["outages"] = self._ep_outage_s, self._ep_outages
-            elif blackout_only:
-                e.issue["outage_s"], e.issue["outages"] = self._ep_blackout_s, self._ep_blackouts
-            # Being on the backup link and having nothing at all are different experiences, so
-            # a mixed incident says both. Skipped when the span above already IS the
-            # blackout, which would only say the same thing twice.
-            if self._ep_blackouts and not blackout_only:
-                e.issue["blackouts"] = self._ep_blackouts
-                e.issue["blackout_s"] = self._ep_blackout_s
-
-            # An incident that was ONLY a blackout, and only ONE blackout, has already been
-            # closed out loud at the instant it ended by the 'INTERNET IS BACK' message —
-            # same time, same duration, a quarter of an hour earlier. Repeating it here is
-            # a second buzz that says nothing new.
-            #
-            # The count is what makes that safe. The state messages fire once per incident,
-            # so if the line went dark AGAIN after that message, nobody was told about the
-            # second one and this is the only thing that will ever mention it. Anything the
-            # LINK was involved in also recovers normally: "back on the MAIN link" is news
-            # that message could not carry when the network was still on the backup link.
-            if blackout_only and self._ep_back_told and self._ep_blackouts == 1:
-                redundant.append(id(e))
-            # WHEN it came back, not how long ago. The episode's own `clear_since` is not
-            # that instant — a completed flap is held 'present' for `flap_hold_s` past the
-            # end of the outage — and the message itself is a quarter of an hour late by
-            # construction, since that is how long the recovery has to hold to be believed.
-            #
-            # A measured instant is only accepted when it is close enough to the gate's own
-            # clearing to be describing the same event: `_restored_at` is whatever came back
-            # last, and after an hour on the backup link with no further log lines that would be
-            # the flap the episode STARTED with, not the moment it ended.
-            hold = float(self._wcfg().get("flap_hold_s", 60))
-            clear = e.episode.clear_since or now
-            measured = self._restored_at
-            e.issue["restored_at"] = (measured if measured and 0 <= clear - measured <= hold + 120
-                                      else clear)
+        # recoveries whose news has already been sent, in better words
+        redundant = [e for e in events if e.kind == RECOVERED and e.episode.key == WAN_KEY
+                     and self._closing(e, now)]
 
         # The outage accumulator belongs to ONE episode. Reset it once the gate has closed
         # that episode (or dropped it without a word, which a re-fire healing inside its
         # cooldown does) and nothing is holding a new one open — never while the incident
-        # is merely waiting out `recovery_confirm_s`, or the recovery would report zero.
-        if not self._gate.episode_start(WAN_KEY) and WAN_KEY not in current:
+        # is merely waiting out `recovery_confirm_s`, or the recovery would report zero; nor in the
+        # first `min_outage_s` of a blackout, which is counted before the gate hears of it.
+        if (not self._gate.episode_start(WAN_KEY) and WAN_KEY not in current
+                and self.state != STATE_DOWN):
             self._ep_outage_s, self._ep_outages = 0.0, 0
             self._ep_blackout_s, self._ep_blackouts = 0.0, 0
             self._ep_blackout_told = self._ep_back_told = self._ep_link_trouble = False
@@ -1708,7 +1728,7 @@ class WanWatcher:
         # too meant a `warning`-severity flap stayed silent going down and then announced
         # itself coming back up, which is the one combination nobody wants.
         pageable = [e for e in events if e.issue.get("severity") == "critical"
-                    and id(e) not in redundant]
+                    and not any(e is r for r in redundant)]
         msgs = format_alerts(pageable, _Shim(ts=now))
         for msg in msgs:
             # Tagged with the incident key: during a blackout this message cannot leave the
@@ -1729,7 +1749,9 @@ class WanWatcher:
     # Everything else here (pings, route, log watermark) is re-derived within a tick or two.
     _RECORD = ("_ep_outage_s", "_ep_outages", "_ep_blackouts", "_ep_blackout_s",
                "_ep_blackout_told", "_ep_back_told", "_ep_main_told", "_ep_link_trouble",
-               "_backup_since", "_restored_at", "_last_down_at", "_back_at")
+               "_backup_since", "_restored_at", "_last_down_at", "_back_at",
+               "_down_since", "_down_seen", "_blackout_paged")
+    RESUME_S = 900           # a blackout seen this lately, before a restart, is still the same one
 
     def dump_record(self) -> dict:
         return {"gate": self._gate.dump(), **{f: getattr(self, f) for f in self._RECORD}}
@@ -1744,7 +1766,25 @@ class WanWatcher:
         for f in self._RECORD:
             if f in rec:
                 setattr(self, f, rec[f])
+        if self._down_since:
+            self._resume_blackout(time.time() if now is None else now)
         return self._gate.restore(rec.get("gate"), now)
+
+    def _resume_blackout(self, now: float):
+        """lanowl stopped in the middle of a blackout. Back soon enough, it goes on from its real
+        start until a ping answers. Later than that nobody knows when it ended: what was seen of it is
+        counted, and no message claims a moment — the incident's own recovery says it is over."""
+        began = self._down_since
+        if now - self._down_seen <= self.RESUME_S:
+            self.blackout, self.state, self.state_since = True, STATE_DOWN, began
+            self._fail_since = self._blackout_since = began
+            return
+        seen = max(0.0, self._down_seen - began)
+        self._ep_blackout_s += seen
+        if self._blackout_paged:
+            self._event("blackout", seen, "", began)
+        self._last_down_at, self._back_at = began, max(began, self._down_seen)
+        self._down_since, self._blackout_paged, self._ep_blackout_told = 0.0, False, False
 
     def _save_record(self):
         if self.persist is None:

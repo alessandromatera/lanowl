@@ -166,6 +166,7 @@ class Connection:
         self.closed = False
         self.why = ""
         self.fingerprint = ""
+        self.local_ip = str((writer.get_extra_info("sockname") or [""])[0]) if writer is not None else ""
         self.serial = 0           # which of the Router's connections this is (1, 2, …)
         self._task = asyncio.ensure_future(self._read_loop())
 

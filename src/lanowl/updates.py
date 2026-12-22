@@ -54,7 +54,7 @@ from .gone import drop_rows, managed, say
 from .model import on_own_network, scan_deny, scan_state
 from .reboot import fmt_s, proc_uptime, routeros_field, routeros_uptime
 from .report import _html, blabel, label, plural
-from .reviews import hhmm, today_at
+from .reviews import hhmm, month_day, today_at
 
 log = logging.getLogger("lanowl.updates")
 
@@ -397,7 +397,7 @@ class Updates:
         if not (self.enabled and self.scan_enabled) or \
                 (self._scan_task is not None and not self._scan_task.done()):
             return False
-        if time.localtime(now).tm_mday != self.scan_day:
+        if not month_day(self.scan_day, now):
             return False
         at = today_at(self.scan_at, now)
         return now >= at and float(self.rec["scan"].get("ts") or 0) < at

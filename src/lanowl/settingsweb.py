@@ -893,7 +893,7 @@ class SettingsRoutes:
 
     async def _router_rows(self, cfg: dict, typed) -> dict:
         """The router's DHCP list and the fixed addresses in its ARP table, as rows."""
-        from .discovery import static_from_arp
+        from .discovery import held, static_from_arp
         from .oui import vendor
         r = await self._rest(cfg, "ip/dhcp-server/lease", typed)
         if not r.ok:
@@ -902,7 +902,8 @@ class SettingsRoutes:
         watched = {d.ip for d in self.a.inv.devices}
         rows = []
         for x in leases:
-            ip, mac = str(x.get("address") or ""), str(x.get("mac-address") or "").upper()
+            ip, mac = held(x)
+            mac = mac.upper()
             if not _IP.match(ip) or x.get("disabled") == "true":
                 continue
             v = vendor(mac)

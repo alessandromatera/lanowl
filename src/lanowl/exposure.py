@@ -51,7 +51,9 @@ import xml.etree.ElementTree as ET
 from typing import Optional
 
 from . import netfacts as nf
+from .access import sudo_sh
 from .checks import _exec
+from .model import router_host
 from .gone import drop_rows, managed, say
 
 try:
@@ -537,6 +539,24 @@ def _ros_refused(out: str) -> bool:
     return (out or "").lstrip().startswith(("bad command", "syntax error", "expected ", "input does not match"))
 
 
+def _silent(rc, out: str) -> bool:
+    """This ssh read gave no answer: not logged in, or ssh itself failed (255). Silence with any other
+    code is an answer: there is nothing to list."""
+    return rc is None or (rc == 255 and not (out or "").strip())
+
+
+def _ros_unread(rc, out: str) -> bool:
+    """...or RouterOS refused the command."""
+    return _silent(rc, out) or _ros_refused(out)
+
+
+def _global(addr: str) -> bool:
+    try:
+        return ipaddress.ip_address(addr.split("%")[0]).is_global
+    except ValueError:
+        return False
+
+
 def clean(text: str) -> str:
     """A machine's facts as the model gets them: scrubbed of secrets, never cut."""
     return scrub(text or "").strip()
@@ -637,6 +657,9 @@ class Exposure:
         self.enabled = bool(c.get("enabled", False))
         self.hosts = [dict(h) for h in (c.get("hosts") or []) if h.get("ip") and h.get("via")]
         self.page_from = str(c.get("page_from") or "")
+        if self.page_from and self._pages_since() is None:
+            log.warning("exposure: page_from is not a date (2026-11-30): %r — a new critical finding pages now",
+                        self.page_from)
         sc = c.get("outside_scan") or {}
         self.scan_ports = int(sc.get("top_ports", 1000))
         self.scan_rate = int(sc.get("max_rate", 20))
@@ -645,6 +668,7 @@ class Exposure:
         self.names = [str(n).strip().lower() for n in (c.get("public_names") or []) if str(n).strip()]
         self.timeout_s = float(c.get("model_timeout_s", 900))
         self._task: Optional[asyncio.Task] = None
+        self._partial: set = set()      # the routers this review read only in part
         self._stats: dict = {}          # the last review's model calls: how many, the largest prompt
         try:
             self.rec = lanowl.state.load_record(RECORD) or {}
@@ -748,8 +772,7 @@ class Exposure:
             if via == "key":                                   # root, over lanowl's key
                 rc, out, err = await self.a.actions._ssh_run(ip, "sh -c " + _q(LINUX), 90, root=True)
             else:                                              # the listed login + its sudo
-                rc, out, err = await acc.ssh(ip, "sudo -S -p '' sh -c " + _q(LINUX),
-                                             sudo_pw=True, timeout_s=90)
+                rc, out, err = await acc.ssh(ip, sudo_sh(LINUX), sudo_pw=True, timeout_s=90)
             # the packages inside its containers, as the morning's update check read them
             # (apppkgs.py): what the internet reaches, and what it could not decide
             u = getattr(self.a, "updates", None)
@@ -772,7 +795,9 @@ class Exposure:
             parts, errs = [], []
             for cmd in ROUTEROS:
                 rc, out, err = await acc.ssh(ip, cmd, user_suffix="+ct", timeout_s=40)
-                if rc is None or _ros_refused(out):
+                if _silent(rc, out):
+                    self._partial.add(ip)
+                if _ros_unread(rc, out):
                     errs.append(f"[{cmd.split(';')[0]} …: {(err or out or 'no answer').strip()[:120]}]")
                 else:
                     parts.append(f"== {cmd}\n{out}")
@@ -807,7 +832,9 @@ class Exposure:
                f':put "== {tag} forward"; /ip firewall filter print terse where chain=forward; '
                f':put "== {tag} conns"; /ip firewall connection print count-only')
         rc, out, err = await acc.ssh(ip, cmd, user_suffix="+ct", timeout_s=40)
-        if rc is None or not (out or "").strip() or _ros_refused(out):
+        if _silent(rc, out):
+            self._partial.add(ip)
+        if _ros_unread(rc, out) or not (out or "").strip():
             return [f"== who may reach the LAN: not read — {(err or out or 'no answer').strip()[:120]}"]
         sec = nf.tagged(out, tag)
         net = nf.networks(nf.terse(sec.get("addr", ""), "address"), nf.terse(sec.get("members", ""), "list"))
@@ -820,32 +847,34 @@ class Exposure:
                 continue
             rc, o, _ = await acc.ssh(ip, f'/ip firewall address-list print terse where list="{name}"',
                                      user_suffix="+ct", timeout_s=30)
-            if rc is not None and not _ros_refused(o):
+            if not _ros_unread(rc, o):
                 lists[name] = nf.terse(o, "list")[:200]
         lines = ["== who may reach the LAN (lanowl's reading of the forward chain above, top-down, for a NEW "
                  "connection from each of the router's other networks)"]
         lines += nf.read_forward(rules, net, lists, self._who)
-        m = re.search(r"\d+", sec.get("conns", ""))
+        return lines + await self._connections(ip, sec.get("conns", ""), net)
+
+    async def _connections(self, ip: str, count: str, net: dict) -> list:
+        """The router's connection table, read once more over ssh: who talks to the internet now."""
+        head = "== who talks to the internet now: the connection table "
+        m = re.search(r"\d+", count)
         total = int(m.group()) if m else None
         if total is None:
-            lines.append("== who talks to the internet now: the connection table could not be read")
-        elif total > nf.CONN_MAX:
-            lines.append(f"== who talks to the internet now: the connection table holds {total} connections, "
-                         f"more than lanowl reads ({nf.CONN_MAX})")
-        else:
+            return [head + "could not be read"]
+        if total > nf.CONN_MAX:
+            return [head + f"holds {total} connections, more than lanowl reads ({nf.CONN_MAX})"]
+        o = ""
+        for props in ("protocol,src-address,dst-address,dst-port,reply-src-address",
+                      "protocol,src-address,dst-address,reply-src-address"):        # RouterOS 6: no dst-port
+            rc, o, _ = await self.a.access.ssh(
+                ip, f"/ip firewall connection print terse without-paging proplist={props}",
+                user_suffix="+ct", timeout_s=60)
+            if not _ros_unread(rc, o):
+                break
             o = ""
-            for props in ("protocol,src-address,dst-address,dst-port,reply-src-address",
-                          "protocol,src-address,dst-address,reply-src-address"):        # RouterOS 6: no dst-port
-                rc, o, _ = await acc.ssh(ip, f"/ip firewall connection print terse without-paging proplist={props}",
-                                         user_suffix="+ct", timeout_s=60)
-                if rc is not None and not _ros_refused(o):
-                    break
-                o = ""
-            if not o.strip() and total:
-                lines.append("== who talks to the internet now: the connection table could not be read")
-            else:
-                lines += self._callers(ip, nf.terse(o), net, total)
-        return lines
+        if not (o or "").strip() and total:
+            return [head + "could not be read"]
+        return self._callers(ip, nf.terse(o), net, total)
 
     def _callers(self, ip: str, rows: list, net: dict, total: int) -> list:
         """The connection table's lines, and today's callers kept per router and day (the last
@@ -953,18 +982,31 @@ class Exposure:
         seen, router_addrs = self._house_public(), await self._router_addrs()
         if not seen:
             out["home"] = {"note": "UNKNOWN: the network's public address is not known yet"}
+        elif router_addrs is None:
+            out["home"] = {"public_address": seen, "scanned": False,
+                           "note": "UNKNOWN: the router's own addresses could not be read"}
         elif seen not in router_addrs:
-            wan = next((a for a in sorted(router_addrs) if _cgnat(a)), "")
-            out["home"] = {"public_address": seen, "scanned": False, "behind": "provider",
-                            "note": f"behind the provider's NAT: the router's own WAN address is "
-                                    f"{wan or 'private'}, so {seen} is the provider's and nothing "
-                                    "on the internet can open a connection into the network"}
+            out["home"] = {"public_address": seen, "scanned": False,
+                           **self._behind(seen, router_addrs, "the router", "the network")}
         else:
             out["home"] = await self._scan_from_hub(seen)
         sites = await self._sites_outside()
         if sites:
             out["sites"] = sites
         return out
+
+    @staticmethod
+    def _behind(pub: str, mine: set, router: str, place: str) -> dict:
+        """What stands between the internet and a router that does not hold its public address."""
+        wan = next((a for a in sorted(mine) if _cgnat(a)), "")
+        if wan:
+            return {"behind": "provider", "note": (
+                f"behind the provider's NAT: {router}'s WAN address is {wan}, so {pub} is the "
+                f"provider's, shared, and nothing on the internet can open a connection into {place}")}
+        return {"behind": "box", "note": (
+            f"behind another box: {router} holds no public address, so {pub} belongs to the "
+            "box in front of it (a modem, the provider's router) — not scanned: it may be shared, "
+            "and only that box's own port forwards could let anyone in")}
 
     async def _sites_outside(self) -> list:
         """Each remote site from outside, the way the network is looked at: its public address
@@ -996,14 +1038,7 @@ class Exposure:
                 row.update(await self._scan_from_hub(pub))
                 row["scanned"] = "error" not in row
             else:
-                wan = next((a for a in sorted(mine) if _cgnat(a)), "")
-                row.update(scanned=False, behind="provider" if wan else "box", note=(
-                    f"behind the provider's NAT: its router's WAN address is {wan}, so {pub} is the "
-                    "provider's, shared, and nothing on the internet can open a connection into the site"
-                    if wan else
-                    f"behind another box: its router holds no public address, so {pub} belongs to the "
-                    "box in front of it (a modem, the provider's router) — not scanned: it may be shared, "
-                    "and only that box's own port forwards could let anyone in"))
+                row.update(scanned=False, **self._behind(pub, mine, "its router", "the site"))
             out.append(row)
         return out
 
@@ -1109,13 +1144,18 @@ class Exposure:
     async def _name_check(self, name: str) -> dict:
         """One of the owner's hostnames from outside: what it resolves to, and what one HTTPS
         GET gets — without following a redirect, which is where Cloudflare Access would send a
-        stranger to log in."""
+        stranger to log in. A name that leads to a private address is not requested: what answers
+        there is not what the internet gets, and a tunnel's config must not choose what lanowl opens."""
         out: dict = {"name": name}
         try:
             infos = await asyncio.get_running_loop().getaddrinfo(name, 443, proto=6)
-            out["resolves_to"] = sorted({i[4][0] for i in infos})[:4]
+            addrs = sorted({i[4][0] for i in infos})
+            out["resolves_to"] = addrs[:4]
         except Exception as e:
             out["resolves_to"] = f"does not resolve ({type(e).__name__})"
+            return out
+        if not all(_global(a) for a in addrs):
+            out["https"] = "not requested: from here the name leads to a private address, not to what the internet gets"
             return out
         if aiohttp is None:
             return out
@@ -1138,25 +1178,28 @@ class Exposure:
         h = next((x for x in (getattr(self.a.hostlog, "hosts", None) or []) if x.public), None)
         return str(getattr(h, "self_addr", "") or "") if h is not None else ""
 
-    async def _router_addrs(self) -> set:
+    async def _router_addrs(self) -> Optional[set]:
+        """The router's own addresses; None: not read."""
         try:
             from . import routeros
             r = await routeros.shared(self.a.cfg).read("ip/address")
             rows = (r.data or {}).get("json") or [] if r.ok and isinstance(r.data, dict) else []
-            return {str(x.get("address", "")).split("/")[0] for x in rows}
+            return {str(x.get("address", "")).split("/")[0] for x in rows} or None
         except Exception:
-            return set()
+            return None
 
     async def _scan_from_hub(self, addr: str) -> dict:
         ports = " ".join(str(p) for p in top_ports(self.scan_ports))
         if not ports:
             return {"public_address": addr, "error": "no port list (nmap-services missing)"}
         vps = self._public_host()
-        cmd = (f"for p in {ports}; do echo $p; done | xargs -P 20 -I{{}} sh -c "
+        cmd = (f"command -v nc >/dev/null || {{ echo NO-NC; exit 0; }}; for p in {ports}; do echo $p; done | xargs -P 20 -I{{}} sh -c "
                + _q(f"nc -z -w 2 {addr} {{}} 2>/dev/null && echo OPEN {{}}") + "; true")
         rc, out, err = await self.a.actions._ssh_run(vps, cmd, 400)
-        if rc is None:
+        if rc != 0:                 # ssh's own 255 too: a hub out of reach has scanned nothing
             return {"public_address": addr, "error": (err or "no answer").strip()[-200:]}
+        if "NO-NC" in (out or "").split():
+            return {"public_address": addr, "error": f"{vps} has no nc (netcat) to look with"}
         return {"public_address": addr, "scanned_from": vps, "ports_tried": self.scan_ports,
                 "open": sorted(int(x.split()[1]) for x in (out or "").splitlines()
                                if x.startswith("OPEN "))}
@@ -1165,6 +1208,7 @@ class Exposure:
     async def run(self, reason: str = "scheduled") -> list:
         t0 = time.time()
         log.info("exposure: reading %d machine(s) (%s)", len(self.hosts), reason)
+        self._partial = set()
         res = await asyncio.gather(*(self._facts(h) for h in self.hosts), return_exceptions=True)
         facts = {}
         for h, r in zip(self.hosts, res):
@@ -1189,7 +1233,9 @@ class Exposure:
         self._stats = {}
         findings, summary, err = await self._review(facts, outside)
         self.rec["error"] = err
+        unread, unseen = self._not_read(facts), self._not_seen(outside)
         if findings is not None:
+            findings = self._keep_unread(findings, unread, unseen)
             self.rec["findings"] = findings
             self.rec["summary"] = summary
             self.rec["reviewed"] = time.time()
@@ -1198,7 +1244,7 @@ class Exposure:
         # changes nothing: yesterday's findings stay, no dismissal is counted as missed, and nothing
         # is paged — the keys already announced stay announced, so a critical is not told twice
         if findings is not None:
-            self._prune_dismissed()
+            self._prune_dismissed(unread, unseen)
         self._lapse_changed_doors()
         if findings is not None:
             await self._announce()
@@ -1221,6 +1267,36 @@ class Exposure:
                  f", {len(self.rec['cut'])} machine(s) cut to fit" if self.rec.get("cut") else "",
                  f" ({err})" if err else "")
         return findings or []
+
+    def _not_read(self, facts: dict) -> set:
+        """The machines that were not read today, or a router read only in part."""
+        return {ip for ip, f in facts.items() if not f.get("ok")} | self._partial
+
+    BLIND_S = 14 * 86400
+
+    def _not_seen(self, outside: dict) -> set:
+        """The addresses whose look from outside failed today — where it worked in the last two weeks:
+        a site nobody can look at from outside is not "failed" every day, for good."""
+        now, seen = time.time(), self.rec.setdefault("looked", {})
+        rows = [outside.get("vps") or {}, *(outside.get("sites") or []),
+                {**(outside.get("home") or {}), "ip": router_host(self.a.cfg)}]
+        failed = {x["ip"] for x in rows if x.get("ip")
+                  and (x.get("error") or str(x.get("note") or "").startswith("UNKNOWN"))}
+        seen.update({x["ip"]: now for x in rows if len(x) > 1 and x.get("ip") and x["ip"] not in failed})
+        return {ip for ip in failed if now - float(seen.get(ip) or 0) < self.BLIND_S}
+
+    def _undecided(self, key: str, unread: set, unseen: set) -> bool:
+        """Can today's review say nothing about this finding? Its machine was not read, or it is about
+        a door and the look from outside failed."""
+        m = KEY.match(key)
+        return bool(m) and (m.group(1) in unread or m.group(1) in unseen
+                            and m.group(2) in (*self.DOOR_CHECKS, "open_resolver"))
+
+    def _keep_unread(self, findings: list, unread: set, unseen: set) -> list:
+        """What was not looked at is not fixed: what was found there stays, until it is."""
+        keys = {f["key"] for f in findings}
+        kept = [f for f in self.rec["findings"] if f["key"] not in keys and self._undecided(f["key"], unread, unseen)]
+        return sorted(findings + kept, key=lambda x: (SEVERITIES.index(x["severity"]), x["key"]))
 
     def context(self, facts: dict, outside: dict, part: Optional[tuple] = None) -> str:
         """The prompt's facts: today, the outside scan, what the owner accepted, then each machine.
@@ -1512,13 +1588,16 @@ class Exposure:
 
     MISSES_TO_FORGET = 3
 
-    def _prune_dismissed(self):
+    def _prune_dismissed(self, unread=frozenset(), unseen=frozenset()):
         """A dismissal lasts until the owner undoes it — or the problem is gone: forgotten after
         MISSES_TO_FORGET reviews in a row without it, so it can come back if the problem does.
-        Not after one: a model that leaves a finding out once has not proved it fixed."""
+        Not after one: a model that leaves a finding out once has not proved it fixed. Nor counted
+        when nobody could look."""
         if self.rec.get("reviewed") and self.rec.get("reviewed") >= self.rec.get("last", 0):
             keys = {f["key"] for f in self.rec["findings"]}
             for k, d in list(self.rec["dismissed"].items()):
+                if k not in keys and self._undecided(k, unread, unseen):
+                    continue
                 d["missed"] = 0 if k in keys else int(d.get("missed") or 0) + 1
                 if d["missed"] >= self.MISSES_TO_FORGET:
                     del self.rec["dismissed"][k]
@@ -1646,13 +1725,15 @@ class Exposure:
         self.a._emit_telegram("critical" if crit else "digest", "\n\n".join(blocks), event={"category": "security"})
 
     def paging(self, now: Optional[float] = None) -> bool:
-        """The trial: until `page_from` the findings stay on the dashboard and the weekly review."""
-        if not self.page_from:
-            return True
+        """The trial: until `page_from` the findings stay on the dashboard and the weekly review.
+        Not a date: it pages — a typing mistake must not silence it for good."""
+        return (now or time.time()) >= (self._pages_since() or 0)
+
+    def _pages_since(self) -> Optional[float]:
         try:
-            return (now or time.time()) >= time.mktime(time.strptime(self.page_from, "%Y-%m-%d"))
+            return time.mktime(time.strptime(self.page_from, "%Y-%m-%d"))
         except ValueError:
-            return False
+            return None
 
     async def _announce(self):
         new = [f for f in self.rec["findings"] if f["severity"] == "critical"
@@ -1672,6 +1753,8 @@ class Exposure:
                 blocks[-1] += f"\n• {blabel(f['name'], f['ip'])}: {_html(f['title'])}"
             else:
                 blocks.append(f"• {blabel(f['name'], f['ip'])}: {_html(f['title'])}")
+        if len(new) > 5:
+            blocks.append(f"and {len(new) - 5} more, on the Security tab")
         blocks.append("<i>The owl's review of this morning's facts — the Security tab has the evidence.</i>")
         self.a._emit_telegram("critical", "\n\n".join(blocks), event={"category": "security"})
         self.rec["announced"] += [f["key"] for f in new]
