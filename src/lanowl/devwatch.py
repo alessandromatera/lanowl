@@ -55,6 +55,7 @@ from typing import Callable, Optional
 
 from .gone import drop_rows, say
 from .hostlog import HEAD, PROG, last_addr
+from .logqueue import KEEP_S
 from .mask import mask_log
 from .model import num, router_host
 from .prompts import CALL_SUMMARY
@@ -1147,18 +1148,44 @@ class DevWatch:
         fresh, learned = self._not_learned(d, cands, now)
         routine += learned
         d["routine"] = int(d.get("routine") or 0) + routine
+        self._old_news(d, now)
         if learned and not fresh:
             log.info("devwatch: %s: only routine lines (%d)", t.name, learned)
         if fresh:
             d["recent"] = (list(d.get("recent") or []) + [{"ts": now, "line": x} for x in pick(fresh, RECENT_N)])[-RECENT_N:]
-            waiting = list(d.get("pending") or []) + fresh
-            d["pending"] = pick(waiting, PENDING_MAX)
-            d["left_out"] = int(d.get("left_out") or 0) + len(waiting) - len(d["pending"])
+            self._keep_waiting(d, fresh, now)
         # the lines are kept before anything slow: the place in the log has moved past them
         if d.get("boot_tell"):
             await self._tell_restart(t, d, now)
         if d.get("pending"):            # these, or the ones of a round the owl was busy or off in
             await self._triage(t, d, routine)
+
+    @staticmethod
+    def _old_news(d: dict, now: float):
+        """The lines that have waited for the owl for more than a day are no news (logqueue.py's rule),
+        nor is a boot among them: told now, an old restart would read as a new one. Counted
+        from when they came: the date a line carries is whoever's wrote it (or a clock's that is wrong).
+        A record from before 0.6.2 does not say when they came: their own date, that once."""
+        pend, came = list(d.get("pending") or []), d.get("came")
+        if not isinstance(came, dict):
+            came = {_h(ln): line_epoch(ln, now) for ln in pend}
+        kept = [ln for ln in pend if now - came.get(_h(ln), now) < KEEP_S]
+        d["pending"], d["came"] = kept, {_h(ln): came.get(_h(ln), now) for ln in kept}
+        if len(kept) == len(pend):
+            return
+        if not kept:
+            d.pop("left_out", None)
+        if now - float(d.get("boot_at") or now) >= KEEP_S and not d.get("boot_tell"):
+            d.pop("boot_new", None)
+
+    @staticmethod
+    def _keep_waiting(d: dict, fresh: list, now: float):
+        """The new lines beside those that wait, PENDING_MAX at most, each with when it came."""
+        waiting = list(d.get("pending") or []) + fresh
+        d["pending"] = pick(waiting, PENDING_MAX)
+        d["left_out"] = int(d.get("left_out") or 0) + len(waiting) - len(d["pending"])
+        came = d.get("came") or {}
+        d["came"] = {_h(ln): came.get(_h(ln), now) for ln in d["pending"]}
 
     def _new_lines(self, t: Target, d: dict, logs: dict) -> tuple:
         """([(line, its tags)] written since the last read and not routine, how many were)."""
@@ -1487,13 +1514,16 @@ class DevWatch:
         if ports:
             bits.append("ITS PORTS NOW: " + "; ".join(ports))
         from .actions import CATALOG
-        since = now - self.every_s - 600
+        # from half an hour before the lines begin: they may have waited, or been read late
+        since = min([now - self.every_s - 600] + [line_epoch(ln, now) - 1800 for ln in batch or []])
+        clock = "%H:%M" if _day(since) == _day(now) else "%d/%m %H:%M"
         acts = []
         for p in getattr(self.a.actions, "items", None) or []:
             if p.get("ip") == t.ip and float(p.get("done_ts") or p.get("ts") or 0) >= since:
                 acts.append(f"{CATALOG.get(p.get('action'), p.get('action'))} — {p.get('status')}"
-                            + (f" at {time.strftime('%H:%M', time.localtime(p['done_ts']))}" if p.get("done_ts") else ""))
-        bits.append("LANOWL'S OWN ACTIONS on it in this hour: " + ("; ".join(acts) if acts else "none"))
+                            + (f" at {time.strftime(clock, time.localtime(p['done_ts']))}" if p.get("done_ts") else ""))
+        bits.append(f"LANOWL'S OWN ACTIONS on it since {time.strftime(clock, time.localtime(since))}: "
+                    + ("; ".join(acts) if acts else "none"))
         bits += self._boot_words(t, d, batch, now)
         ww = getattr(self.a, "wanwatch", None)
         wan = ww._wan_context(now) if ww is not None else ""

@@ -527,12 +527,14 @@ class HostLogWatcher:
         body, _, census = raw.partition("--- conns ---")
         self._read_census(h, census)
 
+        was_blind = h.blind
         lines, cursor, h.blind = self._parse(h, body, prime)
         if prime or h.cursor is None:
             if h.blind:
                 h.ok, h.last_error = False, ("its journal cannot be read: its user needs the adm or "
                                              "systemd-journal group (or it has no journalctl)")
-                log.warning("host-log: %s: %s", h.ip, h.last_error)
+                if not was_blind:                         # it is on the page; here once, not every poll
+                    log.warning("host-log: %s: %s", h.ip, h.last_error)
                 return
             h.cursor = cursor
             h.primed_at = h.primed_at or time.time()
