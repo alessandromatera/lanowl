@@ -251,6 +251,9 @@ def host_system(about: str = "") -> str:
     return HOST_SYSTEM_HEAD.format(about=(about or DEFAULT_ABOUT).strip()) + HOST_SYSTEM_BODY
 
 
+OWN_KEEP_S = 3 * 86400        # how long lanowl remembers its own sudo: a device's lines may wait a day
+
+
 @dataclass
 class _Host:
     """One monitored host and everything remembered about it between polls."""
@@ -297,7 +300,6 @@ class _Host:
     # log line (message part) -> (when, seclog item id, severity): what a rule already paged
     # for, so the model's read of the same lines lands on that row instead of a second message
     covered: dict = field(default_factory=dict)
-    own_runs: list = field(default_factory=list)     # [(from, to, what)]: lanowl's own sudo
     last_triage: float = 0.0          # per host, so one noisy box cannot starve the other
     primed_at: float = 0.0            # counting starts here: a restart is not a quiet day
 
@@ -332,6 +334,8 @@ class HostLogWatcher:
 
     hosts: list = field(default_factory=list)
     findings: list = field(default_factory=list)    # recent triage verdicts, newest last
+    # ip -> [(from, to, what)]: lanowl's own sudo on any machine, for this triage and devwatch's
+    own_runs: dict = field(default_factory=dict)
     _triage_task: Optional[asyncio.Task] = None
     _stop: bool = False
 
@@ -951,23 +955,27 @@ class HostLogWatcher:
                            if acc["guarded"] else
                            f"{', '.join(acc['names'])} does NOT ask for a Cloudflare login — anyone "
                            f"on the internet reaches sshd through the tunnel."))
-        runs = [r for r in h.own_runs if time.time() - r[1] < 7200]
-        if runs:
-            # said, not filtered: the model still judges every sudo line — only it knows WHEN
-            # lanowl itself was the one using sudo (exposure.py, daily)
-            bits.append("LANOWL ITSELF, on this host: " + "; ".join(
-                f"{time.strftime('%H:%M:%S', time.localtime(a))}–"
-                f"{time.strftime('%H:%M:%S', time.localtime(b))} {what}" for a, b, what in runs)
-                + f" — logged in from {self.observer_ip}. Sudo lines in that window whose command "
-                  "is that read-only script are its own; anything else is not.")
+        own = self.own_words(h.ip, time.time() - 7200)
+        if own:
+            bits.append(own)
         return "\n".join(bits)
 
     def note_own(self, ip: str, start: float, end: float, what: str):
-        """lanowl ran something on `ip` itself (its security review's sudo): the triage
-        is told, with the time, so it need not guess whose sudo that was."""
-        h = next((x for x in self.hosts if x.ip == ip), None)
-        if h is not None:
-            h.own_runs = [r for r in h.own_runs if time.time() - r[1] < 7200][-4:] + [(start, end, what)]
+        """lanowl used sudo on `ip` itself (its security review, a backup): whoever reads that
+        machine's log is told, with the time, so the owl need not guess whose sudo that was."""
+        self.own_runs[ip] = [r for r in self.own_runs.get(ip, []) if end - r[1] < OWN_KEEP_S][-29:] + [(start, end, what)]
+
+    def own_words(self, ip: str, since: float, clock: str = "%H:%M:%S") -> str:
+        """What lanowl itself ran on `ip` since then, for the owl; "" when nothing. Said, not
+        filtered: the owl still judges every sudo line, only it knows WHEN lanowl was the one."""
+        runs = [r for r in self.own_runs.get(ip, []) if r[1] >= since]
+        if not runs:
+            return ""
+        return ("LANOWL ITSELF, on this host: " + "; ".join(
+            f"{time.strftime(clock, time.localtime(a))}–{time.strftime('%H:%M:%S', time.localtime(b))} {what}"
+            for a, b, what in runs)
+            + f" — logged in from {self.observer_ip}. Sudo lines in that window whose command "
+              "is that script are its own; anything else is not.")
 
     async def _run_triage(self, h: _Host, rows: list):
         verdict = await self._ask(h, [mask_log(ln) + often for ln, often in h.waiting.words(rows)])

@@ -544,10 +544,13 @@ class Cves:
                  "done; true")
         # all of it as root: another user's ~/.ssh is not even visible to the login
         cmd = sudo_sh(inner) if c.get("sudo") else inner
+        t0 = time.time()
         try:
             rc, out, err = await self.a.access.ssh(ip, cmd, timeout_s=40, sudo_pw=bool(c.get("sudo")))
         except Exception as e:
             rc, out, err = None, "", str(e)
+        if c.get("sudo"):
+            self.a.hostlog.note_own(ip, t0, time.time(), "its check of the sshd settings (a read-only script, via sudo)")
         lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
         conf = [x for x in lines if re.match(rf"^({SSHD_KEYS}) ", x, re.I)]
         ver = next((m.group(1) for x in lines for m in [re.search(r"OpenSSH_([\d.]+p?\d*)", x)] if m), "")

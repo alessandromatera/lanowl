@@ -368,7 +368,9 @@ class DeviceReads:
         lg = self.a.access.login(ip)
         root = root and lg is not None and (lg.user or "root") != "root"
         if root:
+            t0 = time.time()
             rc, out, err = await self._ssh1(ip, cmd, timeout_s, True)
+            self.a.hostlog.note_own(ip, t0, time.time(), "a read-only look for the owner's question")
             if rc == 0 and (out or "").strip():
                 return True, out
         rc, out, err = await self._ssh1(ip, cmd, timeout_s, False)

@@ -608,7 +608,8 @@ def label(device: str = "", ip: str = "", idx=None) -> str:
     the most specific thing anyone knows about it — and a label that never had an address
     of its own ('Internet / WAN', "Group 'cameras'") is returned untouched."""
     by_ip, by_name = idx if idx else ({}, {})
-    dev, ip = (device or "").strip(), (ip or "").strip()
+    # the model may write a number, or a list, where an address goes
+    dev, ip = (x.strip() if isinstance(x, str) else "" for x in (device, ip))
     if ip in ("", "-"):                    # ...the model likes putting it in `device`
         ip = by_name.get(dev.casefold(), "") or (dev if dev in by_ip else "")
     if not dev or dev == ip:               # a trend record, or an address used as a name
@@ -963,12 +964,17 @@ def _log_line(g: dict, idx=None, section: bool = False) -> str:
 _ADDR = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 
 
+# "Nothing needs you.": the owl's call on the whole network, not on the device named before it
+_ALL_CLEAR = re.compile(r"\W*nothing (?:here |else )?needs you\W*", re.I)
+
+
 def _untold(summary: str, ips: set) -> str:
     """The owl's summary without what a line of its own below tells again. The sentences before the
     first one that names an address are the verdict and stay; from there a chunk
     runs until the next sentence that names one, and goes when its first sentence names only
     addresses in `ips`. A chunk that says "needs you" anywhere stays whole: what the owner has to
-    do is never cut for the sake of saying a thing once. "" when nothing but the owl's call is left."""
+    do is never cut for the sake of saying a thing once. "Nothing needs you." alone always stays, and
+    keeps no chunk. "" when nothing but the owl's call is left."""
     head, chunks = [], []
     for s in re.split(r"(?<=[.!?])\s+", str(summary or "").strip()):
         if not s:
@@ -982,8 +988,10 @@ def _untold(summary: str, ips: set) -> str:
             head.append(s)
     kept = []
     for a, c in chunks:
-        if not a <= set(ips) or any(re.search(r"\bneeds you\b", s, re.I) for s in c):
+        if not a <= set(ips) or any(re.search(r"\bneeds you\b", s, re.I) and not _ALL_CLEAR.fullmatch(s) for s in c):
             kept += c
+        else:
+            kept += [s for s in c if _ALL_CLEAR.fullmatch(s)]
     out = " ".join(head + kept)
     return "" if not _HOO.sub("", out).strip() else out
 
@@ -1023,7 +1031,8 @@ def _digest_issues(report: dict, logs: list, llm_issues: list, idx: tuple, now: 
         d = match_diagnosis(i, llm_issues) if said or i.get("severity") != "info" else None
         if d:
             used.add(id(d))
-            said = said or _diag_line(d)
+            # under the note, not instead of it: the two may be about different things
+            said = "\n".join(x for x in (said, _diag_line(d)) if x)
         if said:
             lines.append(said)
             if ip and ip != "-":
@@ -1033,28 +1042,38 @@ def _digest_issues(report: dict, logs: list, llm_issues: list, idx: tuple, now: 
     return "\n".join(lines), used, tied
 
 
+def _noticed_ip(d: dict) -> str:
+    """The address of what the model noticed: its own field, else the one in the device's name."""
+    m = _ADDR.search(str(d.get("device") or ""))
+    return next((x for x in (str(d.get("ip") or ""), m.group(1) if m else "") if x and x != "-"), "")
+
+
+def _noticed_words(d: dict) -> str:
+    cause, rec = _line(d.get("root_cause")), _line(d.get("recommendation"))
+    return "\n".join(([_html(cause)] if cause else []) + ([f"→ {_html(rec)}"] if rec else []))
+
+
 def _digest_noticed(noticed: list, idx: tuple, owl_ips: set) -> str:
     """What the model found that no rule raised."""
     items = []
     for d in noticed[:3]:
-        m = re.search(r"\((\d{1,3}(?:\.\d{1,3}){3})\)", str(d.get("device") or ""))
-        owl_ips.update(x for x in (str(d.get("ip") or ""), m.group(1) if m else "") if x and x != "-")
-        cause, rec = _line(d.get("root_cause")), _line(d.get("recommendation"))
-        items.append("\n".join([blabel(d.get("device"), d.get("ip"), idx)] + ([_html(cause)] if cause else [])
-                               + ([f"→ {_html(rec)}"] if rec else [])))
+        owl_ips.update({_noticed_ip(d)} - {""})
+        items.append("\n".join(x for x in (blabel(d.get("device"), d.get("ip"), idx), _noticed_words(d)) if x))
     if len(noticed) > 3:
         items.append(f"…and {len(noticed) - 3} more on the dashboard")
     return "🦉 <b>The owl also noticed</b>\n" + "\n\n".join(items) if noticed else ""
 
 
-def _digest_logs(logs: list, idx: tuple, owl_ips: set) -> str:
+def _digest_logs(logs: list, idx: tuple, owl_ips: set, noticed: list) -> str:
     """What a device's own log showed that was not normal, from a device that does not page
-    (devwatch.py): one device a block, its newest note, and how many since the last digest."""
+    (devwatch.py): one device a block, its newest note, how many since the last digest, and
+    under it whatever the model noticed on the same device (`noticed`)."""
     if not logs:
         return ""
-    worst = "warning" if any(g.get("severity") in ("critical", "warning") for g in logs) else "info"
+    worst = "warning" if noticed or any(g.get("severity") in ("critical", "warning") for g in logs) else "info"
     owl_ips.update(str(g.get("ip") or "") for g in logs[:6])
-    items = [_log_line(g, idx, True) for g in logs[:6]]
+    items = ["\n".join([_log_line(g, idx, True)] + [w for d in noticed if _noticed_ip(d) == g.get("ip") and (w := _noticed_words(d))])
+             for g in logs[:6]]
     if len(logs) > 6:
         items.append(f"…and {len(logs) - 6} more on the dashboard")
     return f"{_EMOJI[worst]} <b>Device logs</b>\n" + "\n\n".join(items)
@@ -1110,8 +1129,12 @@ def format_digest(report: dict, now: Optional[float] = None,
     # Only what it rated warning or worse, and only a few: merge_llm has already dropped
     # anything about muted (asleep / low) gear.
     noticed = [d for d in llm_issues if id(d) not in used and d.get("severity") in ("critical", "high", "warning")]
-    blocks = [issues, _digest_noticed(noticed, idx, owl_ips),
-              _digest_logs([g for g in logs if id(g) not in tied], idx, owl_ips),
+    # One device, one block here too: what the model noticed on a device goes under its log note.
+    free = [g for g in logs if id(g) not in tied]
+    shown = {g.get("ip") for g in free[:6]} - {None, ""}
+    beside = [d for d in noticed if _noticed_ip(d) in shown]
+    blocks = [issues, _digest_noticed([d for d in noticed if _noticed_ip(d) not in shown], idx, owl_ips),
+              _digest_logs(free, idx, owl_ips, beside),
               _digest_blips(report.get("wan_watch") or {}),
               _digest_trends(report.get("trends") or [], idx),
               *(_digest_review(sec) for sec in report.get("review_news") or [])]

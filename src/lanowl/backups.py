@@ -383,6 +383,8 @@ class Backups:
                 res["error"] = f"{type(e).__name__}: {e}"[:200]
             finally:
                 self.current = ""
+                if made and m["via"] in ("vps", "store", "files"):       # its sudo is in that machine's log
+                    self.a.hostlog.note_own(m["ip"], t0, time.time(), "its backup of that machine's files (tar)")
             if not res["ok"] and made:
                 with contextlib.suppress(Exception):
                     await self._store_run(f"rm -rf {Q(made)}")      # never a half backup

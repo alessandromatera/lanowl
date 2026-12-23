@@ -1524,6 +1524,9 @@ class DevWatch:
                             + (f" at {time.strftime(clock, time.localtime(p['done_ts']))}" if p.get("done_ts") else ""))
         bits.append(f"LANOWL'S OWN ACTIONS on it since {time.strftime(clock, time.localtime(since))}: "
                     + ("; ".join(acts) if acts else "none"))
+        ran = self.a.hostlog.own_words(t.ip, since, "%H:%M:%S" if _day(since) == _day(now) else "%d/%m %H:%M:%S")
+        if ran:                     # its daily checks and backups, which use sudo there
+            bits.append(ran)
         bits += self._boot_words(t, d, batch, now)
         ww = getattr(self.a, "wanwatch", None)
         wan = ww._wan_context(now) if ww is not None else ""
