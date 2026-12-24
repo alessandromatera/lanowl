@@ -129,6 +129,7 @@ _ERRWORD = re.compile(r"\b(?:errors?|fail(?:ed|s|ure)?|corrupt\w*|timed? ?out|pa
 # buffer, so those lines come in with _TRANSPORT=kernel and read like a boot: the boot id says
 # whether the machine really started again.
 _BOOT_ID = re.compile(r"(?:^|;)b=([0-9a-f]+)")
+_CURSOR_T = re.compile(r"(?:^|;)t=([0-9a-f]{1,16})(?:;|$)")     # its entry's time, in microseconds
 # what a summary says when it says the device itself started again (a "restarted" left out)
 _SAYS_BOOT = re.compile(r"\b(?:re)?booted\b|\brebooting\b|\bpower[- ]cut\b|without (?:a )?(?:proper|clean) shutdown", re.I)
 # The kernel's boot time (/proc/stat btime), read with the journal. A boot writes over a thousand
@@ -137,6 +138,7 @@ _SAYS_BOOT = re.compile(r"\b(?:re)?booted\b|\brebooting\b|\bpower[- ]cut\b|witho
 # long after the boot time IS the boot, however late it is read.
 _BTIME = "-- btime:"
 BOOT_SPAN_S = 300
+SOON_S = 600.0          # look_soon: never two reads closer than this
 # A VM's restart is told at once, with what its host (the inventory's `host`)
 # logged about its disks, hardware, memory or links in the hour before: a VM stuck on a slow
 # datastore is the host's disk, not the VM.
@@ -827,6 +829,7 @@ class DevWatch:
     rec: dict = field(default_factory=dict)
     findings: list = field(default_factory=list)
     _recheck: dict = field(default_factory=dict)    # ip -> when to read its ports again
+    _soon: dict = field(default_factory=dict)       # ip -> when to read it, before its hour is up
     _router_last: float = 0.0
     _router_error: str = ""
     _stop: bool = False
@@ -948,8 +951,18 @@ class DevWatch:
             if re_at is not None and now >= re_at:
                 self._recheck.pop(t.ip, None)
                 await self._guard(self.round(t, ports_only=True))
-            elif now - float(d.get("last") or 0) >= self.every_s:
+            elif now - float(d.get("last") or 0) >= self.every_s or now >= self._soon.get(t.ip, now + 1):
+                self._soon.pop(t.ip, None)
                 await self._guard(self.round(t))
+
+    def look_soon(self, ip: str, at: float):
+        """Read this device's log at `at` instead of at its hour: it came back with others, and whether
+        it started again says what happened. Only a Linux log says it; at most every SOON_S."""
+        t = self.target(ip) if self.enabled else None
+        if t is None or t.kind != "linux" or not t.logs:
+            return
+        last = float((self.rec["dev"].get(ip) or {}).get("last") or 0)
+        self._soon[ip] = max(at, last + SOON_S)
 
     async def _guard(self, coro):
         try:
@@ -1156,7 +1169,10 @@ class DevWatch:
             self._keep_waiting(d, fresh, now)
         # the lines are kept before anything slow: the place in the log has moved past them
         if d.get("boot_tell"):
-            await self._tell_restart(t, d, now)
+            if self._told_with_others(t, d):
+                d["boot_told"], d["boot_told_at"] = d.pop("boot_tell"), now
+            else:
+                await self._tell_restart(t, d, now)
         if d.get("pending"):            # these, or the ones of a round the owl was busy or off in
             await self._triage(t, d, routine)
 
@@ -1325,7 +1341,7 @@ class DevWatch:
 
     def _journal(self, d: dict, text: str) -> Optional[list]:
         """The journal's new lines, and its new cursor kept; None on its first read."""
-        lines, cursor = [], ""
+        lines, cursor, bt, boot_from = [], "", 0.0, 0
         for ln in text.splitlines():
             if ln.startswith("-- cursor:"):
                 cursor = ln.split(":", 1)[1].strip()
@@ -1338,6 +1354,10 @@ class DevWatch:
                 # Ours is the last line of the read, so a forged one before it is overwritten.
                 if time.time() - 3650 * 86400 <= bt <= time.time() + 86400:
                     d["boot_at"] = bt
+                else:
+                    bt = 0.0
+            elif ln.startswith("-- Boot ") or ln.rstrip() == "-- Reboot --":     # (an older systemd's)
+                boot_from = len(lines)              # what follows is of a later boot than what precedes
             elif _NO_CURSOR.match(ln):
                 d.pop("cursor", None)               # rotated away: start again from where it is
                 return None
@@ -1346,6 +1366,8 @@ class DevWatch:
             else:
                 lines.append(ln)
         first = not d.get("cursor")
+        if cursor and not first:
+            self._set_clocks(d, lines, boot_from, cursor, bt)
         if cursor:
             old, new = _BOOT_ID.search(str(d.get("cursor") or "")), _BOOT_ID.search(cursor)
             if new:
@@ -1358,6 +1380,38 @@ class DevWatch:
                 d["boot"] = new.group(1)
             d["cursor"] = cursor
         return None if first else lines
+
+    @staticmethod
+    def _set_clocks(d: dict, lines: list, boot_from: int, cursor: str, bt: float):
+        """The lines a machine with no clock of its own (a Raspberry Pi) wrote before it had the time:
+        stamped with the last time it remembered, minutes or days before it even started. In place:
+        those of the boot it is in (from `boot_from`) get its kernel's boot time, which is right once
+        the clock is; where no time is known they say so. As written, they would date a restart to
+        before it happened."""
+        old = str(d.get("cursor") or "")
+        a, b = _BOOT_ID.search(old), _BOOT_ID.search(cursor)
+        again = bool(a and b and a.group(1) != b.group(1))
+        m = _CURSOR_T.search(old)
+        before = int(m.group(1), 16) / 1e6 if m else 0.0        # the newest line of the last read
+        now = time.time()
+        if again and bt and bt < before - 60:
+            bt = 0.0                                # it started after that line: its clock is still wrong
+            d.pop("boot_at", None)
+        n = 0
+        for i, ln in enumerate(lines):
+            at = _T_ZONED.match(ln) and line_epoch(ln, now)
+            if not at:
+                continue
+            if i >= boot_from and bt and at < bt - 5:
+                rest = ln[_T_ZONED.match(ln).end():]
+                lines[i] = datetime.fromtimestamp(bt).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z") + rest
+            elif again and at < before - 60:
+                lines[i] = "(its clock was not set yet)" + ln[_T_ZONED.match(ln).end():]
+            else:
+                continue
+            n += 1
+        if n:
+            d["clock_lines"] = int(d.get("clock_lines") or 0) + n
 
     @staticmethod
     def _same_boot(t: Target, d: dict, batch: Optional[list] = None, now: Optional[float] = None) -> Optional[bool]:
@@ -1433,6 +1487,16 @@ class DevWatch:
                 found.append(local_front(ln, now)[:320])
         found.sort(key=lambda x: line_epoch(x, now))
         return found[-HOST_LINES:], ""
+
+    def _told_with_others(self, t: Target, d: dict) -> bool:
+        """It went off in the same minute as others (together.py): the one message that they are back
+        says it started again, and when. Never for a restart lanowl made, nor for a VM: what its host
+        logged is worth its own message (_tell_restart)."""
+        tell, dev = getattr(self.a, "restart_told", None), self.a.inv.get(t.ip)
+        if dev is not None and (dev.attrs or {}).get("host"):
+            return False
+        bt = float(d.get("boot_at") or 0)
+        return tell is not None and not (bt and self._own_action_before(t.ip, bt)) and tell(t.ip, bt)
 
     async def _tell_restart(self, t: Target, d: dict, now: float):
         """A VM (a device with a `host` in the inventory) started again: told at once, not at the
@@ -1559,6 +1623,11 @@ class DevWatch:
             bits = [f"ITS BOOT: the machine started again{at}. Lines stamped in its first minutes are that "
                     "boot's own, read late (a boot writes more lines than one read takes): never say it "
                     "did not restart."]
+        if d.get("clock_lines"):
+            bits.append(f"{plural(d['clock_lines'], 'line')} of that start came before its clock was set and "
+                        "carried a wrong time: lanowl put the boot time on them. "
+                        + (f"It started again at {since}: give no other time for it." if since else
+                           "When it started is not known: give no time for it."))
         if self._boot_told(d):
             told = float(d.get("boot_told_at") or 0)
             bits.append("lanowl ALREADY TOLD THE OWNER this restart"
@@ -1719,7 +1788,7 @@ class DevWatch:
             return
         v = await self._restart_checked(t, d, v, batch, SYSTEM.format(about=about), ctx + lines, now)
         restarted = self._says_restart(v) and self._same_boot(t, d, batch, now) is False
-        for k in ("left_out", "boot_new"):
+        for k in ("left_out", "boot_new", "clock_lines"):
             d.pop(k, None)
         d["pending"] = []
         problem, sev = verdict_problem(v), verdict_severity(v)

@@ -779,6 +779,63 @@ def format_alerts(events: list, snapshot: Snapshot) -> list:
     return out
 
 
+def _clocks(ts: float, now: float) -> str:
+    return f"at {_clock(ts, now)}"
+
+
+def format_together(e, issues: list, snapshot: Snapshot) -> str:
+    """Devices that went off in the same minute (together.py), told once and at once. `issues`: the
+    critical ones it carries, whose own alert this message is."""
+    idx, now = _label_index(snapshot), snapshot.ts
+    when, n = time.strftime("%H:%M:%S", time.localtime(now)), len(e.told)
+    head = (f"{_EMOJI['critical']} <b>CRITICAL</b> {when} — {n} devices went off together" if issues else
+            f"{_EMOJI['warning']} <b>OFF TOGETHER</b> {when} — {n} devices")
+    own = {str(i.get("ip")): i for i in issues if i.get("kind") == "down"}
+    lines = [head, f"They stopped answering {_clocks(e.at, now)} while the router kept answering: probably a "
+                   "power cut, or an access point or a switch they share."]
+    for i in issues:
+        lines.append(f"• {_EMOJI['critical']} {blabel(i.get('device'), i.get('ip'), idx)}: {_html(i.get('detail'))}")
+    rest = [m for m in e.told if m.ip not in own]
+    lines += [f"• {blabel(m.name, m.ip, idx)}" for m in rest[:20]]
+    if len(rest) > 20:
+        lines.append(f"…and {len(rest) - 20} more")
+    return "\n".join(lines)
+
+
+def started_again(boot: float, now: float) -> str:
+    """`boot` 0: when is not known."""
+    return "started again" + (f" {_clocks(boot, now)}" if boot else "")
+
+
+def format_together_back(e, snapshot: Snapshot, also: Optional[list] = None) -> str:
+    """The one word that they are back: since when, how long each time, what started again (which
+    is what tells a power cut from an access point), and any still off. `also`: the groups whose
+    majority was dark in it, by the name their alert had."""
+    idx, now = _label_index(snapshot), snapshot.ts
+    n, left = len(e.members), [m for m in e.members if not m.clear]
+    what = f"{n - len(left)} of the {n}" if left else f"the {n}"
+    lines = [f"{_EMOJI['ok']} <b>RECOVERED</b> {time.strftime('%H:%M:%S', time.localtime(now))} — {what} "
+             "devices that went off together"]
+    rounds = [(a, b or e.most_back or now) for a, b in e.rounds]
+    if len(rounds) == 1:
+        spans = f"off for {human_duration(rounds[0][1] - rounds[0][0])}"
+    else:
+        spans = f"off {'twice' if len(rounds) == 2 else f'{len(rounds)} times'}: " + ", ".join(
+            f"{_clock(a, now)} for {human_duration(b - a)}" for a, b in rounds[-4:])
+        if len(rounds) > 4:
+            spans += f" (the last 4), {human_duration(sum(b - a for a, b in rounds))} in all"
+    lines.append(f"<i>back {_clocks(max(m.clear for m in e.members), now)} · {spans}</i>")
+    names = [_html(x) for x in [*(also or []), *(m.name or m.ip for m in e.members if m.clear)]]
+    lines.append(", ".join(names[:20]) + (f" and {len(names) - 20} more" if len(names) > 20 else ""))
+    again = [(m, e.restarts[m.ip]) for m in e.members if m.ip in e.restarts]
+    lines += [f"{blabel(m.name, m.ip, idx)} {started_again(bt, now)}" for m, bt in again]
+    if again:
+        lines[-1] += ", so it was probably a power cut."
+    if left:
+        lines.append("Still off: " + ", ".join(blabel(m.name, m.ip, idx) for m in left))
+    return "\n".join(lines)
+
+
 def digest_fingerprint(report: dict) -> str:
     """Identity of a digest's *content*, so an unchanged one isn't re-sent every hour.
 
@@ -813,9 +870,11 @@ def _since_note(issue: dict, now: float) -> str:
         return ""
     flaps = int(issue.get("flaps") or 0)
     at = _clock(ts, now)
+    n = int(issue.get("with_others") or 0)       # devices that went off in the same minute (together.py)
+    others = f" · with {plural(n, 'other device')}" if n else ""
     if flaps:
-        return f" — <i>unstable since {at} · {flaps + 1} outages</i>"
-    return f" — <i>since {at}</i>"
+        return f" — <i>unstable since {at} · {flaps + 1} outages{others}</i>"
+    return f" — <i>since {at}{others}</i>"
 
 
 # What the owl did itself (a check, a command, a device it read), one line each under a digest,

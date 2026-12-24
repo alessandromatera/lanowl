@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -42,7 +43,7 @@ from .updates import Updates
 from .cves import Cves
 from . import wanexplain
 from .agent import LlmAgent
-from .alerts import NEW, RECOVERED, STILL, AlertGate
+from .alerts import NEW, RECOVERED, STILL, AlertEvent, AlertGate
 from .chat import Chat
 from .devcmd import DeviceCommands
 from .devread import DeviceReads
@@ -57,8 +58,8 @@ from .pause import Pauses, event_detail, intervals, overlaps
 from .prompts import (CALL_AUDIT, CALL_WEEKLY, WEEKLY_SYSTEM, build_user_context, call_block,
                       build_weekly_context, system_prompt, with_actions, with_shell_offline)
 from .report import (_SEV_RANK, check_summary, _html, blabel, build_report, digest_fingerprint, format_alerts,
-                     format_diagnosis_note, format_digest, label, merge_llm, missed_checks,
-                     wan_words)
+                     format_diagnosis_note, format_digest, format_together, format_together_back, label,
+                     match_diagnosis, merge_llm, missed_checks, plural, started_again, wan_words)
 from .exposure import Exposure
 from .records import Records
 from .reviews import times, today_at
@@ -70,6 +71,7 @@ from .sinks import (MqttBridge, TelegramOutbox, TelegramPoller, TelegramRejected
 from .state import StateStore, StatusTracker
 from .sweep import (OLLAMA_KEY, CheckResult, _sweep_device, apply_offline_grace,
                     asleep_modes_at, offline_by_design, offline_mode_ips, run_sweep)
+from .together import Together, own_silence, says_cause, shared_cause
 from .tools import ToolExecutor
 from .hostlog import HostLogWatcher
 from .hostkeys import HostKeys
@@ -220,6 +222,9 @@ class Lanowl:
         self._weekly_last = 0.0
         self._weekly_since = 0.0      # when lanowl began watching: set by resume_alerts()
         self._incident_issues: dict = {}     # key -> issue, raised this sweep (see _diff_criticals)
+        self.together = Together()           # devices that went off in the same minute: one event
+        # key -> when the owner was told of a problem without its cause (_cause_found)
+        self._cause_owed: dict = {}
         self._triage: dict = {}              # ...and those the owl has not looked into yet (_start_due_audit)
         self._job_errors: dict = {}          # the loop's jobs: name -> (its last error, when written)
         self._last_prune = 0.0
@@ -716,6 +721,8 @@ class Lanowl:
         n = self.gate.rekey(nk)
         self._told = {nk(k) for k in self._told}
         self._digest_news = {nk(k) for k in self._digest_news}
+        self._cause_owed = {nk(k): t for k, t in self._cause_owed.items()}
+        self.together.rekey(nk)
         self._alert_msgs = {nk(k): v for k, v in self._alert_msgs.items()}
         self._incident_issues, self._triage = ({nk(k): ({**v, "device": new} if nk(k) != k else v)
                                                 for k, v in d.items()} for d in (self._incident_issues, self._triage))
@@ -816,6 +823,8 @@ class Lanowl:
             self._alert_msgs.pop(k, None)
             self._incident_issues.pop(k, None)
             self._triage.pop(k, None)
+            self._cause_owed.pop(k, None)
+        self.together.forget(keys)
         if keys:
             log.info("closed %d open incident(s) for %s without a recovery", len(keys), what)
             self._save_alert_record()
@@ -944,13 +953,20 @@ class Lanowl:
                    and not self.pauses.is_paused(i.get("ip"))
                    and not i.get("comes_and_goes")}     # held below: never what keeps it open
         events = self.gate.update(current, now=snap.ts)
+        formed, over, loose = self._see_together(current, events, snap)
 
         crit = [e for e in events if e.issue.get("severity") == "critical"]
         rest = [e for e in events if e.issue.get("severity") != "critical"]
 
         _log_events(events)
-        self._tell_criticals(crit, snap)
+        try:
+            said = self._tell_together(formed, events, snap)
+        except Exception:                           # the criticals below never depend on it
+            log.exception("devices that went off together: the message failed; each is told by itself")
+            said, self.together = set(), Together()
+        self._tell_criticals(crit, snap, said)
         self._note_digest_events(events, rest, snap)
+        self._tell_together_back(over, loose, snap)
         self._save_alert_record()
 
         # incident LLM candidate: a critical was actually announced this cycle — except
@@ -961,25 +977,179 @@ class Lanowl:
         return any(e.kind in (NEW, STILL) and e.issue.get("kind") not in NO_LLM_KINDS
                    for e in crit)
 
-    def _tell_criticals(self, crit: list, snap):
+    # --- devices that went off in the same minute (together.py) ---------------------------
+    def _router_of(self, site: str) -> str:
+        if site == HOUSE:
+            return str((self.cfg.get("observer") or {}).get("gateway_ip") or router_host(self.cfg) or "")
+        return str((self.sites.get(site) or {}).get("router") or "")
+
+    def _see_together(self, current: dict, events: list, snap) -> tuple:
+        """What together.py makes of this sweep. It only groups what the gate has decided: whatever
+        breaks in it, the alerts go out as if it were not there."""
+        try:
+            return self._together_step(current, events, snap)
+        except Exception:
+            log.exception("devices that went off together: could not tell; each is told by itself")
+            self.together = Together()
+            return [], [], []
+
+    def _together_step(self, current: dict, events: list, snap) -> tuple:
+        """(the events that began in this sweep, those that are over, the keys let go: see step)."""
+        now, sites = snap.ts, {}
+
+        def site_of(ip):
+            if ip not in sites:
+                sites[ip] = self.sites.of(ip)
+            return sites[ip]
+        main = self._router_of(HOUSE)
+        self.together.saw(snap.devices, now, self._router_of, site_of,
+                          lambda ip: self.held_until(ip) or (ip == main and self.held_until("wan")))
+        fresh = {e.episode.key for e in events if e.kind in (NEW, STILL)}
+        formed = self.together.form(current, fresh, now, site_of, self._router_of, set(self.gate.announced_keys()))
+        over, back, loose = self.together.step(current, now, self.gate.recovery_confirm_s)
+        for ip in back:
+            # did it start again? Its log is read hourly: sooner now, for the message that they are back
+            self.devwatch.look_soon(ip, time.time() + 180)
+        return formed, over, loose
+
+    def _tell_together(self, formed: list, events: list, snap) -> set:
+        """One message for each, at once: whatever its devices' severity, several gone in the same
+        minute is worth knowing now. It takes the place of the criticals raised with it, and of the
+        next digest. Returns the keys it told."""
+        said: set = set()
+        for e in formed:
+            keys, groups = {m.key for m in e.members}, {m.group for m in e.members}
+            raised = [x for x in events if x.kind in (NEW, STILL) and (
+                x.episode.key in keys or (x.issue.get("kind") == "group" and x.issue.get("group") in groups))]
+            e.also = [x.episode.key for x in raised if x.episode.key not in keys]
+            crit = [x.issue for x in raised if x.issue.get("severity") == "critical"]
+            log.warning("OFF TOGETHER %d devices at %s: %s", len(keys),
+                        time.strftime("%H:%M:%S", time.localtime(e.at)), ", ".join(m.name for m in e.members))
+            self._emit_telegram("critical" if crit else "digest", format_together(e, crit, snap),
+                                keys=sorted(keys) + e.also,
+                                event={**gate_event(raised), "title": f"{len(keys)} devices went off together"})
+            said |= keys | set(e.also)
+            self._told |= {m.key for m in e.members if m.severity != "critical"}
+        return said
+
+    def _recovered(self, keys: list, now: float) -> list:
+        return [AlertEvent(RECOVERED, ep.issue, ep, ep.flaps, ep.duration(now))
+                for k in keys if (ep := self.gate.episode(k)) is not None]
+
+    def _tell_together_back(self, over: list, loose: list, snap):
+        # back for good while most of the others stay off: each its own recovery, as if it had been alone
+        # (with its restart, which was kept for the message it no longer waits for).
+        boots, crit, rest = dict(loose), [], []
+        for x in self._recovered(list(boots), snap.ts):
+            k, critical = x.episode.key, x.issue.get("severity") == "critical"
+            if critical or boots[k] is not None or (k in self._told and self._recovery_is_news(x)):
+                (crit if critical else rest).append(x)
+        self._told -= set(boots)
+        for channel, evs, more in (("critical", crit, {}), ("digest", rest, {"follows": "down"})):
+            apart = [x for x in evs if boots[x.episode.key] is not None]
+            for some in [[x for x in evs if x not in apart], *([x] for x in apart)]:
+                for msg in format_alerts(some, snap):
+                    if some[0] in apart:
+                        msg += f"\nIt {started_again(boots[some[0].episode.key], snap.ts)}."
+                    self._emit_telegram(channel, msg, event={**gate_event(some), **more})
+        for e in over:
+            back = self._recovered([m.key for m in e.members if m.clear], snap.ts)
+            groups = [x for x in self._recovered(e.also, snap.ts) if x.episode.clear_since]
+            log.info("BACK TOGETHER %d of %d devices", len(back), len(e.members))
+            for m in e.members:
+                if m.clear:
+                    self._told.discard(m.key)
+            if not self._back_is_news(e):
+                continue
+            for m in e.members:
+                if not m.clear:
+                    # named as still off: it is owed a word when it is back, whatever its own incident
+                    # had been through while its recovery waited here
+                    if (ep := self.gate.episode(m.key)) is not None:
+                        ep.announced = True
+                    if m.severity != "critical":
+                        self._told.add(m.key)
+            crit = bool(e.also) or any(m.severity == "critical" for m in e.members)
+            self._emit_telegram("critical" if crit else "digest",
+                                format_together_back(e, snap, [x.issue.get("device") for x in groups]),
+                                event={**gate_event(back + groups), "follows": "down",
+                                       "title": f"{len(back)} devices back online"})
+
+    def _back_is_news(self, e) -> bool:
+        """...as each recovery by itself would be: a critical one always, the others as the owner set."""
+        return bool(e.also) or any(m.severity == "critical" or self._severity_is_news(m.severity) for m in e.members)
+
+    def restart_told(self, ip: str, boot: float) -> bool:
+        """devwatch.py read that `ip` started again: True when the message that its event is over
+        will say so, and nothing else has to."""
+        e = self.together.of(ip)
+        return e is not None and self._back_is_news(e) and self.together.restarted(ip, boot, time.time())
+
+    def _one_cause(self, llm: dict):
+        """The model's issue about a device that is off with others: a cause of its own there is
+        wrong by the code's own count, whatever the prompt said. Words that only explain its silence
+        give way to the fact; anything else it found stands, with the fact after it."""
+        for d in llm.get("issues") or []:
+            m = re.search(r"\((\d{1,3}(?:\.\d{1,3}){3})\)", str(d.get("device") or ""))
+            ip = next((x for x in (str(d.get("ip") or ""), m.group(1) if m else "") if x and x != "-"), "")
+            e = self.together.of(ip)
+            said = d.get("root_cause") if isinstance(d.get("root_cause"), str) else ""
+            if e is None or e.member(ip).clear or shared_cause(said):
+                continue
+            fact = (f"went off with {plural(len(e.members) - 1, 'other device')} at "
+                    f"{time.strftime('%H:%M:%S', time.localtime(e.at))}")
+            if not own_silence(said):
+                d["root_cause"] = f"{said.rstrip()} (it {fact})"
+                continue
+            log.info("audit: a cause of its own for %s, off with %d others: replaced %r", ip, len(e.members) - 1, said[:160])
+            d["root_cause"] = f"{fact}: one shared cause, not this device"
+            d["recommendation"] = "Check the power, the access point or the switch they share."
+
+    # --- the cause of something already told -----------------------------------------------
+    def _owe_cause(self, key: str, issue: dict, now: float):
+        """The owner has just been told of `issue`, without its cause."""
+        if issue.get("severity") != "info" and issue.get("kind") not in NO_LLM_KINDS \
+                and not self.together.tells(key):
+            self._cause_owed.setdefault(key, now)
+
+    def _cause_found(self, report: dict, now: float) -> list:
+        """[(key, device)] whose cause this audit names and the owner was never given: told as "unknown",
+        or before the owl had looked. News once, also when the device is back by now."""
+        self._cause_owed = {k: t for k, t in self._cause_owed.items() if now - t < 86400}
+        found = [d for d in (report.get("llm") or {}).get("issues") or []
+                 if d.get("severity") in ("critical", "high", "warning") and says_cause(d.get("root_cause"))]
+        out = []
+        for k in self._cause_owed:
+            _, ip, _, name = (k.split(":", 3) + ["", "", ""])[:4]
+            if match_diagnosis({"ip": ip, "device": name}, found):
+                out.append((k, name))
+        return out
+
+    def _tell_criticals(self, crit: list, snap, said: Optional[set] = None):
         # A batched message covers several incidents and so belongs to no single one; only a
         # message about exactly one incident can be tagged with its key (which is what lets
         # the outbox notice later that it has already healed). Every key it announces is
         # remembered with it, though: that is what lets the incident triage edit its
         # diagnosis into the right message. Alerts and recoveries are formatted apart so the
         # recovery is never tagged with the key of an alert that happened to share its sweep.
-        raised = [e for e in crit if e.kind in (NEW, STILL)]
+        # What a message about devices gone together already told (`said`) is not told again, but
+        # the owl still looks into it.
+        every = [e for e in crit if e.kind in (NEW, STILL)]
+        raised = [e for e in every if e.episode.key not in (said or ())]
         raised_keys = [e.episode.key for e in raised]
         for msg in format_alerts(raised, snap):
             self._emit_telegram("critical", msg,
                                 key=raised_keys[0] if len(raised_keys) == 1 else "",
                                 keys=raised_keys, event=gate_event(raised))
-        back = [e for e in crit if e.kind == RECOVERED]
+        back = [e for e in crit if e.kind == RECOVERED
+                and not self.together.covers(e.episode.key, e.episode.clear_since)]
         for msg in format_alerts(back, snap):
             self._emit_telegram("critical", msg, event=gate_event(back))
         # what the next incident triage is asked to explain (see run_llm_audit)
-        self._incident_issues = {e.episode.key: e.issue for e in raised
+        self._incident_issues = {e.episode.key: e.issue for e in every
                                  if e.issue.get("kind") not in NO_LLM_KINDS}
+        for e in every:
+            self._owe_cause(e.episode.key, e.issue, snap.ts)
 
     def _note_digest_events(self, events: list, rest: list, snap):
         """What does not page: news for the next digest, and a word when it is over."""
@@ -990,6 +1160,7 @@ class Lanowl:
         # (`recovery_confirm_s` of continuous quiet), so this cannot chatter on a flap.
         healed = [e for e in rest
                   if e.kind == RECOVERED and e.episode.key in self._told
+                  and not self.together.covers(e.episode.key, e.episode.clear_since)
                   and self._recovery_is_news(e)]
 
         # News is tracked per issue KEY, not as a flag. An issue that opens and heals again
@@ -998,15 +1169,17 @@ class Lanowl:
         # a key that is still open when the digest runs earns one.
         for e in rest:
             if e.kind in (NEW, STILL):
-                self._digest_news.add(e.episode.key)
+                if not self.together.tells(e.episode.key):
+                    self._digest_news.add(e.episode.key)
             elif e.kind == RECOVERED:
                 self._digest_news.discard(e.episode.key)
         # Forget the key on ANY recovery, not just a non-critical one. An issue can change
         # severity between the digest that named it and the recovery (a `high` device that
         # a group-majority escalation later made `critical`), and clearing it only from the
         # `rest` branch would leave it in `_told` for the life of the process.
+        # One that recovers with others stays owed until their message (_tell_together_back).
         for e in events:
-            if e.kind == RECOVERED:
+            if e.kind == RECOVERED and not self.together.covers(e.episode.key, e.episode.clear_since):
                 self._told.discard(e.episode.key)
 
         # Sent on the digest channel, never the critical one: a device coming back is good
@@ -1029,6 +1202,9 @@ class Lanowl:
         self._told = set(rec.get("told") or [])
         self._digest_news = set(rec.get("digest_news") or [])
         self._newdev_told = dict(rec.get("new_devices_told") or {})
+        self.together.restore(rec.get("together"), now)
+        owed = rec.get("cause_owed")
+        self._cause_owed = {str(k): num(t, 0) for k, t in owed.items()} if isinstance(owed, dict) else {}
         self._last_digest_fp = rec.get("last_digest_fp") or ""
         self._last_digest_sent = float(rec.get("last_digest_sent") or 0.0)
         self._sent_log = list(rec.get("sent_log") or [])[-80:]
@@ -1070,6 +1246,8 @@ class Lanowl:
             "gate": self.gate.dump(),
             "told": sorted(self._told),
             "digest_news": sorted(self._digest_news),
+            "together": self.together.dump(),
+            "cause_owed": dict(self._cause_owed),
             "new_devices_told": dict(self._newdev_told),
             "last_digest_fp": self._last_digest_fp,
             "last_digest_sent": self._last_digest_sent,
@@ -1094,11 +1272,13 @@ class Lanowl:
         knob rather than a hard-coded tier because the gear at the bottom of the inventory
         is the flappiest (a relay on a dusk timer, a flaky sensor), and the person reading the
         phone is the only one who can say where 'good to know' turns into noise."""
+        return self._severity_is_news(event.issue.get("severity", "info"))
+
+    def _severity_is_news(self, sev: str) -> bool:
         a = self.cfg.get("alerts", {}) or {}
         if not a.get("notify_recovery", True):
             return False
         floor = str(a.get("recovery_min_severity", "info"))
-        sev = event.issue.get("severity", "info")
         return _SEV_RANK.get(sev, 0) >= _SEV_RANK.get(floor, 0)
 
     def _open_incident_keys(self) -> set:
@@ -1266,6 +1446,7 @@ class Lanowl:
             if rec is None:
                 note = format_diagnosis_note([issue], llm, ran=ran, owl=owl)
                 if note and self.outbox.annotate(key, note):
+                    self._note_cause(key, issue, llm)
                     log.info("diagnosis added to the queued alert for %s", issue.get("device"))
                 continue
             by_msg.setdefault(rec["id"], (rec, []))[1].append(issue)
@@ -1283,10 +1464,17 @@ class Lanowl:
                 for k, v in self._alert_msgs.items():
                     if v["id"] == mid:
                         v["text"] = text
+                        if k in issues:
+                            self._note_cause(k, issues[k], llm)
                 log.info("diagnosis edited into alert %s (%s)", mid,
                          ", ".join(str(i.get("device")) for i in its))
             else:
                 log.warning("could not edit the diagnosis into alert %s", mid)
+
+    def _note_cause(self, key: str, issue: dict, llm: dict):
+        """The diagnosis has reached the alert about `issue`: with its cause, or still without."""
+        if says_cause((match_diagnosis(issue, llm.get("issues") or []) or {}).get("root_cause")):
+            self._cause_owed.pop(key, None)
 
     def _wanwatch_alert(self, text: str, key: str = ""):
         """The WAN watcher's messages, unless the main router is restarting on the owner's
@@ -1495,6 +1683,8 @@ class Lanowl:
             if dropped:
                 llm = {**llm, "summary": kept}
         report = merge_llm(fresh, llm)
+        if report.get("llm"):
+            self._one_cause(report["llm"])
         if ran:
             # listed under the digest, like the checks under a Telegram answer
             report["checks_ran"] = [{"label": r.get("label"), "ok": bool(r.get("ok"))} for r in ran]
@@ -1540,7 +1730,8 @@ class Lanowl:
                                  findings=self.executor._findings(6),
                                  proposals=(self.actions.context(now)
                                             if self.actions.enabled else None),
-                                 told={k[-17:]: t for k, t in self._newdev_told.items()})
+                                 told={k[-17:]: t for k, t in self._newdev_told.items()},
+                                 together=self.together.recent())
         log.info("Running LLM audit (%s) ...", reason)
         # the persona's voice and the network's description: added by LlmAgent
         system = system_prompt("")
@@ -1739,9 +1930,12 @@ class Lanowl:
         # what a device's log showed, from a device that does not page (devwatch.py): it rides
         # any digest, and sends one only when it has waited since before this morning
         logs = "device-log notes waiting since before this morning" if self.devwatch.digest_due(now) else ""
+        # a problem told before anyone knew why, and now its cause: worth a digest, once
+        found = self._cause_found(report, now)
+        cause = f"the cause of a problem already told: {', '.join(n for _, n in found)}" if found else ""
         if healthy:
             clear = "all clear (digest_when_ok)" if self.cad.get("digest_when_ok", False) else ""
-            return news or logs or clear, "all healthy, nothing to tell"
+            return cause or news or logs or clear, "all healthy, nothing to tell"
 
         repeat_s = num((self.cfg.get("alerts") or {}).get("digest_repeat_s"), 86400)
         # The daily re-state is a safety net for a real problem nobody has fixed. It must
@@ -1752,7 +1946,8 @@ class Lanowl:
         # one incident (an audit and a new critical on the same sweep).
         def alerted_lately(i: dict) -> bool:
             began = self.gate.episode_start(self._key(i))
-            return i.get("severity") == "critical" and began > 0 and now - began < repeat_s
+            return ((i.get("severity") == "critical" or self.together.tells(self._key(i)))
+                    and began > 0 and now - began < repeat_s)
         worth_restating = any(i.get("severity") != "info" and not alerted_lately(i)
                               for i in report.get("issues", []))
         stale = repeat_s > 0 and worth_restating and \
@@ -1769,7 +1964,7 @@ class Lanowl:
         # epoch printed a confusing "since the 01:00 digest" after every restart
         since = (time.strftime("the %H:%M digest", time.localtime(self._last_digest_sent))
                  if self._last_digest_sent else "startup")
-        return opened or news or logs or reminder, f"nothing new since {since} — the open issues were already told"
+        return opened or cause or news or logs or reminder, f"nothing new since {since} — the open issues were already told"
 
     def _trends(self, report: dict) -> list:
         """Devices degrading against their own baseline, named for the digest.
@@ -1813,6 +2008,9 @@ class Lanowl:
             if started:
                 i["since"] = started
                 i["flaps"] = self.gate.episode_flaps(key)
+            e = self.together.of_key(key)
+            if e is not None and not e.member(str(i.get("ip") or "")).clear:
+                i["with_others"] = len(e.members) - 1
 
     def _review_news(self) -> dict:
         """{review: [(key, line)]} — what each scheduled look found that no digest carried."""
@@ -1842,6 +2040,15 @@ class Lanowl:
             r.mark_told([k for k, _ in items])
         self.devwatch.digest_told(now)
         self.selfupdate.digest_told()
+        llm_issues = (report.get("llm") or {}).get("issues") or []
+        for key, _ in self._cause_found(report, now):
+            self._cause_owed.pop(key, None)
+        for i in report.get("issues", []):
+            key = self._key(i)
+            if says_cause((match_diagnosis(i, llm_issues) or {}).get("root_cause")):
+                self._cause_owed.pop(key, None)
+            elif key in self._digest_news:              # told now for the first time
+                self._owe_cause(key, i, now)
         self._last_digest_fp = digest_fingerprint(report)
         self._last_digest_sent = now
         # what opened while the audit was finishing is not on this report: still news

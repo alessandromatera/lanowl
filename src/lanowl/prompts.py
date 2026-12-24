@@ -90,6 +90,13 @@ The deterministic monitor has ALREADY detected what is up/down; your job is to I
 - Correlate related failures. Example: if an entire IP range or device group is down at \
 once, suspect a single upstream cause (switch, PoE, AP, power) rather than many separate \
 failures. Say so.
+- WENT_OFF_TOGETHER lists devices that stopped answering in the same minute while the router kept \
+answering. lanowl's code counted them and already told the owner: take it as fact. They share ONE \
+cause. Never give one of them a cause of its own ("just off", "its Wi-Fi", "check its power"), and \
+never rule out a shared cause because other devices stayed up: those are on another access point, \
+switch or battery. Raise it again only when you found what they share, with the evidence: ONE issue, \
+on one of them, naming that cause. Otherwise at most half a sentence in the summary. A `restarted` \
+time in it is the device's own boot time: use it, and no other time for that restart.
 - Use the tools sparingly, only to confirm a hypothesis or find the common cause.
 - Assign a severity to each real issue and suggest (do NOT perform) a remediation.
 - Be brief and specific. Do not invent devices or data.
@@ -353,7 +360,8 @@ def build_user_context(snapshot_dict: dict, anomalies: list, recent_transitions:
                        new_devices: Optional[list] = None,
                        findings: Optional[list] = None,
                        proposals: Optional[list] = None,
-                       told: Optional[dict] = None) -> str:
+                       told: Optional[dict] = None,
+                       together: Optional[list] = None) -> str:
     """Compact, structured context — anomalies only, plus a little history.
 
     `shadowed` = {ip: parent} from the deterministic report: down devices that are down
@@ -373,6 +381,9 @@ def build_user_context(snapshot_dict: dict, anomalies: list, recent_transitions:
         lines.append("LOG_CHECKS (what the router/host log triage concluded, newest first): "
                      + _findings_json(findings))
     lines += _device_lines(devices, names, shadowed, groups or {})
+    if together:
+        lines += ["WENT_OFF_TOGETHER (counted by lanowl, already told to the owner):",
+                  json.dumps([_together_row(e) for e in together[-4:]], ensure_ascii=False)]
     lines += ["ANOMALIES (down or degraded):", json.dumps(anomalies, ensure_ascii=False)]
     if recent_transitions:
         lines += ["RECENT_TRANSITIONS (newest first; `down_min` on an up = how long it "
@@ -389,6 +400,17 @@ def build_user_context(snapshot_dict: dict, anomalies: list, recent_transitions:
     lines += proposals_lines(proposals)
     lines.append("Investigate the anomalies and return the JSON assessment.")
     return "\n".join(lines)
+
+
+def _together_row(e) -> dict:
+    """An event of together.py, for the model."""
+    clock = lambda t: time.strftime("%H:%M:%S", time.localtime(t))      # noqa: E731
+    who = lambda m: f"{m.name} ({m.ip})"                                # noqa: E731
+    return {"devices": [who(m) for m in e.members],
+            "off": [f"{clock(a)} to {clock(b)}" if b else f"{clock(a)}, not all back yet" for a, b in e.rounds],
+            "still_off": [who(m) for m in e.members if not m.clear],
+            **({"restarted": {who(m): clock(e.restarts[m.ip]) if e.restarts[m.ip] else "time not known"
+                              for m in e.members if m.ip in e.restarts}} if e.restarts else {})}
 
 
 def _findings_json(findings: list) -> str:

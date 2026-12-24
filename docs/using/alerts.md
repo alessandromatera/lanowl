@@ -34,6 +34,34 @@ Each problem has a severity, from the device's `criticality`:
 
 Everything raised in the same minute leaves as one message.
 
+### Several devices off together
+
+A power cut or a dead access point takes out devices that have nothing in common in your
+inventory. When at least four devices, of at least three groups, stop answering in the same
+minute while the router keeps answering, you get **one message at once**, whatever their
+criticality:
+
+```text
+🟡 OFF TOGETHER 14:03:00 — 5 devices
+They stopped answering at 14:02:00 while the router kept answering: probably a power cut, or an
+access point or a switch they share.
+• Cam Garage (192.168.88.23)
+• TV (192.168.88.36)
+…
+```
+
+With a `critical` device among them the same message starts with 🔴 CRITICAL and takes the place
+of that device's own alert. The digest does not tell them again.
+
+When they have all been back for 15 minutes, one message closes it: how long they were off, each
+time if it happened more than once, and which of them started again, which is what tells a power
+cut from an access point. lanowl reads that from the log of a Linux device it logs into
+([its own log](../reference/kinds.md)). If one or two stay off, the message waits for them ten
+minutes more, then goes out and names them.
+
+It is not said when the router stopped answering too, when lanowl itself is restarting something
+on that site, or for devices that were already off when lanowl started.
+
 ### An alert, as it arrives
 
 ```text
@@ -82,6 +110,8 @@ The digest is sent by the owl's hourly audit (`cadence.llm_interval_s`), and **o
 there is something new to say**:
 
 - a problem that is not critical opened since the last digest and is still open;
+- the owl found the cause of a problem you were told about without one, in the last day; once,
+  also if the problem is over by then;
 - the owl's scheduled looks found something new (a configuration change, something slowly
   getting worse);
 - once a day, a problem that is still open (`alerts.digest_repeat_s`), so it is not forgotten.

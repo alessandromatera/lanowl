@@ -276,6 +276,10 @@ class AlertGate:
         now = time.time() if now is None else now
         return bool(ep and not ep.closed_at and ep.silent_until and now < ep.silent_until)
 
+    def episode(self, key: str) -> Optional[Episode]:
+        """The incident kept for `key`, open or lately closed."""
+        return self._eps.get(key)
+
     def open_keys(self) -> list[str]:
         return [k for k, e in self._eps.items() if not e.closed_at]
 
