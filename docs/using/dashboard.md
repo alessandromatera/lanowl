@@ -55,7 +55,9 @@ internet, the owl and the sites sit beside them.
   that matter (each saying what story it is part of, with **Open the story**), the machines
   Maintenance has something for (each name opens its sheet at its Maintenance tab), and each device on a
   network for the first time by name, with what the owl said of it (its note about that device,
-  or the part of its sentence that names it).
+  or the part of its sentence that names it) and the buttons that settle it: **Watch**,
+  **Known**, or **I don't know it**, which asks the owl what it is. One on a guest network (`discovery.guest_nets`) does not need you: it is only on
+  Devices and in the Timeline, and the owl does not name it in a digest.
   Buttons that change something are blue with a tick; the ones that only open something end
   with an arrow.
 - **Internet**: online, on the backup line, or down, through which link, and the day's latest

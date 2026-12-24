@@ -217,7 +217,7 @@ discovery:
   notify_new_devices: true        # a Telegram line when a never-seen device joins
   notify_address_changes: true    # ...when DHCP moves a watched device
   new_window_h: 24                # "new" on the dashboard for this long
-  guest_nets: []                  # e.g. ["192.168.89.0/24"]: marked as guests
+  guest_nets: []                  # e.g. ["192.168.89.0/24"]: guests, on every site
   ignore_macs: []
   ignore_ips: []
 ```

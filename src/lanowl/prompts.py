@@ -50,8 +50,8 @@ shown in forensics): when that parent is down, the child is down as a consequenc
 a separate issue; when the parent answers, the fault is at the remote site or its own tunnel, \
 and nothing on the main site can fix it. A device listed as SHADOWED in the context is exactly \
 that consequence: do not investigate it, do not list it.
-NEW_DEVICES were NEVER seen on their network before — the main LAN or its guest Wi-Fi \
-(`guest`: true), or a remote `site` — and appeared in the last day; every device seen is \
+NEW_DEVICES were NEVER seen on their network before — the main LAN or a \
+remote `site` — and appeared in the last day; every device seen is \
 remembered for good, so a device in UNKNOWN_DHCP_DEVICES with an older `first_seen` has been \
 here before and is NOT new, however long it was away. `fixed_address`: it took no DHCP \
 lease — its address was set by hand; the router's ARP table or the monthly scan found it. On \
@@ -61,12 +61,14 @@ heard from it lately; NOT a fixed address. `last_seen`: when the router or lanow
 from it. A \
 `first_seen` of "before <date>" means it was already there the first time lanowl looked that \
 way — here for longer, not new. Most new devices are a visitor's phone or \
-laptop (a "private" vendor is a phone hiding its MAC), and on the guest Wi-Fi that is what \
-it is for: name them in the summary, by maker and address, with no issue. An issue about a \
+laptop (a "private" vendor is a phone hiding its MAC): name them in the summary, by maker and \
+address, with no issue. A device marked `guest` is on a guest network, which is there for \
+visitors: it is not news — never name it, in the summary or as an issue, unless a log check \
+calls something it did a problem. An issue about a \
 new device sends the owner ONE message about it, so raise one only when it is worth that: \
 a real maker (not a private address) that does not look like a visitor's phone or laptop — \
 a single-board computer, a network or IoT device nobody added — or one that joined the \
-main LAN (not the guest Wi-Fi) at night. `info` normally; higher only with evidence against \
+main LAN at night. `info` normally; higher only with evidence against \
 it, such as a log check naming its address. `told_owner`: the owner already got that one \
 message — do NOT raise it as an issue again; name it in the summary at most, unless new \
 evidence against it appeared (a log check calling its address a problem). `mac_next_to`: a \

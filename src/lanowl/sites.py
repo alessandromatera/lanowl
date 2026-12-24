@@ -255,8 +255,9 @@ class Sites:
         except Exception:
             log.warning("sites: record unreadable, starting empty", exc_info=True)
             self.rec = {}
+        # guests: the devices only ever seen on a guest network; crossed: when one came off it
         # heard_from: since when each site's rows say when they were heard (sites.heard)
-        for k in ("leases", "watch", "known", "scan", "baselines", "heard_from"):
+        for k in ("leases", "watch", "known", "scan", "baselines", "heard_from", "guests", "crossed"):
             self.rec.setdefault(k, {})
         self.restore()
 
@@ -375,7 +376,25 @@ class Sites:
             self.rec["baselines"][key] = now
             self._save()
             return []
-        return new
+        return new + self._from_guest(site, rows, new, now)
+
+    def _from_guest(self, site: str, rows: list, new: list, now: float) -> list:
+        """The rows now on the site's main network of devices only ever seen on its guest one: a
+        guest's arrival is not told (new_to_tell), so the day it comes off the guest network is."""
+        only, key = self.rec["guests"], lambda r: f"{site}:{str(r['mac']).upper()}"
+        joined = {key(r): now for r in new if self.is_guest(site, str(r.get("ip") or ""))}
+        off = {key(r): r for r in rows if r.get("mac") and key(r) in only and r.get("ip")
+               and not self.is_guest(site, str(r["ip"]))}
+        if not joined and not off:
+            return []
+        only.update(joined)
+        for k in off:
+            only.pop(k)
+        told = {k: r for k, r in off.items() if str(r["mac"]).lower() not in self.rec["known"]}
+        self.rec["crossed"] = {**{k: t for k, t in self.rec["crossed"].items() if now - t <= self.new_window_s},
+                               **dict.fromkeys(told, now)}
+        self._save()
+        return list(told.values())
 
     def first_look(self, site: str, how: str, scope: str = "") -> bool:
         """Has this site never been looked at this way? (Its DHCP counts as looked at when the
@@ -393,9 +412,32 @@ class Sites:
             r = rows.get(str(m).upper())
             if r:
                 before = str(r.get("how") or "").endswith("-before")
+                # off the guest network for the first time: new to the main one from then
+                moved = self.rec["crossed"].get(f"{site}:{str(m).upper()}") or 0
+                if now - moved <= self.new_window_s:
+                    r, before = {**r, "first_seen": moved}, False
                 out[str(m).lower()] = {"first_seen": r["first_seen"], "before": before, "heard": r.get("heard"),
                                        "new": now - r["first_seen"] <= self.new_window_s and not before}
         return out
+
+    def is_guest(self, key: str, ip: str) -> bool:
+        """Is `ip` on a guest network of that site? One list for every site (`discovery.guest_nets`);
+        a remote site that lists the same range among its own `nets` uses it for its own devices."""
+        if not in_nets(ip, guest_nets(self.a.cfg)):
+            return False
+        s = self.get(key)
+        return key == HOUSE or s is None or not self.routed(s, ip)
+
+    def new_to_tell(self, findings: Optional[list] = None) -> list:
+        """The new devices the audit is told of: not a guest network's (a visitor's phone is what it
+        is for), unless a log check calls something a problem and names the device."""
+        said = " ".join(f"{f.get('summary') or ''} {f.get('detail') or ''}" for f in findings or [] if f.get("problem")).lower()
+
+        def named(x: dict) -> bool:
+            ip, mac = str(x.get("ip") or ""), str(x.get("mac") or "").lower()
+            return bool(ip and re.search(rf"(?<![\d.]){re.escape(ip)}(?!\d|\.\d)", said)
+                        or mac and re.search(rf"(?<![0-9a-f]){re.escape(mac)}(?![0-9a-f]|:[0-9a-f]{{2}})", said))
+        return [x for x in self.recent_new() if not x.get("guest") or named(x)]
 
     def recent_new(self) -> list:
         """Every site's devices never seen there before, first seen in the last day — for the
@@ -407,6 +449,7 @@ class Sites:
                 if r.get("new") and not r.get("known"):
                     out.append({"ip": r["ip"], "mac": r["mac"].upper(), "host": r.get("name") or "",
                                 "vendor": r.get("vendor") or "", "first_seen": r.get("first_seen"),
+                                **({"guest": True} if r.get("guest") else {}),
                                 **({"heard": r["heard"]} if r.get("heard") else {}),
                                 "how": r.get("how") or "dhcp", "site": s["key"], "site_name": s["name"],
                                 **({"stale": True} if r.get("stale") else {}),
@@ -456,10 +499,10 @@ class Sites:
                                                 **({"heard": heard[r["mac"]]} if r["mac"] in heard else {})}
                                                for r in leases if r.get("status") in (None, "", "bound")],
                                     "dhcp", now)
-                if new:
+                if any(not self.is_guest(s["key"], r["ip"]) for r in new):
                     getattr(self.a, "new_device_seen", lambda t: None)(now)   # the owl looks in minutes, as on the main site
             if arp is not None:
-                if self.remember(s["key"], static, "arp", now):
+                if any(not self.is_guest(s["key"], r["ip"]) for r in self.remember(s["key"], static, "arp", now)):
                     getattr(self.a, "new_device_seen", lambda t: None)(now)
         self._save()
 
@@ -650,6 +693,7 @@ class Sites:
         seen = self.info(key, [r["mac"] for r in lease_rows + static])
         now = time.time()
         rows = [{**r, "known": r["mac"] in self.rec["known"], "vendor": vendor(r["mac"]),
+                 "guest": self.is_guest(key, r["ip"]),
                  "known_by": "you" if r["mac"] in self.rec["known"] else "",
                  "first_seen": (seen.get(r["mac"]) or {}).get("first_seen"),
                  "heard": (seen.get(r["mac"]) or {}).get("heard"),
@@ -677,7 +721,6 @@ class Sites:
                      if x.get("up")}
         now = time.time()
         cfg_ign, _ = ignored_in_config(self.a.cfg)
-        guest = guest_nets(self.a.cfg)
         names = {s["key"]: s["name"] for s in self.sites}
         out = []
         for r in self.a.state.seen_all():
@@ -693,7 +736,7 @@ class Sites:
             out.append({"site": site, "site_name": names.get(site, site), "mac": mac.lower(),
                         "first_seen": r.get("first_seen"), "last_seen": r.get("last_seen"),
                         "ip": ip, "host": r.get("host") or "", "vendor": vendor(mac),
-                        "guest": site == HOUSE and in_nets(ip, guest), "heard": r.get("heard"),
+                        "guest": self.is_guest(site, ip), "heard": r.get("heard"),
                         # here: heard from lately — not merely still in a router's tables
                         "here": here_now(r.get("heard"), now) or (dev is not None and dev.ip in answering),
                         "fixed": how in ("arp", "scan"),

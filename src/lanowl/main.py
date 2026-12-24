@@ -1401,7 +1401,7 @@ class Lanowl:
             tuple(sorted((a["ip"], tuple(sorted(map(str, a.get("failed") or []))))
                          for a in snap.anomalies())),
             (self.wanwatch.state, bool(sd.get("wan_ok")), wp.get("link"), bool(wp.get("on_backup"))),
-            tuple(sorted(str(x.get("mac") or x.get("ip")) for x in self.sites.recent_new())),
+            tuple(sorted(str(x.get("mac") or x.get("ip")) for x in self.sites.new_to_tell())),
             tuple(sorted(str(x.get("mac") or x.get("ip")) for x in unknown)),
             tuple(sorted((p.get("id"), p.get("status")) for p in self.actions.items)
                   if self.actions.enabled else ()),
@@ -1419,7 +1419,7 @@ class Lanowl:
             news.append("the internet had an outage")
         if any(f.get("ts", 0) > since for f in self.executor._findings(24)):
             news.append("a log check found something")
-        if any((x.get("first_seen") or 0) > since for x in self.sites.recent_new()):
+        if any((x.get("first_seen") or 0) > since for x in self.sites.new_to_tell()):
             news.append("a device is new to a network")
         return news
 
@@ -1534,7 +1534,7 @@ class Lanowl:
         ctx = build_user_context(snap.to_dict(), snap.anomalies(), transitions,
                                  flaps, self.inv.groups, mqtt_hint,
                                  discovery=self._discovery,
-                                 new_devices=self.sites.recent_new(),
+                                 new_devices=self.sites.new_to_tell(self.executor._findings(24)),
                                  shadowed=(report or {}).get("shadowed"),
                                  wan_note=self.wanwatch._wan_context(now),
                                  findings=self.executor._findings(6),
@@ -2012,7 +2012,8 @@ class Lanowl:
     def _tell_joined(self, new_devs: list, now: float):
         names = [d.get("host") or d["ip"] for d in new_devs]
         log.warning("discovery: %d NEW device(s) joined: %s", len(new_devs), names)
-        self.new_device_seen(now)
+        if any(not self.sites.is_guest(HOUSE, str(d.get("ip") or "")) for d in new_devs):
+            self.new_device_seen(now)
         # Still recorded in history and shown on the dashboard's Discovered panel;
         # only the Telegram ping is opt-in (phones/guests join constantly = noise).
         if not (self.cfg.get("discovery") or {}).get("notify_new_devices", False):

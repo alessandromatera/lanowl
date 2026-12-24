@@ -171,8 +171,8 @@ def _ipkey(ip: str):
 
 
 def guest_nets(cfg: dict) -> list:
-    """The main router's guest networks (`discovery.guest_nets`): their clients are on the
-    same DHCP, marked `guest`."""
+    """The guest networks (`discovery.guest_nets`), on every site (sites.is_guest): their clients
+    are marked `guest`, and one new there is not news."""
     out = []
     for n in ((cfg or {}).get("discovery") or {}).get("guest_nets") or []:
         try:
