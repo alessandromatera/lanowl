@@ -84,7 +84,7 @@ POSTS = {"/api/login": "api_login", "/api/logout": "api_logout", "/api/check": "
          "/api/sites": "api_sites", "/api/security": "api_security", "/api/hostkey": "api_hostkey",
          "/api/memory": "api_memory", "/api/rename": "api_rename", "/api/ports": "api_ports",
          "/api/routine": "api_routine", "/api/reviews": "api_reviews", "/api/fix": "api_fix",
-         "/api/scorecard": "api_scorecard"}
+         "/api/scorecard": "api_scorecard", "/api/needs": "api_needs"}
 
 
 _broken: dict = {}               # a feature's view that raised -> when it was last logged
@@ -188,6 +188,8 @@ def state_payload(a, now: float = 0.0) -> dict:
         # device whose ssh host key changed, waiting for the owner's Accept (hostkeys.py)
         "seclog": _view("seclog", lambda: a.seclog.view(now), {}),
         "hostkeys": _view("hostkeys", a.hostkeys.view, []) if getattr(a, "hostkeys", None) is not None else [],
+        # what the owner dismissed from Needs you (needs.py): the keys of what a card stands for
+        "needs_off": _view("needs", a.needs.view, []) if getattr(a, "needs", None) is not None else [],
         # saved in Settings and not running yet: the dot on the gear
         "settings": {"pending": bool(a.settings.pending()) if getattr(a, "settings", None) else False},
         "login": a.login.view() if getattr(a, "login", None) is not None else {"on": False},
@@ -815,6 +817,19 @@ class Dashboard:
             r = sl.unhandle(str(body["unhandle"]))
         else:
             return web.json_response({"ok": False, "error": "handle or unhandle"}, status=400)
+        return web.json_response(r, status=200 if r.get("ok") else 409)
+
+    async def api_needs(self, request):
+        """{"dismiss": [keys]}: a card off Now's Needs you (needs.py), until there is something new
+        to say; {"restore": [keys]} puts it back. Only what that list shows changes: the finding
+        stays open in its own place, and nothing else hears of it."""
+        body = await self._body(request)
+        off, back = (body or {}).get("dismiss"), (body or {}).get("restore")
+        keys = off if off is not None else back
+        if (off is None) == (back is None) or not isinstance(keys, list) or not keys \
+                or not all(isinstance(k, str) and len(k) <= 300 for k in keys):
+            return web.json_response({"ok": False, "error": "dismiss or restore, a list of keys"}, status=400)
+        r = self.a.needs.dismiss(keys) if off is not None else self.a.needs.restore(keys)
         return web.json_response(r, status=200 if r.get("ok") else 409)
 
     async def api_reviews(self, request):

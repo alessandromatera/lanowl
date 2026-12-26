@@ -229,6 +229,22 @@ button.row:active,a.row:active{background:var(--fill)}
 .nit .m{font-size:13px;color:var(--ink2);margin-top:3px;overflow-wrap:anywhere}
 .nit .rs.clamp{margin-top:4px;font-size:13px}
 .nit .ibtns{margin-top:10px}
+/* a card that can be dismissed: its button in the corner, and on a phone the card slides left off
+   the word behind it */
+.nw{position:relative;overflow:hidden;touch-action:pan-y pinch-zoom}
+.nw>.nit{background:var(--card)}
+.nw>.nit>.k{padding-right:104px}
+.nw>.nx{position:absolute;top:0;right:0;min-height:40px;padding:9px 14px 9px 12px;display:inline-flex;gap:4px;align-items:center;
+  border:0;background:none;color:var(--blue-t);font:inherit;font-size:13px;font-weight:600}
+.nw>.nx .ic{width:15px;height:15px}
+.nw>.nbk{display:none;position:absolute;inset:0;background:var(--fill);color:var(--ink2);font-size:14px;font-weight:650;
+  align-items:center;justify-content:flex-end;padding-right:22px}
+.nw.swp{user-select:none;-webkit-user-select:none}
+.nw.swp>.nbk{display:flex}
+.nw.swp.far>.nbk{background:var(--blue);color:#fff}
+.nw.swp>.nx{visibility:hidden}
+.nw.back>.nit,.nw.out>.nit{transition:transform .2s cubic-bezier(.2,.8,.2,1)}
+.nbox>details.acc .nw{border-top:1px solid var(--sep)}
 .nzero{display:flex;align-items:center;gap:10px;color:var(--ink2);font-size:14.5px;padding:14px 16px}
 .nzero .ic{color:var(--green)}
 .srow{display:flex;align-items:center;gap:12px;padding:11px 16px;width:100%;background:none;border:0;text-align:left;color:inherit}
@@ -825,6 +841,8 @@ html.modal{overflow:hidden}
   background:var(--ink);color:var(--bg);border-radius:14px;padding:11px 16px;font-size:14.5px;font-weight:550;max-width:calc(100% - 32px);
   box-shadow:0 10px 30px rgba(0,0,0,.25);opacity:0;pointer-events:none;transition:opacity .2s,transform .3s cubic-bezier(.2,.8,.2,1)}
 .toast.on{opacity:1;transform:translate(-50%,0)}
+.toast button{border:0;background:none;color:inherit;font:inherit;font-weight:700;text-decoration:underline;text-underline-offset:3px;padding:11px 16px;margin:-11px -16px -11px 4px;pointer-events:none}
+.toast.on button{pointer-events:auto}
 /* a popover, so it is in the top layer with the sheets (a modal dialog covers the rest of the page):
    none of the browser's popover box */
 .toast[popover]{top:auto;right:auto;margin:0;border:0;overflow:visible}
@@ -1802,17 +1820,17 @@ function incHtml(d, i) {
 }
 // The new devices on every site, as the Needs you list shows them: phones apart, and none from a
 // guest network (a visitor's phone there waits for nobody; Devices and the Timeline have it)
+const isPhone = r => (r.vendor || "").startsWith("private");
 function newDevRows(d) {
   const nrows = (d.sites || []).flatMap(x => (((x.dhcp || {}).rows) || []).filter(r => r.new && !r.known && !r.guest).map(r => ({...r, site: x})));
-  const phoneish = r => (r.vendor || "").startsWith("private");
-  return {nrows, phoneish, named: nrows.filter(r => !phoneish(r)), phones: nrows.filter(phoneish)};
+  return {nrows};
 }
 // One count of what needs the owner: the headline's "N need you", the header's pill and the
 // number beside Needs you are all the cards of that list (needList) that wait on the owner (the
 // Now tab's badge adds the open problems); a proposal already decided and running is shown there, not counted
 // counted once for each state received: the header, the headline and the model's row all ask for it
 const NEEDN = new WeakMap();
-const needCount = d => { if (!NEEDN.has(d)) NEEDN.set(d, needList(d).filter(x => x.need).length); return NEEDN.get(d); };
+const needCount = d => { if (!NEEDN.has(d)) NEEDN.set(d, needList(d).filter(x => x.need && !x.off).length); return NEEDN.get(d); };
 // The owl's stock "Nothing needs you." cannot sit on a page whose Needs-you column holds something
 // waiting for a decision. Dashboard only, at render time: the model is not asked again, the
 // Timeline keeps what was said word for word. Only a whole-network statement goes (alone, or
@@ -1880,46 +1898,132 @@ function hkHtml(x) {
     ${x.why ? `<div class="m">${esc(x.why)}</div>` : ""}
     <div class="ibtns">${x.can ? `<button class="sbtn chg" type="button" data-act="hkaccept" data-hk="${esc(x.ip)}">${ic("check")}Accept the new key</button>` : ""}<button class="sbtn" type="button" data-act="askabout" data-q="${esc(`Tell me more about this: ${x.name} (${x.ip}): its ssh host key changed`)}">Ask</button></div></div>`;
 }
-// Needs you's cards, each {h: its html, need: whether it waits on the owner (needCount)}
+// What a Needs-you card stands for, as the server knows it (needs.py): its findings, a security
+// event, a device. A card about a machine's software stands for all the update check says of it.
+const softKeys = (d, ip) => ((d.updates || {}).findings || []).filter(f => f.ip === ip && !f.dismissed && SOFTK.test(f.key || "")).map(f => "f:" + f.key);
+const secKeys = x => x.sid ? ["s:" + x.sid] : ["f:" + x.key, ...(x.also ? ["f:" + x.also] : [])];
+const withSoft = (d, x) => SOFTK.test(x.key || "") ? softKeys(d, x.ip) : [];
+const devKey = r => `d:${r.site.key}:${String(r.mac || "").toLowerCase()}`;
+const offIn = d => { const s = new Set(d.needs_off || []); return ks => ks.length > 0 && ks.every(k => s.has(k)); };
+// Needs you's cards, each {h: its html, need: whether it waits on the owner (needCount), keys: what
+// a Dismiss of it takes off the list (none: it stays until settled), off: dismissed}. A card about a
+// machine's software is dismissed with what else the update check says of it, unless that has a card of its own, and is
+// back only for its own news
 function needList(d) {
+  const isOff = offIn(d), cards = new Set();       // cards: the findings with a card of their own
   const ps = (d.actions || {}).pending || [], sec = secItems(d, true).filter(x => x.top && !x.dis), hk = d.hostkeys || [];
   // the machines Maintenance has something for, less those already an item of their own above
   // (an update that is an item of its own is not said again here); each name opens its device at its update
-  const own = new Set(sec.map(x => x.ip).filter(Boolean));
-  const upd = ((d.updates || {}).hosts || []).filter(h => maintNeed(h, d) && !own.has(h.ip)), reb = upd.filter(h => h.reboot_since).length;
-  const parts = [], push = (h, need = true) => parts.push({h, need});
+  // (a dismissed one says nothing any more: what else waits on its machine is said)
+  sec.flatMap(secKeys).forEach(k => cards.add(k));
+  const own = new Set(sec.filter(x => !isOff(secKeys(x)) || isOff(withSoft(d, x))).map(x => x.ip).filter(Boolean));
+  const upd = ((d.updates || {}).hosts || []).filter(h => maintNeed(h, d) && !own.has(h.ip));
+  const parts = [], push = (h, need = true, keys = [], more = []) => parts.push({h, need, keys: [...new Set([...keys, ...more])], off: isOff(keys)});
   for (const p of ps) push(propHtml(p), p.status === "pending");
-  hk.map(hkHtml).concat(sec.map(nitHtml)).forEach(h => push(h));
-  if (upd.length) push(`<div class="nit c-blue"><div class="k">Maintenance</div><div class="t">${esc(`Something to update on ${upd.length} machine${upd.length > 1 ? "s" : ""}` + (reb ? ` · ${reb} reboot${reb > 1 ? "s" : ""} pending` : ""))}</div>
-    <div class="m">${upd.map(h => `<button class="lnk" type="button" data-ip="${esc(h.ip)}" data-focus="manage" style="background:none;border:0;padding:0;font:inherit;margin-right:12px">${esc(h.name)} · ${esc(updWord(h)[1])}</button>`).join("")}</div>
-    <div class="ibtns"><a class="sbtn" href="#maint">See them in Maintenance${ic("chev")}</a></div></div>`);
+  hk.map(hkHtml).forEach(h => push(h));
+  sec.forEach(x => push(nitHtml(x), true, secKeys(x), withSoft(d, x).filter(k => !cards.has(k))));
+  // (a machine the update check has no finding about has nothing to dismiss: it stays)
+  const gone = h => isOff(softKeys(d, h.ip));
+  for (const hs of [upd.filter(h => !gone(h)), upd.filter(gone)])
+    if (hs.length) push(updHtml(hs), true, hs.flatMap(h => softKeys(d, h.ip)));
   // each new device by name, with what the owl said of it and the way to its story; phones (and
   // whatever is past three) in one card, each on its line with the buttons that settle it
-  const {nrows, phoneish, named, phones} = newDevRows(d);
-  for (const r of named.slice(0, 3)) {
-    const st = ((d.stories || {}).dev || {})[String(r.mac || "").toLowerCase()] || {}, o = st.owl || {};
-    push(`<div class="nit c-blue"><div class="k">New device · ${esc(r.site.name)}</div><div class="t">${esc(r.name || r.vendor || r.ip)}</div>
-      <div class="m">${esc([r.ip, r.mac, r.name && r.vendor ? r.vendor : "", "first seen " + hmd(r.first_seen, NOW), r.here ? "here now" : r.heard ? "last heard " + hmd(r.heard, NOW) : ""].filter(Boolean).join(" · "))}</div>
-      ${o.said ? `<div class="m">${ic("owl")} ${linkify(d, noCall(o.said))}</div>` : ""}
-      <div class="ibtns">${newDevBtns(r, "sbtn chg")}${st.id ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(st.id)}">${ic("link")}Open the story</button>` : ""}</div></div>`);
-  }
-  const rest = [...named.slice(3), ...phones];
-  if (rest.length) push(`<div class="nit c-blue"><div class="k">New devices · ${rest.length}${named.length ? " more" : ""}</div>
-      ${rest.slice(0, 6).map((r, i) => `<div class="t"${i ? ' style="margin-top:16px"' : ""}>${esc(r.name || (phoneish(r) ? "A phone or laptop hiding its MAC" : r.vendor || r.ip))}</div>
-      <div class="m">${esc([r.site.name, r.ip, r.mac, "first seen " + hmd(r.first_seen, NOW)].join(" · "))}</div>
-      <div class="ibtns">${newDevBtns(r, "sbtn chg")}</div>`).join("")}${rest.length > 6 ? `<div class="m">and ${rest.length - 6} more</div>` : ""}
-      <div class="ibtns"><button class="sbtn" type="button" data-act="gosite" data-sk="${esc(new Set(rest.map(r => r.site.key)).size === 1 ? rest[0].site.key : "all")}">See them on Devices${ic("chev")}</button></div></div>`);
+  const {nrows} = newDevRows(d);
+  for (const rows of [nrows.filter(r => !isOff([devKey(r)])), nrows.filter(r => isOff([devKey(r)]))]) newDevCards(d, rows, push);
   // lanowl's own isolation self-check reaches you only when it fails (10-08)
   for (const [x, who] of [[d.shell || {}, "your questions"], [d.shell_audit || {}, "the hourly audit"]])
     if (x.enabled && x.ok === false) push(`<div class="nit c-red"><div class="k">lanowl itself</div><div class="t">The model's shell for ${who} failed its check</div><div class="m">${esc(x.why || "")}</div>
       <div class="ibtns"><a class="sbtn" href="#more">See it in Ask → The model${ic("chev")}</a></div></div>`);
   return parts;
 }
-function renderInbox(d) {
-  const parts = needList(d), n = parts.filter(x => x.need).length;
-  put("inbox", `<div class="sh">Needs you${n ? ` <span class="r">${n}</span>` : ""}</div><div class="card nbox">` +
-    (parts.length ? parts.map(x => x.h).join("") : `<div class="nzero">${ic("check")}Nothing needs you.</div>`) + `</div>`);
+function updHtml(upd) {
+  const reb = upd.filter(h => h.reboot_since).length;
+  return `<div class="nit c-blue"><div class="k">Maintenance</div><div class="t">${esc(`Something to update on ${upd.length} machine${upd.length > 1 ? "s" : ""}` + (reb ? ` · ${reb} reboot${reb > 1 ? "s" : ""} pending` : ""))}</div>
+    <div class="m">${upd.map(h => `<button class="lnk" type="button" data-ip="${esc(h.ip)}" data-focus="manage" style="background:none;border:0;padding:0;font:inherit;margin-right:12px">${esc(h.name)} · ${esc(updWord(h)[1])}</button>`).join("")}</div>
+    <div class="ibtns"><a class="sbtn" href="#maint">See them in Maintenance${ic("chev")}</a></div></div>`;
 }
+function newDevCards(d, rows, push) {
+  const phoneish = isPhone, named = rows.filter(r => !phoneish(r)), phones = rows.filter(phoneish);
+  for (const r of named.slice(0, 3)) {
+    const st = ((d.stories || {}).dev || {})[String(r.mac || "").toLowerCase()] || {}, o = st.owl || {};
+    push(`<div class="nit c-blue"><div class="k">New device · ${esc(r.site.name)}</div><div class="t">${esc(r.name || r.vendor || r.ip)}</div>
+      <div class="m">${esc([r.ip, r.mac, r.name && r.vendor ? r.vendor : "", "first seen " + hmd(r.first_seen, NOW), r.here ? "here now" : r.heard ? "last heard " + hmd(r.heard, NOW) : ""].filter(Boolean).join(" · "))}</div>
+      ${o.said ? `<div class="m">${ic("owl")} ${linkify(d, noCall(o.said))}</div>` : ""}
+      <div class="ibtns">${newDevBtns(r, "sbtn chg")}${st.id ? `<button class="sbtn" type="button" data-act="tlgo" data-id="${esc(st.id)}">${ic("link")}Open the story</button>` : ""}</div></div>`, true, [devKey(r)]);
+  }
+  const rest = [...named.slice(3), ...phones];
+  if (rest.length) push(`<div class="nit c-blue"><div class="k">New devices · ${rest.length}${named.length ? " more" : ""}</div>
+      ${rest.slice(0, 6).map((r, i) => `<div class="t"${i ? ' style="margin-top:16px"' : ""}>${esc(r.name || (phoneish(r) ? "A phone or laptop hiding its MAC" : r.vendor || r.ip))}</div>
+      <div class="m">${esc([r.site.name, r.ip, r.mac, "first seen " + hmd(r.first_seen, NOW)].join(" · "))}</div>
+      <div class="ibtns">${newDevBtns(r, "sbtn chg")}</div>`).join("")}${rest.length > 6 ? `<div class="m">and ${rest.length - 6} more</div>` : ""}
+      <div class="ibtns"><button class="sbtn" type="button" data-act="gosite" data-sk="${esc(new Set(rest.map(r => r.site.key)).size === 1 ? rest[0].site.key : "all")}">See them on Devices${ic("chev")}</button></div></div>`, true, rest.map(devKey));
+}
+// a card with its Dismiss (or, dismissed, the way back) in the corner
+const needCard = x => !x.keys.length ? x.h : `<div class="nw" data-nk="${esc(JSON.stringify(x.keys))}"><div class="nbk" aria-hidden="true">Dismiss</div>${x.h}` +
+  (x.off ? `<button class="nx" type="button" data-act="needback">Put back</button>` : `<button class="nx" type="button" data-act="needoff">${ic("x")}Dismiss</button>`) + `</div>`;
+function renderInbox(d) {
+  if (SW) return;                  // a card is under the finger: drawn when it is let go
+  const all = needList(d), parts = all.filter(x => !x.off), off = all.filter(x => x.off), n = parts.filter(x => x.need).length;
+  put("inbox", `<div class="sh">Needs you${n ? ` <span class="r">${n}</span>` : ""}</div><div class="card nbox">` +
+    (parts.length ? parts.map(needCard).join("") : `<div class="nzero">${ic("check")}Nothing needs you.</div>`) +
+    (off.length ? `<details class="acc" data-how="needoff"${CH.how.has("needoff") ? " open" : ""}><summary>${ic("chev")}Dismissed by you<span class="fine">${off.length}</span></summary><div class="fine" style="padding:0 16px 10px">Each comes back when there is something new.</div>${off.map(needCard).join("")}</details>` : "") + `</div>`);
+}
+// Dismiss: the card off this list, everywhere, until there is something new to say (needs.py).
+async function needSet(card, back) {
+  let keys;
+  try { keys = JSON.parse(card.dataset.nk); } catch (e) { return false; }
+  const r = await post("/api/needs", back ? {restore: keys} : {dismiss: keys});
+  if (!r.ok) { toast(r.error ? `Not done: ${r.error}.` : "Could not do it."); refresh(); return false; }
+  await refresh();
+  if (back) toast("Back in Needs you.");
+  else toast("Dismissed", {label: "Undo", run: async () => {
+    const u = await post("/api/needs", {restore: r.keys});
+    toast(u.ok ? "Back in Needs you." : u.error || "Could not do it."); refresh();
+  }});
+  return true;
+}
+// On a phone a card is swiped left to dismiss it. The page still scrolls under the finger: only a
+// move that starts sideways is the card's, and one let go early springs back.
+let SW = null, swEnd = 0;
+(function () {
+  const box = $("inbox");
+  let at = null;
+  const done = go => {
+    const s = SW, card = s && s.card;
+    at = SW = null;
+    if (!s) return;
+    swEnd = Date.now();
+    const nit = card.querySelector(".nit"), rest = () => { card.classList.remove("swp", "far", "back", "out"); nit.style.transform = ""; };
+    card.classList.add(go ? "out" : "back");
+    nit.style.transform = go ? "translateX(-100%)" : "translateX(0)";
+    if (go) needSet(card, false).then(ok => { if (!ok) rest(); });
+    else setTimeout(() => { if (!SW || SW.card !== card) rest(); if (S.d) renderInbox(S.d); }, 210);
+  };
+  box.addEventListener("pointerdown", e => {
+    if (SW || at && !e.isPrimary) return;          // a second finger: the first one still has the card
+    const card = e.pointerType === "touch" && e.isPrimary ? e.target.closest(".nw") : null;
+    at = card && !card.closest("details.acc") && !card.classList.contains("swp") ? {card, x: e.clientX, y: e.clientY, id: e.pointerId} : null;
+  });
+  box.addEventListener("pointermove", e => {
+    if (!at || e.pointerId !== at.id) return;
+    const dx = e.clientX - at.x, dy = Math.abs(e.clientY - at.y);
+    if (!SW) {
+      if (dx > 10 || dy > 12 && dy > -dx) { at = null; return; }
+      if (dx > -10 || -dx < dy * 1.5 || !at.card.isConnected) return;
+      SW = at; at.card.classList.add("swp");
+      try { box.setPointerCapture(e.pointerId); } catch (err) { /* already let go */ }
+    }
+    SW.card.querySelector(".nit").style.transform = `translateX(${Math.min(0, dx)}px)`;
+    SW.far = -dx > Math.min(140, SW.card.offsetWidth * .35);
+    SW.card.classList.toggle("far", SW.far);
+  });
+  box.addEventListener("pointerup", e => { if (at && e.pointerId === at.id) done(!!(SW && SW.far)); });
+  box.addEventListener("pointercancel", e => { if (at && e.pointerId === at.id) done(false); });
+  // (the card's own capture ends when the list takes the finger: only the list's counts)
+  box.addEventListener("lostpointercapture", e => { if (e.target === box && at && e.pointerId === at.id) done(false); });
+  // the tap a browser may still make of the end of a swipe is not a tap on the card
+  box.addEventListener("click", e => { if (Date.now() - swEnd < 350) { e.preventDefault(); e.stopPropagation(); } }, true);
+})();
 
 // lanowl's own vitals, under the sections in the sidebar (desktop)
 function renderSys(d) {
@@ -4676,8 +4780,15 @@ async function readState() {
 
 let toastT = 0;
 // long enough to read: an Update's refusal can be two sentences
-function toast(msg) {
+// `act`: {label, run}, one button in it (an Undo), and time to reach it
+function toast(msg, act) {
   const t = $("toast"); t.textContent = msg;
+  if (act) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = act.label;
+    b.addEventListener("click", () => { t.classList.remove("on"); act.run(); }, {once: true});
+    t.append(" ", b);
+  }
   // over the newest sheet: shown again, a popover goes on top of the top layer
   if (t.showPopover) try {
     const was = t.classList.contains("on");
@@ -4685,7 +4796,7 @@ function toast(msg) {
     t.showPopover();
     if (!was) void t.offsetWidth;            // from hidden: the slide-in still runs
   } catch (e) { /* no popover: under a sheet, as before */ }
-  t.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), Math.min(12000, Math.max(3200, String(msg).length * 55)));
+  t.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), Math.min(12000, Math.max(act ? 7000 : 3200, String(msg).length * 55)));
 }
 // Always an answer, never an exception: what went wrong is in `error`, as the server's own refusals are
 async function post(path, body) {
@@ -4955,6 +5066,8 @@ const ACTS = {
   bkall: () => backupAct(null),
   // what was found: accepted, handled, fixed
   dismiss: t => openDis(t.dataset.fk),
+  needoff: t => { t.disabled = true; return needSet(t.closest(".nw"), false).then(ok => { if (!ok) t.disabled = false; }); },
+  needback: t => { t.disabled = true; return needSet(t.closest(".nw"), true).then(ok => { if (!ok) t.disabled = false; }); },
   undismiss: t => undismiss(t.dataset.fk),
   disclose: () => closeDis(),
   hkaccept: t => openHk(t.dataset.hk),

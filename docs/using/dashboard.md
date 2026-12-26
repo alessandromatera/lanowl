@@ -60,6 +60,16 @@ internet, the owl and the sites sit beside them.
   Devices and in the Timeline, and the owl does not name it in a digest.
   Buttons that change something are blue with a tick; the ones that only open something end
   with an arrow.
+  **Dismiss**, in a card's corner, takes it off this list and out of its count, on every
+  browser; on a phone, swipe the card left. Nothing else changes: the finding stays open on
+  Security, Maintenance or Devices, and the alerts and the digest go on as before (to say you
+  can live with a finding, use **Accept**). The card comes back when there is something new: another
+  package or version, another device, a wider way in, a finding that got worse, or a security
+  event that happens again on another day. As with Accept, the security review's finding of one
+  kind on one machine is one finding: reworded, or about another detail of the same severity, it
+  stays dismissed. **Undo** is in the message right after, and **Dismissed by you**, under the
+  list, keeps what you dismissed with **Put back**. A proposal, a changed ssh host key and a failed
+  check of lanowl itself cannot be dismissed: they stay until settled.
 - **Internet**: online, on the backup line, or down, through which link, and the day's latest
   drop in one line (tap it to see where it broke). One drop is one event: a blip while the router
   switched to the backup is part of the main link's drop ("no internet for ~30s of it"). The

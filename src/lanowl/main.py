@@ -51,6 +51,7 @@ from .devwatch import DevWatch
 from .selfupdate import SelfUpdate
 from .memory import Memory
 from .names import Names, clean as clean_name, mac_key
+from .needs import Needs
 from .model import (NO_MODEL, device_problems, load_config, load_inventory, model_name, model_report, model_set,
                     num, router_host)
 from .oui import vendor
@@ -355,6 +356,7 @@ class Lanowl:
         self.names.apply(self.inv)       # the devices watched from a site's network, named too
         # the model's daily security review, after the update check (exposure.py)
         self.exposure = Exposure(self)
+        self.needs = Needs(self)        # what the owner dismissed from Needs you
         # Backups of the machines onto the owner's store: monthly, and before updates.
         self.backups = Backups(self)
         # The model's own scheduled looks, beyond the hourly audit (reviews.py): what is
@@ -504,6 +506,10 @@ class Lanowl:
         self.shell.tick()          # the sandboxes' isolation: at start, then daily at most
         self.shell_audit.tick()    # (the security review proves it every morning too)
         self.sites.tick()          # the remote sites' DHCP, every half hour
+        try:
+            self.needs.look()      # a card dismissed from Needs you is back with something new
+        except Exception:
+            log.exception("needs you: the dismissed cards could not be looked at")
         return snap, report, incident
 
     def _record(self, snap):
