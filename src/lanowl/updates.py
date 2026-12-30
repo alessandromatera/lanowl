@@ -71,6 +71,7 @@ ROS_BACK_S = 480                   # ...and the boot that installs it
 ROS_POLL_S = 5
 BOOT_WAIT_S = 600                  # after lanowl's own start: the other VMs' time to come up
 BOOT_RECENT_S = 1800               # ...when its ESXi host had booted at most this long before
+CHANGED = ("after an upgrade", "after a reboot")   # a check asked because a machine just changed
 ROS_START_S = 30                   # a download asked and not begun this long after never will
 ROS_IDLE = re.compile(r"new version is available", re.I)   # the status before any download
 # a device's log lines about a failed download: its errors, its packages, its updates
@@ -302,6 +303,7 @@ class Updates:
         self.scan_top = int(s.get("top_ports", 100))
         self.scan_deny = scan_deny(lanowl.cfg)
         self._task: Optional[asyncio.Task] = None
+        self._again = ""            # why a check asked for while one runs must follow it (start)
         self._scan_task: Optional[asyncio.Task] = None
         self._boot_task: Optional[asyncio.Task] = None
         self._boot_looked = False
@@ -404,13 +406,23 @@ class Updates:
 
     def start(self, reason: str) -> bool:
         if self._task is not None and not self._task.done():
+            if reason in CHANGED:
+                # the running check may have read that machine before the change: one more after it
+                self._again = reason
             return False
         self.rec["last"] = time.time()        # claimed now: a slow run must not start twice
         if reason == "dashboard":
             # the owner's own Check now: the page clears an Update's ✓/✗ with it
             self.rec["last_manual"] = self.rec["last"]
-        self._task = asyncio.ensure_future(self._guarded(self.run(reason), "check"))
+        self._task = asyncio.ensure_future(self._check(reason))
         return True
+
+    async def _check(self, reason: str):
+        """The check, and once more when a machine was updated or rebooted while it ran."""
+        while reason:
+            self._again = ""
+            await self._guarded(self.run(reason), "check")
+            reason = self._again
 
     def start_scan(self, reason: str) -> bool:
         if self._scan_task is not None and not self._scan_task.done():
